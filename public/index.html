@@ -15,8 +15,8 @@
 
         <header class="hero">
             <div class="brand">ZK-VAULT</div>
-            <h1>Gửi văn bản &amp; tệp tin bằng một key</h1>
-            <p>Nhập đoạn text (tối đa 200 từ) hoặc đính kèm tệp (tối đa 20 MB) → nhận một key → dán key để lấy lại.
+            <h1>Gửi văn bản &amp; tệp tin lớn bằng một key</h1>
+            <p>Nhập đoạn text (tối đa 200 từ) hoặc đính kèm tệp lớn (lên tới <span id="maxLimitHero">2 GB</span>, tự động chia khối mã hoá 4 MB) → nhận một key → dán key để lấy lại.
                 Mã hoá diễn ra ngay trên máy bạn, server và MinIO S3 chỉ giữ bản mã.</p>
         </header>
 
@@ -30,7 +30,7 @@
                     placeholder="Dán đoạn văn bản cần gửi ở đây…"></textarea>
 
                 <div class="file-picker">
-                    <label class="ghost file-label" for="fileIn">📎 Đính kèm tệp (tuỳ chọn, ≤ 20 MB)</label>
+                    <label class="ghost file-label" id="fileInLabel" for="fileIn">📎 Đính kèm tệp (tuỳ chọn, ≤ 2 GB)</label>
                     <input type="file" id="fileIn" hidden>
                     <span class="file-meta" id="fileMeta" hidden></span>
                     <button class="ghost file-clear" id="clearFileBtn" type="button" hidden>Bỏ tệp</button>
@@ -42,6 +42,7 @@
                 </div>
 
                 <p class="msg" id="sendMsg" hidden></p>
+                <progress class="progress" id="sendProgress" value="0" max="100" hidden></progress>
 
                 <div class="keybox" id="keyBox" hidden>
                     <div class="label">Key gửi cho người nhận</div>
@@ -63,6 +64,7 @@
                 <p class="hint">Key phân biệt chữ hoa và chữ thường — dán nguyên văn, đừng sửa.</p>
 
                 <p class="msg" id="recvMsg" hidden></p>
+                <progress class="progress" id="recvProgress" value="0" max="100" hidden></progress>
 
                 <div class="result" id="result" hidden>
                     <div class="label" id="textLabel">Văn bản gốc</div>

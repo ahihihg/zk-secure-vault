@@ -1,11 +1,10 @@
 # ZK-Vault
 
-Gửi một đoạn văn bản bằng **một key duy nhất** — không tài khoản, không mật khẩu, và server
-không có khả năng đọc nội dung.
+Gửi văn bản và **tệp tin lớn (lên tới 2 GB)** bằng **một key duy nhất** — không tài khoản, không mật khẩu, và server không có khả năng đọc nội dung.
 
 ```
-soạn text  ──►  mã hoá tại trình duyệt  ──►  server lưu bản mã  ──►  trả về key ZKV1-…
-dán key    ──►  tìm bản mã theo key     ──►  giải mã tại trình duyệt  ──►  hiện / sửa / xoá text
+soạn text / chọn tệp lớn  ──►  chia khối 4 MB & mã hoá tại trình duyệt  ──►  server lưu bản mã  ──►  trả về key ZKV1-…
+dán key                   ──►  tải Manifest nhẹ, giải mã tại trình duyệt ──►  hiện / tải tệp / sửa / xoá
 ```
 
 ## Chạy thử
@@ -16,13 +15,14 @@ Mở Docker Desktop, sau đó chạy đúng **một lệnh duy nhất**:
 node src/server.js
 # Tự động bật MinIO (docker compose up -d) nếu chưa chạy,
 # tạo bucket zk-vault và chạy ZK-Vault tại http://127.0.0.1:8787
+# (tuỳ chọn: đặt MAX_FILE_MB=5120 để nâng giới hạn tệp lên 5 GB)
 ```
 
 Không cần `npm install`. Server chỉ dùng module có sẵn trong Node 24:
 `node:http`, `node:sqlite`, `node:crypto`, `node:child_process`.
 Hệ thống lưu trữ theo mô hình **Hybrid toàn thời gian**:
-- **SQLite** (`data/vault.db`): chỉ lưu metadata (`id`, `created_at`, `expires_at`).
-- **MinIO S3** (bucket `zk-vault`): lưu 100% gói bản mã (`<id>.zkv`).
+- **SQLite** (`data/vault.db`): chỉ lưu metadata (`secrets` cho gói chính và `secret_chunks` quản lý chỉ số/dung lượng các khối).
+- **MinIO S3** (bucket `zk-vault`): lưu 100% bản mã (`<id>.zkv` cho gói chính / Manifest và `<id>/<blobId>/<index>.part` cho từng khối 4 MB của tệp lớn).
 
 ![Gửi văn bản và nhận key](docs/screenshot-send.png)
 
@@ -43,19 +43,19 @@ ciphertext vô nghĩa.
 
 ```
 src/
-├── crypto.js     # lõi: HKDF dẫn xuất khoá + AES-256-GCM (gói v1 & v2)
+├── crypto.js     # lõi: HKDF + AES-256-GCM (gói v1/v2 & STREAM AEAD chia khối v3/v4)
 ├── keycode.js    # key ZKV1-… : Base64URL, 43 ký tự
 ├── s3.js         # client MinIO S3 thuần Node.js (AWS Signature v4)
-└── server.js     # HTTP API + SQLite (metadata) + MinIO S3 (bản mã)
+└── server.js     # HTTP API + SQLite (metadata) + MinIO S3 (manifest & các khối .part)
 public/
-├── index.html    # giao diện hai cột: Gửi / Nhận
-├── app.js        # luồng client
+├── index.html    # giao diện hai cột: Gửi / Nhận + thanh tiến trình
+├── app.js        # luồng client: cắt tệp bằng file.slice(4 MB), tải/giải mã đa luồng
 └── style.css
 test/
 ├── keycode.test.js  # 11 test
-├── crypto.test.js   # 21 test
-├── server.test.js   # 18 test
-└── e2e.cjs          # 16 kiểm tra trên Chrome thật
+├── crypto.test.js   # 24 test
+├── server.test.js   # 22 test
+└── e2e.cjs          # 23 kiểm tra trên Chrome thật (gồm cả tệp 9 MB chia 3 khối)
 docs/               # tài liệu đọc hiểu dự án
 ```
 

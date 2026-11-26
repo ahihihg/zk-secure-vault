@@ -2,18 +2,23 @@
  * app.js — phần giao diện. Toàn bộ khoá chỉ nằm trong biến của trang này:
  * không localStorage, không cookie, không gửi key lên server.
  *
- * Luồng gửi:
- *   text + file --(AES-GCM tại máy)--> bản mã --POST--> server (MinIO S3)
- *                                                 └──> hiện key ZKV1-… cho người dùng
+ * Luồng gửi tệp lớn (chia khối 4 MB — STREAM AEAD v3/v4):
+ *   1. Cắt tệp bằng file.slice() theo từng khối 4 MB (không nạp cả tệp vào RAM)
+ *   2. Mã hoá từng khối bằng fileKey riêng + AAD(blobId, index, isLast) → PUT /api/secret/chunk
+ *   3. Mã hoá Manifest (tên tệp, size, blobId, fileKey, noncePrefix…) bằng encKey → POST /api/secret
  *
- * Luồng nhận / sửa / xoá:
- *   key --(HKDF)--> authKey --GET/PUT/DELETE--> bản mã --(AES-GCM tại máy)--> text + file
+ * Luồng nhận / tải tệp / sửa / xoá:
+ *   1. Dán key → GET /api/secret (chỉ tải Manifest vài trăm byte) → hiện ngay văn bản & thông tin tệp
+ *   2. Bấm "Tải tệp xuống" → tải và giải mã từng khối 4 MB kèm thanh tiến trình → ghép Blob tải về
  */
 (function () {
     'use strict';
 
     const MAX_WORDS = 200;
-    const MAX_FILE_BYTES = 20 * 1024 * 1024; // 20 MB
+    let maxFileBytes = 2 * 1024 * 1024 * 1024; // Mặc định 2 GB (tự đồng bộ thêm từ /api/health)
+    const UPLOAD_CONCURRENCY = 3;
+    const DOWNLOAD_CONCURRENCY = 4;
+    const MAX_CHUNK_RETRIES = 3;
 
     const $ = (id) => document.getElementById(id);
 
@@ -29,7 +34,9 @@
     function formatBytes(bytes) {
         if (bytes < 1024) return bytes + ' byte';
         if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-        return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+        if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+        const gb = bytes / (1024 * 1024 * 1024);
+        return (Number.isInteger(gb) ? gb : gb.toFixed(2)) + ' GB';
     }
 
     function setMsg(which, kind, html) {
@@ -44,8 +51,180 @@
         el.innerHTML = html;
     }
 
+    function setProgress(which, percentOrNull) {
+        const el = $(which === 'send' ? 'sendProgress' : 'recvProgress');
+        if (!el) return;
+        if (percentOrNull == null) {
+            el.hidden = true;
+            el.value = 0;
+            return;
+        }
+        el.hidden = false;
+        el.value = Math.max(0, Math.min(100, Math.round(percentOrNull)));
+    }
+
     const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    function triggerBrowserDownload(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename || 'secret.bin';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Truyền tải tệp lớn chia khối (Chunked Upload & Download)            */
+    /* ------------------------------------------------------------------ */
+
+    async function putSingleChunkWithRetry(url, authKeyB64, partBytes) {
+        let lastErr = null;
+        for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES; attempt++) {
+            try {
+                const res = await fetch(url, {
+                    method: 'PUT',
+                    headers: {
+                        'Authorization': 'Bearer ' + authKeyB64,
+                        'Content-Type': 'application/octet-stream'
+                    },
+                    body: partBytes
+                });
+                if (res.ok) return await res.json();
+
+                const info = await res.json().catch(() => ({}));
+                const err = new Error(info.message || ('Tải khối thất bại (HTTP ' + res.status + ').'));
+                // Không thử lại với lỗi dữ liệu / vượt hạn mức dung lượng / sai quyền
+                if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+                    err.noRetry = true;
+                    throw err;
+                }
+                lastErr = err;
+            } catch (err) {
+                if (err.noRetry) throw err;
+                lastErr = err;
+            }
+            if (attempt < MAX_CHUNK_RETRIES) {
+                await sleep(250 * attempt);
+            }
+        }
+        throw lastErr || new Error('Không thể tải khối dữ liệu lên server.');
+    }
+
+    /**
+     * Cắt `fileObj` (File trên đĩa máy khách) thành từng khối 4 MB bằng `file.slice()`,
+     * mã hoá riêng từng khối và đẩy song song lên MinIO qua `/api/secret/chunk`.
+     */
+    async function uploadFileInChunks(fileObj, authKeyB64, onProgress) {
+        const chunkSize = ZKCrypto.DEFAULT_CHUNK_BYTES;
+        const cipher = await ZKCrypto.createFileCipher({ chunkSize });
+        const totalChunks = ZKCrypto.countChunksForSize(fileObj.size, chunkSize);
+
+        let nextIndex = 0;
+        let completedChunks = 0;
+        let uploadedPlainBytes = 0;
+        let abortError = null;
+
+        async function worker() {
+            while (!abortError) {
+                const index = nextIndex++;
+                if (index >= totalChunks) return;
+
+                const start = index * chunkSize;
+                const end = Math.min(start + chunkSize, fileObj.size);
+                const plainSlice = new Uint8Array(await fileObj.slice(start, end).arrayBuffer());
+                const isLast = index === totalChunks - 1;
+
+                const encryptedPart = await ZKCrypto.encryptChunk(plainSlice, cipher, index, isLast);
+                const url = '/api/secret/chunk?blobId=' + encodeURIComponent(cipher.blobId) + '&index=' + index;
+
+                try {
+                    await putSingleChunkWithRetry(url, authKeyB64, encryptedPart);
+                } catch (err) {
+                    abortError = abortError || err;
+                    return;
+                }
+
+                completedChunks++;
+                uploadedPlainBytes += plainSlice.byteLength;
+                if (onProgress) {
+                    onProgress(completedChunks, totalChunks, uploadedPlainBytes, fileObj.size);
+                }
+            }
+        }
+
+        const workerCount = Math.min(UPLOAD_CONCURRENCY, totalChunks);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        if (abortError) throw abortError;
+
+        return {
+            chunked: true,
+            name: fileObj.name,
+            type: fileObj.type || 'application/octet-stream',
+            size: fileObj.size,
+            blobId: cipher.blobId,
+            fileKey: cipher.fileKey,
+            noncePrefix: cipher.noncePrefix,
+            chunkSize,
+            totalChunks
+        };
+    }
+
+    /**
+     * Tải xuống và giải mã từng khối của tệp lớn theo cửa sổ trượt,
+     * bọc mỗi khối đã giải mã thành `Blob` con để không dồn `ArrayBuffer` trên V8 Heap.
+     */
+    async function downloadChunkedFile(fileMeta, authKeyB64, onProgress) {
+        const cipher = await ZKCrypto.createFileCipher(fileMeta);
+        const totalChunks = fileMeta.totalChunks;
+        const partBlobs = new Array(totalChunks);
+        let decodedTotalBytes = 0;
+        let completed = 0;
+
+        for (let batchStart = 0; batchStart < totalChunks; batchStart += DOWNLOAD_CONCURRENCY) {
+            const batchEnd = Math.min(batchStart + DOWNLOAD_CONCURRENCY, totalChunks);
+            const tasks = [];
+
+            for (let idx = batchStart; idx < batchEnd; idx++) {
+                tasks.push((async (index) => {
+                    const url = '/api/secret/chunk?blobId=' + encodeURIComponent(fileMeta.blobId) + '&index=' + index;
+                    const res = await fetch(url, {
+                        headers: { 'Authorization': 'Bearer ' + authKeyB64 }
+                    });
+                    if (!res.ok) {
+                        const info = await res.json().catch(() => ({}));
+                        throw new Error(info.message || ('Không tải được khối #' + index + ' (HTTP ' + res.status + ').'));
+                    }
+
+                    const rawPart = new Uint8Array(await res.arrayBuffer());
+                    const isLast = index === totalChunks - 1;
+                    const plainChunk = await ZKCrypto.decryptChunk(rawPart, cipher, index, isLast);
+
+                    decodedTotalBytes += plainChunk.byteLength;
+                    // Chuyển ngay sang Browser Blob Storage để giải phóng Uint8Array khỏi JS Heap
+                    partBlobs[index] = new Blob([plainChunk]);
+                    completed++;
+                    if (onProgress) {
+                        onProgress(completed, totalChunks, decodedTotalBytes, fileMeta.size);
+                    }
+                })(idx));
+            }
+
+            await Promise.all(tasks);
+        }
+
+        if (decodedTotalBytes !== fileMeta.size) {
+            throw new Error('Kích thước tệp sau giải mã không khớp với Manifest.');
+        }
+
+        return new Blob(partBlobs, { type: fileMeta.type || 'application/octet-stream' });
+    }
 
     /* ------------------------------------------------------------------ */
     /* Chọn tệp & Bộ đếm từ (Cột Gửi)                                      */
@@ -70,18 +249,24 @@
         const f = $('fileIn').files && $('fileIn').files[0];
         if (!f) return;
 
-        if (f.size > MAX_FILE_BYTES) {
+        if (f.size > maxFileBytes) {
             $('fileIn').value = '';
             selectedSendFile = null;
             $('fileMeta').hidden = true;
             $('clearFileBtn').hidden = true;
-            setMsg('send', 'err', 'Tệp vượt quá giới hạn 20 MB (' + formatBytes(f.size) + ').');
+            setMsg(
+                'send',
+                'err',
+                'Tệp vượt quá giới hạn ' + formatBytes(maxFileBytes) + ' (' + formatBytes(f.size) + ').'
+            );
             refreshCounter();
             return;
         }
 
         selectedSendFile = f;
-        $('fileMeta').textContent = f.name + ' (' + formatBytes(f.size) + ')';
+        const chunks = ZKCrypto.countChunksForSize(f.size, ZKCrypto.DEFAULT_CHUNK_BYTES);
+        const chunkNote = chunks > 1 ? ' · ' + chunks + ' khối' : '';
+        $('fileMeta').textContent = f.name + ' (' + formatBytes(f.size) + chunkNote + ')';
         $('fileMeta').hidden = false;
         $('clearFileBtn').hidden = false;
         setMsg('send', null);
@@ -113,38 +298,50 @@
 
         $('send').disabled = true;
         $('keyBox').hidden = true;
-        setMsg('send', 'info', '<span class="spinner"></span>Đang mã hoá trên máy bạn…');
+        setProgress('send', null);
+        setMsg('send', 'info', '<span class="spinner"></span>Đang khởi tạo khoá trên máy bạn…');
 
         try {
             const rootKey = ZKCrypto.randomKey();
             let sealed;
+            const postHeaders = {
+                'Content-Type': 'application/octet-stream'
+            };
 
             if (selectedSendFile) {
-                const fileBuf = new Uint8Array(await selectedSendFile.arrayBuffer());
-                sealed = await ZKCrypto.encryptPayload(
-                    {
-                        text,
-                        file: {
-                            name: selectedSendFile.name,
-                            type: selectedSendFile.type || 'application/octet-stream',
-                            data: fileBuf
-                        }
-                    },
-                    rootKey
+                const derived = await ZKCrypto.deriveKeys(rootKey);
+                setProgress('send', 0);
+
+                const uploadedMeta = await uploadFileInChunks(
+                    selectedSendFile,
+                    derived.authKeyB64,
+                    (done, total, bytesDone, bytesTotal) => {
+                        const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                        setProgress('send', pct);
+                        setMsg(
+                            'send',
+                            'info',
+                            '<span class="spinner"></span>Đang mã hoá &amp; tải lên khối ' +
+                            done + '/' + total + ' (' + pct + '% · ' +
+                            formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…'
+                        );
+                    }
                 );
+
+                setMsg('send', 'info', '<span class="spinner"></span>Đang niêm phong Manifest cây dữ liệu…');
+                sealed = await ZKCrypto.encryptManifest({ text, file: uploadedMeta }, rootKey);
+                postHeaders['Authorization'] = 'Bearer ' + sealed.authKeyB64;
+                postHeaders['X-ZKV-Blob-Id'] = uploadedMeta.blobId;
             } else {
                 sealed = await ZKCrypto.encryptText(text, rootKey);
+                postHeaders['Authorization'] = 'Bearer ' + sealed.authKeyB64;
+                setMsg('send', 'info', '<span class="spinner"></span>Đang lưu ' +
+                    formatBytes(sealed.container.length) + ' bản mã lên server…');
             }
-
-            setMsg('send', 'info', '<span class="spinner"></span>Đang lưu ' +
-                formatBytes(sealed.container.length) + ' bản mã lên server…');
 
             const res = await fetch('/api/secret', {
                 method: 'POST',
-                headers: {
-                    'Authorization': 'Bearer ' + sealed.authKeyB64,
-                    'Content-Type': 'application/octet-stream'
-                },
+                headers: postHeaders,
                 body: sealed.container
             });
 
@@ -158,11 +355,12 @@
 
             $('keyOut').textContent = ZKKeycode.encode(rootKey);
             $('keyBox').hidden = false;
-            setMsg('send', 'ok', 'Đã lưu ' + info.size + ' byte bản mã' + storageLabel +
+            setMsg('send', 'ok', 'Đã lưu ' + formatBytes(info.size) + ' bản mã' + storageLabel +
                 '. Copy key và gửi cho người nhận — server không có key này nên không có cách nào khôi phục hộ.');
         } catch (err) {
             setMsg('send', 'err', esc(err.message));
         } finally {
+            setProgress('send', null);
             refreshCounter();
         }
     }
@@ -205,10 +403,11 @@
 
     let debounce = null;
     let busy = false;
+    let downloading = false;
     let lastKey = '';
     let activeRootKey = null;
     let activeAuthKeyB64 = '';
-    let activeFile = null;       // { name, type, size, data: Uint8Array } | null
+    let activeFile = null;       // gói v2 { name, type, size, data } hoặc gói v3 { chunked: true, ... } | null
     let pendingEditFile = null;  // file đang giữ trong chế độ Sửa
 
     function renderDecryptedResult(text, file) {
@@ -230,24 +429,56 @@
 
         if (file) {
             $('fileNameOut').textContent = file.name;
-            $('fileSizeOut').textContent = formatBytes(file.size) + (file.type ? ' · ' + file.type : '');
+            const partsLabel = file.chunked && file.totalChunks > 1 ? ' · ' + file.totalChunks + ' khối' : '';
+            const mimeLabel = file.type ? ' · ' + file.type : '';
+            $('fileSizeOut').textContent = formatBytes(file.size) + partsLabel + mimeLabel;
             $('fileResult').hidden = false;
         } else {
             $('fileResult').hidden = true;
         }
     }
 
-    $('downloadFileBtn').addEventListener('click', () => {
-        if (!activeFile) return;
-        const blob = new Blob([activeFile.data], { type: activeFile.type || 'application/octet-stream' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = activeFile.name || 'secret.bin';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 3000);
+    $('downloadFileBtn').addEventListener('click', async () => {
+        if (!activeFile || downloading) return;
+
+        // Gói tin v2 cũ: dữ liệu tệp nhỏ đã giải mã sẵn trên RAM
+        if (!activeFile.chunked && activeFile.data) {
+            const blob = new Blob([activeFile.data], { type: activeFile.type || 'application/octet-stream' });
+            triggerBrowserDownload(blob, activeFile.name);
+            return;
+        }
+
+        // Gói tin v3: tải và giải mã từng khối 4 MB theo yêu cầu
+        downloading = true;
+        $('downloadFileBtn').disabled = true;
+        setProgress('recv', 0);
+        setMsg('recv', 'info', '<span class="spinner"></span>Đang tải &amp; giải mã tệp trên trình duyệt…');
+
+        try {
+            const blob = await downloadChunkedFile(
+                activeFile,
+                activeAuthKeyB64,
+                (done, total, bytesDone, bytesTotal) => {
+                    const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                    setProgress('recv', pct);
+                    setMsg(
+                        'recv',
+                        'info',
+                        '<span class="spinner"></span>Đang tải &amp; giải mã khối ' +
+                        done + '/' + total + ' (' + pct + '% · ' +
+                        formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…'
+                    );
+                }
+            );
+            triggerBrowserDownload(blob, activeFile.name);
+            setMsg('recv', 'ok', 'Đã giải mã và xác thực toàn vẹn ' + activeFile.totalChunks + ' khối dữ liệu.');
+        } catch (err) {
+            setMsg('recv', 'err', esc(err.message));
+        } finally {
+            downloading = false;
+            $('downloadFileBtn').disabled = false;
+            setProgress('recv', null);
+        }
     });
 
     function closeEditMode() {
@@ -280,22 +511,27 @@
         refreshEditCounter();
     }
 
-    $('editFileIn').addEventListener('change', async () => {
+    $('editFileIn').addEventListener('change', () => {
         const f = $('editFileIn').files && $('editFileIn').files[0];
         if (!f) return;
 
-        if (f.size > MAX_FILE_BYTES) {
+        if (f.size > maxFileBytes) {
             $('editFileIn').value = '';
-            setMsg('recv', 'err', 'Tệp vượt quá giới hạn 20 MB (' + formatBytes(f.size) + ').');
+            setMsg(
+                'recv',
+                'err',
+                'Tệp vượt quá giới hạn ' + formatBytes(maxFileBytes) + ' (' + formatBytes(f.size) + ').'
+            );
             return;
         }
 
-        const buf = new Uint8Array(await f.arrayBuffer());
+        // Chỉ giữ tham chiếu File để cắt khối khi bấm Lưu, không nạp cả tệp lớn vào RAM
         pendingEditFile = {
+            isNewLocalFile: true,
+            rawFile: f,
             name: f.name,
             type: f.type || 'application/octet-stream',
-            size: buf.length,
-            data: buf
+            size: f.size
         };
         setMsg('recv', null);
         syncEditFileUI();
@@ -316,6 +552,7 @@
         activeRootKey = null;
         activeAuthKeyB64 = '';
         activeFile = null;
+        setProgress('recv', null);
         setMsg('recv', 'info', '<span class="spinner"></span>Đang tìm văn bản / tệp trên server…');
 
         try {
@@ -323,7 +560,7 @@
             const rootKey = ZKKeycode.decode(rawKey);
             const derived = await ZKCrypto.deriveKeys(rootKey);
 
-            // Bước 2: server tra cứu theo id suy ra từ authKey
+            // Bước 2: server tra cứu theo id suy ra từ authKey (với tệp chia khối, chỉ tải Manifest vài trăm byte)
             const res = await fetch('/api/secret', {
                 headers: { 'Authorization': 'Bearer ' + derived.authKeyB64 }
             });
@@ -335,7 +572,7 @@
 
             const container = new Uint8Array(await res.arrayBuffer());
 
-            // Bước 3: giải mã tại máy (hỗ trợ cả gói v1 chỉ text và gói v2 có file đính kèm)
+            // Bước 3: giải mã tại máy (hỗ trợ cả v1 chỉ text, v2 tệp nhỏ, và v3 manifest tệp lớn chia khối)
             setMsg('recv', 'info', '<span class="spinner"></span>Đang giải mã trên máy bạn…');
             const payload = await ZKCrypto.decryptPayload(container, rootKey);
 
@@ -356,9 +593,7 @@
         if (!activeRootKey) return;
         $('editPlain').value = $('textOut').textContent;
         $('editFileIn').value = '';
-        pendingEditFile = activeFile
-            ? { name: activeFile.name, type: activeFile.type, size: activeFile.size, data: activeFile.data }
-            : null;
+        pendingEditFile = activeFile ? { ...activeFile } : null;
         syncEditFileUI();
         $('resultActions').hidden = true;
         $('editBox').hidden = false;
@@ -387,20 +622,57 @@
         busy = true;
         $('saveEditBtn').disabled = true;
         $('cancelEditBtn').disabled = true;
+        setProgress('recv', null);
         setMsg('recv', 'info', '<span class="spinner"></span>Đang mã hoá lại và cập nhật lên server…');
 
         try {
-            // Mã hoá lại với cùng rootKey nhưng IV 12 byte ngẫu nhiên mới hoàn toàn
-            const sealed = pendingEditFile
-                ? await ZKCrypto.encryptPayload({ text, file: pendingEditFile }, activeRootKey)
-                : await ZKCrypto.encryptText(text, activeRootKey);
+            let sealed;
+            let nextActiveFile = null;
+            const putHeaders = {
+                'Content-Type': 'application/octet-stream'
+            };
+
+            if (!pendingEditFile) {
+                // Chỉ còn văn bản -> gói v1 (server sẽ tự xoá các khối tệp cũ nếu có)
+                sealed = await ZKCrypto.encryptText(text, activeRootKey);
+                putHeaders['Authorization'] = 'Bearer ' + sealed.authKeyB64;
+            } else if (pendingEditFile.isNewLocalFile) {
+                // Đổi sang tệp mới từ máy -> cắt khối 4 MB và đẩy lên blobId mới
+                setProgress('recv', 0);
+                const uploadedMeta = await uploadFileInChunks(
+                    pendingEditFile.rawFile,
+                    activeAuthKeyB64,
+                    (done, total, bytesDone, bytesTotal) => {
+                        const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                        setProgress('recv', pct);
+                        setMsg(
+                            'recv',
+                            'info',
+                            '<span class="spinner"></span>Đang mã hoá &amp; tải tệp mới (khối ' +
+                            done + '/' + total + ' · ' + pct + '%)…'
+                        );
+                    }
+                );
+                sealed = await ZKCrypto.encryptManifest({ text, file: uploadedMeta }, activeRootKey);
+                putHeaders['Authorization'] = 'Bearer ' + sealed.authKeyB64;
+                putHeaders['X-ZKV-Blob-Id'] = uploadedMeta.blobId;
+                nextActiveFile = uploadedMeta;
+            } else if (pendingEditFile.chunked) {
+                // Giữ nguyên tệp chia khối hiện có, chỉ sửa văn bản -> KHÔNG cần upload lại các khối 4 MB!
+                sealed = await ZKCrypto.encryptManifest({ text, file: pendingEditFile }, activeRootKey);
+                putHeaders['Authorization'] = 'Bearer ' + sealed.authKeyB64;
+                putHeaders['X-ZKV-Blob-Id'] = pendingEditFile.blobId;
+                nextActiveFile = pendingEditFile;
+            } else {
+                // Gói v2 cũ có sẵn bytes trên RAM
+                sealed = await ZKCrypto.encryptPayload({ text, file: pendingEditFile }, activeRootKey);
+                putHeaders['Authorization'] = 'Bearer ' + sealed.authKeyB64;
+                nextActiveFile = pendingEditFile;
+            }
 
             const res = await fetch('/api/secret', {
                 method: 'PUT',
-                headers: {
-                    'Authorization': 'Bearer ' + sealed.authKeyB64,
-                    'Content-Type': 'application/octet-stream'
-                },
+                headers: putHeaders,
                 body: sealed.container
             });
 
@@ -409,13 +681,14 @@
                 throw new Error(info.message || ('Cập nhật thất bại (HTTP ' + res.status + ').'));
             }
 
-            renderDecryptedResult(text, pendingEditFile);
+            renderDecryptedResult(text, nextActiveFile);
             closeEditMode();
             setMsg('recv', 'ok', 'Đã cập nhật nội dung văn bản (key giữ nguyên).');
         } catch (err) {
             setMsg('recv', 'err', esc(err.message));
         } finally {
             busy = false;
+            setProgress('recv', null);
             $('cancelEditBtn').disabled = false;
             refreshEditCounter();
         }
@@ -502,5 +775,18 @@
 
     if (!window.ZKCrypto || !window.ZKKeycode) {
         setMsg('send', 'err', 'Không tải được thư viện mã hoá. Hãy mở qua http://localhost.');
+    } else {
+        // Đồng bộ hạn mức tệp thực tế từ cấu hình server (nếu đặt MAX_FILE_MB khác 2 GB)
+        fetch('/api/health')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((info) => {
+                if (info && Number.isFinite(info.maxFileBytes) && info.maxFileBytes > 0) {
+                    maxFileBytes = info.maxFileBytes;
+                    const labelText = formatBytes(maxFileBytes);
+                    if ($('maxLimitHero')) $('maxLimitHero').textContent = labelText;
+                    if ($('fileInLabel')) $('fileInLabel').textContent = '📎 Đính kèm tệp (tuỳ chọn, ≤ ' + labelText + ')';
+                }
+            })
+            .catch(() => {});
     }
 })();

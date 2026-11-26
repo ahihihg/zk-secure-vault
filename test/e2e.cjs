@@ -199,6 +199,46 @@ function createMemoryS3() {
         check(await recvPage.cdp.eval(`document.getElementById('result').hidden`), 'key gõ sai thì không hiện gì');
         check(/không tìm thấy|43 ký tự|không hợp lệ/i.test(await recvPage.cdp.eval(`document.getElementById('recvMsg').textContent`)), 'báo rõ là key không dùng được');
 
+        /* -------- gửi & giải mã tệp lớn 9 MB (chia 3 khối 4 MB) -------- */
+        await cdp.eval(`(function(){
+            const size = 9 * 1024 * 1024;
+            const buf = new Uint8Array(size);
+            for (let i = 0; i < size; i += 4096) buf[i] = (i >> 12) & 0xff;
+            const f = new File([buf], 'du-lieu-lon-9mb.bin', { type: 'application/octet-stream' });
+            const dt = new DataTransfer();
+            dt.items.add(f);
+            const fileIn = document.getElementById('fileIn');
+            fileIn.files = dt.files;
+            fileIn.dispatchEvent(new Event('change'));
+            const plain = document.getElementById('plain');
+            plain.value = 'Gửi kèm tệp 9 MB chia khối';
+            plain.dispatchEvent(new Event('input'));
+        })()`);
+        check(/3 khối/.test(await cdp.eval(`document.getElementById('fileMeta').textContent`)), 'UI nhận diện tệp 9 MB gồm 3 khối');
+
+        await cdp.eval(`document.getElementById('keyBox').hidden = true; document.getElementById('send').click();`);
+        check(await cdp.waitFor(`!document.getElementById('keyBox').hidden`, 15000), 'upload tệp 9 MB (3 khối) thành công');
+        const bigKey = await cdp.eval(`document.getElementById('keyOut').textContent`);
+
+        await recvPage.cdp.eval(`(function(){
+            window.__lastDownloadedSize = -1;
+            const origCreate = URL.createObjectURL.bind(URL);
+            URL.createObjectURL = function(blob) {
+                window.__lastDownloadedSize = blob.size;
+                return origCreate(blob);
+            };
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(bigKey)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await recvPage.cdp.waitFor(`!document.getElementById('fileResult').hidden`), 'mở Manifest tệp 9 MB tức thì');
+        check((await recvPage.cdp.eval(`document.getElementById('fileNameOut').textContent`)) === 'du-lieu-lon-9mb.bin', 'giải mã đúng tên tệp 9 MB');
+        check(/3 khối/.test(await recvPage.cdp.eval(`document.getElementById('fileSizeOut').textContent`)), 'hiển thị rõ 3 khối ở khung Nhận');
+
+        await recvPage.cdp.eval(`document.getElementById('downloadFileBtn').click()`);
+        check(await recvPage.cdp.waitFor(`window.__lastDownloadedSize === ${9 * 1024 * 1024}`, 15000),
+            'tải xuống & giải mã ghép đủ đúng 9 MB từ 3 khối');
+
         /* -------- lỗi JS -------- */
         const errors = cdp.errors.concat(recvPage.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');

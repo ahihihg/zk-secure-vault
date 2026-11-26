@@ -1,271 +1,77 @@
 # 05 — Đọc code
 
-Tài liệu này dẫn bạn đi qua từng file theo đúng thứ tự nên đọc.
+Tài liệu này dẫn bạn đi qua từng file theo đúng thứ tự nên đọc để nắm trọn cơ chế mã hoá chia khối và lưu trữ Hybrid.
 
 ## Cây file
 
 ```
-src/crypto.js     462 dòng   lõi mã hoá (HKDF, AES-256-GCM, gói v1 & v2) — đọc trước
-src/keycode.js    178 dòng   định dạng key ZKV1-… (Base64URL) — đọc sau
+src/crypto.js     884 dòng   lõi mã hoá (HKDF, AES-256-GCM, gói v1/v2 & STREAM AEAD chia khối v3/v4)
+src/keycode.js    178 dòng   định dạng key ZKV1-… (Base64URL, 43 ký tự)
 src/s3.js         185 dòng   client MinIO S3 thuần Node.js (AWS Signature v4)
-src/server.js     563 dòng   HTTP API + SQLite (metadata) + MinIO S3 (bản mã) + tự bật Docker MinIO
-public/app.js     506 dòng   luồng giao diện (gửi/nhận/tải tệp/sửa/xoá)
-public/index.html 119 dòng   2 cột: Gửi / Nhận
-public/style.css  410 dòng   giao diện
+src/server.js     889 dòng   HTTP API + SQLite (secrets & secret_chunks) + MinIO S3 + dọn rác
+public/app.js     792 dòng   luồng giao diện: cắt tệp bằng file.slice(4 MB), upload/download đa luồng
+public/index.html 121 dòng   giao diện 2 cột Gửi / Nhận + thanh tiến trình <progress>
+public/style.css  444 dòng   giao diện & thanh tiến trình tuân thủ CSP chặt
 ```
 
 ## Thứ tự đọc đề xuất
 
-1. `src/crypto.js` — hiểu dữ liệu (văn bản và tệp đính kèm) được mã hoá thế nào.
-2. `src/keycode.js` — hiểu vì sao key trông như vậy.
-3. `src/s3.js` — hiểu cách server ký AWS Signature v4 để nói chuyện với MinIO S3.
-4. `src/server.js` — hiểu server làm gì (rất ít, giữ nguyên zero-knowledge).
-5. `public/app.js` — hiểu toàn bộ luồng giao diện.
-6. Quay lại `test/*.test.js` và `test/e2e.cjs` — thấy mỗi khẳng định trong tài liệu được kiểm chứng ở đâu.
+1. `src/crypto.js` — nắm cách dẫn xuất khoá và cách đóng gói cả gói đơn (v1/v2) lẫn tệp lớn chia khối (v3 Manifest + v4 khối `.part`).
+2. `src/keycode.js` — hiểu cách mã hoá 32 byte sang chuỗi `ZKV1-…`.
+3. `src/s3.js` — hiểu cách ký AWS Signature v4 kết nối MinIO S3 không cần thư viện ngoài.
+4. `src/server.js` — xem bảng `secret_chunks`, kiểm tra tính liên tục của các khối và cơ chế tự động dọn rác.
+5. `public/app.js` — xem cách trình duyệt xử lý tệp hàng GB mà chỉ dùng vài chục MB RAM.
 
 ---
 
-## src/crypto.js
+## 1. src/crypto.js
 
-### Hằng số (dòng 39–49)
+### Các hằng số phiên bản
+- `VERSION = 0x01`: gói đơn chỉ chứa văn bản.
+- `VERSION_PAYLOAD = 0x02`: gói đơn gộp văn bản + tệp nhỏ (tương thích ngược).
+- `VERSION_CHUNKED = 0x03`: gói **Manifest** lưu tại `<id>.zkv`, chứa văn bản + thông tin giải mã tệp chia khối (`name`, `type`, `size`, `blobId`, `fileKey`, `noncePrefix`, `chunkSize`, `totalChunks`).
+- `VERSION_CHUNK_PART = 0x04`: gói nhị phân của từng khối `.part` lưu tại `<id>/<blobId>/<i>.part`.
+- `DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024` (4 MB bản rõ cho mỗi khối).
 
-```js
-const VERSION = 0x01;          // gói v1: chỉ văn bản
-const VERSION_PAYLOAD = 0x02;  // gói v2: văn bản + tệp đính kèm (mã hoá cả tên/MIME)
-const KEY_BYTES = 32;
-const IV_BYTES = 12;
-const TAG_BYTES = 16;
-const HEADER_BYTES = 1 + IV_BYTES;   // 13
-```
-
-`HEADER_BYTES` là chỗ hay bị sửa nhầm nhất. Nó là `version + IV` vì cả hai đều nằm trước
-phần bản mã trong gói tin.
-
-### `deriveKeys(rootKey)` — [src/crypto.js:172](../src/crypto.js#L172)
-
-Đây là hàm quan trọng nhất của dự án. Nó nhận 32 byte và trả về ba thứ:
-
-```js
-{ encKey, authKey, authKeyB64, id }
-```
-
-Đoạn đáng chú ý:
-
-```js
-const [encBits, authBits] = await Promise.all([
-    derive(HKDF_INFO_ENC),    // info = "zkv1/enc"
-    derive(HKDF_INFO_AUTH)    // info = "zkv1/auth"
-]);
-```
-
-Hai lần gọi `deriveBits` với `info` khác nhau cho ra hai khoá **không liên quan gì tới
-nhau**. Đây là lý do lộ `authKey` không kéo theo lộ `encKey`.
-
-`id` được tính bằng `digest('SHA-256', "zkv1/id" ‖ authKey)` rồi lấy 16 byte đầu — xem
-dòng 208–212.
-
-### `encryptText(text, rootKey)` — [src/crypto.js:227](../src/crypto.js#L227)
-
-Ba việc, theo thứ tự:
-
-1. `deriveKeys()` để lấy `encKey`.
-2. Sinh IV 12 byte ngẫu nhiên **mỗi lần gọi**.
-3. `subtle.encrypt` với `additionalData: Uint8Array.of(VERSION)`.
-
-Lưu ý `sealed` mà WebCrypto trả về là `bản mã ‖ tag` gộp chung. Ta không tách thẻ ra ngoài;
-khi giải mã chỉ cần đưa cả cục vào `subtle.decrypt`.
-
-Cuối hàm ghép gói tin:
-
-```js
-const container = new Uint8Array(HEADER_BYTES + sealed.length);
-container[0] = VERSION;
-container.set(iv, 1);
-container.set(sealed, HEADER_BYTES);
-```
-
-### `decryptText(container, rootKey)` — [src/crypto.js:261](../src/crypto.js#L261)
-
-Thứ tự kiểm tra quan trọng:
-
-1. Độ dài tối thiểu (`29` byte) → `BAD_CONTAINER`.
-2. Byte version → `BAD_VERSION`.
-3. Gọi `subtle.decrypt`; **mọi lỗi** đều quy về `AUTH_FAILED`.
-
-Bước 3 cố tình không phân biệt "sai khoá" với "dữ liệu bị sửa", vì GCM cũng không phân
-biệt được — và việc tách hai thông báo khác nhau sẽ tạo ra một oracle nhỏ cho kẻ tấn công.
-
-### `encryptPayload(payload, rootKey)` & `decryptPayload(container, rootKey)` — [src/crypto.js:316](../src/crypto.js#L316), [373](../src/crypto.js#L373)
-
-Dùng cho gói tin **v2 (`0x02`)** chứa văn bản kèm tệp đính kèm:
-
-1. `encryptPayload()` ghép `[4 byte uint32 BE độ dài JSON] + [JSON { text, file: { name, type, size } }] + [bytes tệp]` thành 1 plaintext rồi mã hoá AES-256-GCM với `AAD = [0x02]`.
-2. `decryptPayload()` kiểm tra `raw[0]`: nếu là `0x01` thì gọi `decryptText()` và trả `{ text, file: null }` (tương thích ngược v1); nếu là `0x02` thì giải mã và tách lại `text` cùng `file: { name, type, size, data }`.
+### Nhóm hàm STREAM AEAD cho tệp lớn
+- **`createFileCipher(options)`**: sinh mới (hoặc khôi phục từ Manifest) bộ thông số riêng cho tệp gồm `fileKey` (32B), `blobId` (32 hex), `noncePrefix` (8B) và `CryptoKey` AES-GCM.
+- **`buildChunkIvAndAad(cipher, index, isLast)`**:
+  - Ghép `IV` 12 byte = `noncePrefix (8B) ‖ uint32_be(index) (4B)` (không bao giờ trùng IV giữa các khối).
+  - Ghép `AAD` 38 byte = `0x04 ‖ ASCII(blobId) ‖ uint32_be(index) ‖ (isLast ? 0x01 : 0x00)` (chống đảo thứ tự khối, chống cắt cụt khối cuối, chống chép khối từ tệp khác).
+- **`encryptChunk` & `decryptChunk`**: mã hoá / giải mã một lát cắt 4 MB.
+- **`encryptManifest` & `decryptManifest`**: đóng gói / mở gói Manifest v3 bằng `encKey` dẫn xuất từ Master Key `K`.
+- **`decryptPayload(container, rootKey)`**: điểm vào thống nhất ở phía nhận — tự động nhận diện `0x01`, `0x02` hoặc `0x03`.
+- **`splitAndEncryptBytes` & `decryptAndJoinChunks`**: tiện ích chạy trọn vòng trên mảng byte cho môi trường Node.js và bộ kiểm thử.
 
 ---
 
-## src/keycode.js
+## 2. src/server.js
 
-### `encode(bytes)` — [src/keycode.js:115](../src/keycode.js#L115)
+### Hai bảng SQLite trong `data/vault.db`
+1. `secrets (id, created_at, expires_at)`: giữ nguyên 3 cột cho gói chính `<id>.zkv`.
+2. `secret_chunks (secret_id, blob_id, chunk_index, size, created_at, expires_at)`: theo dõi từng khối `<secret_id>/<blob_id>/<chunk_index>.part` trên MinIO. Không lưu tên tệp hay bất kỳ nội dung rõ nào.
 
-```
-32 byte → Base64URL (43 ký tự) → gắn tiền tố → "ZKV1-…"
-```
-
-### `decode(text)` — [src/keycode.js:141](../src/keycode.js#L141)
-
-Kiểm tra theo thứ tự:
-
-| Bước | Nếu sai |
-|---|---|
-| rỗng | "Chưa nhập key." |
-| độ dài ≠ 43 | "Key phải có 43 ký tự (không tính tiền tố)…" |
-| ký tự ngoài bảng Base64URL | "Ký tự không hợp lệ trong key…" |
-| bit đệm ≠ 0 | "Key bị sai ở ký tự cuối (hoặc đã bị cắt cụt)…" |
-
-### `normalize(input)` — [src/keycode.js:129](../src/keycode.js#L129)
-
-Chỉ làm hai việc: bỏ khoảng trắng (kể cả xuống dòng khi copy) và bỏ tiền tố `ZKV1-`.
-
-Điều **không** làm: không đổi hoa/thường và không bỏ dấu `-` trong phần dữ liệu,
-vì cả hai đều mang thông tin. Đó cũng là lý do key không chia nhóm bằng gạch nối
-như các định dạng thân thiện với người đọc khác.
+### Các hàm xử lý khối quan trọng
+- **`handlePutChunk`** (`PUT /api/secret/chunk`): xác thực `authKey` → kiểm tra `blobId`, `index`, byte đầu `0x04` → cộng tổng dung lượng các khối hiện có để chặn nếu vượt `maxTotalBytes` (mặc định **2 GB**) → đẩy lên MinIO và ghi `secret_chunks`.
+- **`handleGetChunk`** (`GET /api/secret/chunk`): kiểm tra hạn TTL của cả bản ghi gốc lẫn khối → trả bytes `.part` từ MinIO.
+- **`handleListChunks`** (`GET /api/secret/chunks`): trả mảng `uploadedIndices` đã có mặt trên server để hỗ trợ tiếp tục upload khi đứt mạng.
+- **`validateManifestBlob`**: khi client gọi `POST` hoặc `PUT /api/secret` với gói `0x03`, server kiểm tra tất cả khối từ `0` đến `N-1` đã tải lên đầy đủ, không bị hổng khối nào ở giữa (`INCOMPLETE_CHUNKS`).
+- **`purgeOtherBlobsForSecret` & `purgeAllChunksForSecret` & `sweepExpired`**: đảm bảo mỗi khi người dùng đổi sang tệp mới, gỡ tệp, xoá bản ghi, hết hạn 7 ngày hoặc bỏ dở upload giữa chừng, toàn bộ các file `.part` dư thừa trên MinIO đều được thu dọn sạch sẽ.
 
 ---
 
-## src/s3.js
+## 3. public/app.js
 
-Client kết nối MinIO / S3 viết thuần Node.js (không dùng AWS SDK), mặc định khớp với `docker-compose.yml` (`http://127.0.0.1:9000`, bucket `zk-vault`).
-
-- **`signRequest(method, objectKey, bodyBuffer)`** ([src/s3.js:57](../src/s3.js#L57)): cài đặt chuẩn **AWS4-HMAC-SHA256** (băm payload SHA-256, tạo Canonical Request, dẫn xuất 4 bước `kDate → kRegion → kService → kSigning`, sinh header `Authorization`).
-- **`ensureBucket()`** ([src/s3.js:119](../src/s3.js#L119)): kiểm tra `HEAD /<bucket>`, nếu `404` thì tự tạo bucket bằng `PUT`.
-- **`putObject` / `getObject` / `deleteObject`** ([src/s3.js:135](../src/s3.js#L135), [151](../src/s3.js#L151), [165](../src/s3.js#L165)): đẩy, tải và xoá bản mã `<id>.zkv` trên MinIO.
-
----
-
-## src/server.js
-
-### `idFromAuthKey(token)` — [src/server.js:146](../src/server.js#L146)
-
-```js
-crypto.createHash('sha256').update('zkv1/id').update(auth).digest().subarray(0, 16)
-```
-
-Phải khớp **chính xác** với client ([src/crypto.js:209](../src/crypto.js#L209)): cùng chuỗi
-miền `"zkv1/id"`, cùng thứ tự nối. Lệch một byte là server tính ra `id` khác và không bao
-giờ tìm thấy dữ liệu.
-
-### `handlePost` — [src/server.js:237](../src/server.js#L237)
-
-```
-rate limit → kiểm Authorization → đọc body (≤ maxBytes) → kiểm độ dài → PUT MinIO (<id>.zkv) → ghi metadata SQLite
-```
-
-Điểm cần nhớ: **không có tham số `id` từ client**. Server tự suy ra.
-
-### `handleGet` — [src/server.js:282](../src/server.js#L282)
-
-```
-rate limit → Authorization → id → tìm metadata trong SQLite → kiểm hạn → GET <id>.zkv từ MinIO → trả bytes
-```
-
-Ba nhánh trả về, và chúng cố tình giống nhau ở tầng HTTP (đều `404`), chỉ khác `message`:
-không tìm thấy, hết hạn, hoặc không có object trên MinIO.
-
-### `handlePut` — [src/server.js:319](../src/server.js#L319)
-
-```
-rate limit → Authorization → id → kiểm bản ghi tồn tại & còn hạn → đọc body → kiểm độ dài → ghi đè <id>.zkv trên MinIO + gia hạn TTL trong SQLite
-```
-
-Khác với `POST`: `PUT` đòi hỏi bản ghi đã tồn tại và chưa hết hạn, nếu không trả `404`.
-Server vẫn không biết nội dung mới là gì — chỉ thay cục byte bản mã theo cùng `id`.
-
-### `handleDelete` — [src/server.js:374](../src/server.js#L374)
-
-```
-rate limit → Authorization → id → kiểm tồn tại & còn hạn → xoá <id>.zkv khỏi MinIO & metadata khỏi SQLite → trả 200
-```
-
-Xoá xong trả `{ ok: true, id }`. Nếu gọi lại lần nữa với cùng key sẽ trả `404`.
-
-### `readBody` — [src/server.js:207](../src/server.js#L207)
-
-Đọc body theo từng chunk, cộng dồn kích thước và cắt ngay khi vượt hạn mức. Chú ý: khi vượt
-giới hạn, hàm **không huỷ socket ngay** mà để router còn kịp trả `413` cho client — huỷ sớm
-thì client chỉ thấy "connection reset" thay vì một thông báo tử tế.
-
-### Router & Tự khởi động MinIO — [src/server.js:440](../src/server.js#L440), [497](../src/server.js#L497)
-
-- Router rất ngắn: hai đường API (`/api/health`, `/api/secret` với `GET`/`POST`/`PUT`/`DELETE`), còn lại là file tĩnh. File tĩnh được chặn thoát thư mục bằng `file.startsWith(path.resolve(publicDir))` ([src/server.js:413](../src/server.js#L413)).
-- `ensureMinioReady()` ([src/server.js:497](../src/server.js#L497)): khi chạy `node src/server.js`, tự kiểm tra MinIO; nếu chưa chạy thì tự gọi `docker compose up -d` rồi chờ tối đa 20 giây đến khi bucket `zk-vault` sẵn sàng (báo lỗi rõ và dừng nếu Docker chưa mở).
-- Bảng SQLite chỉ có 3 cột `(id, created_at, expires_at)` và có đoạn tự động di trú (migration) nếu gặp file `vault.db` cũ từng có cột `body BLOB`.
-
----
-
-## public/app.js
-
-### `refreshCounter()` — [public/app.js:56](../public/app.js#L56)
-
-Đếm từ bằng `text.trim().split(/\s+/).length` và khoá nút gửi khi vượt 200.
-Đây là **giới hạn phía client**; server không kiểm tra số từ (xem "Giới hạn" ở README).
-
-### `sendText()` — [public/app.js:103](../public/app.js#L103)
-
-```js
-const rootKey = ZKCrypto.randomKey();
-const sealed = selectedSendFile
-    ? await ZKCrypto.encryptPayload({ text, file: { name, type, data: fileBuf } }, rootKey)
-    : await ZKCrypto.encryptText(text, rootKey);
-await fetch('/api/secret', { method: 'POST', headers: { Authorization: 'Bearer ' + sealed.authKeyB64 }, body: sealed.container });
-$('keyOut').textContent = ZKKeycode.encode(rootKey);
-```
-
-Nếu có tệp đính kèm (≤ 20 MB), client đọc `ArrayBuffer` và dùng gói **v2** (`encryptPayload`); nếu chỉ có văn bản thì dùng gói **v1** (`encryptText`). `rootKey` chỉ sống trong biến cục bộ.
-
-### Tải tệp sau giải mã (`#downloadFileBtn`) — [public/app.js:240](../public/app.js#L240)
-
-Tạo `Blob` từ `activeFile.data` (`Uint8Array` trên RAM), tạo URL tạm bằng `URL.createObjectURL(blob)` để kích hoạt tải xuống với đúng tên tệp gốc và tự gọi `URL.revokeObjectURL()` sau 3 giây.
-
-### `openText(rawKey)` — [public/app.js:310](../public/app.js#L310)
-
-```js
-const rootKey = ZKKeycode.decode(rawKey);              // 1. key -> 32 byte
-const derived = await ZKCrypto.deriveKeys(rootKey);    // 2. -> authKey, id
-// 3. GET /api/secret
-const container = new Uint8Array(await res.arrayBuffer());
-const payload = await ZKCrypto.decryptPayload(container, rootKey); // 4. giải mã
-```
-
-Khi giải mã thành công, `activeRootKey` và `activeAuthKeyB64` được giữ trong RAM của trang
-để phục vụ ngay cho thao tác **Sửa** và **Xoá** (và bị xoá sạch khi đổi key hoặc xoá xong).
-
-### `saveEditedText()` — [public/app.js:374](../public/app.js#L374)
-
-Khi người dùng bấm **Sửa nội dung** → **Lưu thay đổi**:
-
-```js
-const sealed = pendingEditFile
-    ? await ZKCrypto.encryptPayload({ text, file: pendingEditFile }, activeRootKey)
-    : await ZKCrypto.encryptText(text, activeRootKey);
-await fetch('/api/secret', { method: 'PUT', headers: { Authorization: 'Bearer ' + sealed.authKeyB64 }, body: sealed.container });
-```
-
-Hàm mã hoá lại dùng đúng `activeRootKey` nhưng luôn sinh **IV 12 byte ngẫu nhiên mới**,
-nhờ đó key cũ vẫn giữ nguyên mà không vi phạm yêu cầu duy nhất của nonce AES-GCM.
-
-### Xử lý nút Xoá (`#delBtn`) — [public/app.js:429](../public/app.js#L429)
-
-Gửi `DELETE /api/secret` kèm `Authorization: Bearer <activeAuthKeyB64>`. Khi thành công,
-ẩn khung kết quả, xoá `activeRootKey`/`activeAuthKeyB64` khỏi bộ nhớ và thông báo key
-không còn mở được nữa.
-
-### Xử lý ô nhập key — [public/app.js:464](../public/app.js#L464)
-
-Không có nút "Mở": mỗi lần người dùng gõ/dán, ta kiểm tra định dạng; nếu hợp lệ thì hẹn
-250 ms rồi tự động gọi `openText`. Nhờ vậy dán key là thấy kết quả ngay.
-
-Biến `lastKey` chặn việc gọi lại API liên tục khi văn bản trong ô không đổi.
+### Bí quyết xử lý tệp hàng GB không tràn RAM trình duyệt
+1. **Lúc chọn tệp (`#fileIn`, `#editFileIn`):** Tuyệt đối **không** gọi `file.arrayBuffer()` trên cả tệp. Trang chỉ giữ đối tượng tham chiếu `File` của trình duyệt (tốn 0 byte cho nội dung tệp).
+2. **Lúc tải lên (`uploadFileInChunks`):**
+   - Dùng 3 worker chạy song song (`UPLOAD_CONCURRENCY = 3`).
+   - Mỗi worker chỉ cắt đúng một miếng 4 MB từ ổ cứng qua `fileObj.slice(start, end).arrayBuffer()`, mã hoá thành `.part` rồi `PUT` lên server (có tự động retry tối đa 3 lần nếu lỗi mạng tạm thời).
+   - Xong miếng nào bộ thu gom rác (GC) giải phóng ngay miếng đó → RAM trình duyệt luôn giữ ở mức thấp (~15–25 MB) dù gửi tệp 2 GB.
+3. **Lúc tải xuống (`downloadChunkedFile`):**
+   - Tải theo cửa sổ trượt 4 khối mỗi nhịp (`DOWNLOAD_CONCURRENCY = 4`).
+   - Ngay khi `ZKCrypto.decryptChunk()` trả về `Uint8Array` 4 MB đã xác thực, hàm gói ngay vào `new Blob([plainChunk])` để trình duyệt chuyển sang vùng nhớ **Blob Storage** (tự động đẩy xuống đĩa tạm nếu tệp lớn, không làm đầy V8 JS Heap!).
+   - Cuối cùng ghép `new Blob(partBlobs, { type })` (chỉ nối tham chiếu, không copy lại mảng byte khổng lồ) và kích hoạt tải xuống máy người dùng.
 
 ---
 
@@ -273,8 +79,6 @@ Biến `lastKey` chặn việc gọi lại API liên tục khi văn bản trong 
 
 | Nếu sửa chỗ này | Phải sửa kèm |
 |---|---|
-| Chuỗi miền `"zkv1/id"` | cùng lúc ở client và server, nếu không sẽ không tìm thấy dữ liệu |
-| `HEADER_BYTES` | phần ghép và tách IV trong `encryptText` / `decryptText` |
-| Đổi bảng chữ cái của key | key dài thêm 13 ký tự nếu quay lại Base32; phải sửa `encode`/`decode` và mọi chỗ hiển thị key |
-| Đổi `additionalData` | cả `encryptText` và `decryptText` phải đổi giống nhau |
-| Thêm endpoint mới | nhớ kiểm `Authorization` và rate limit trước khi đọc body |
+| Cấu trúc `AAD` hoặc `NONCE_PREFIX_BYTES` trong `crypto.js` | cả `encryptChunk` và `decryptChunk` đều đi qua `buildChunkIvAndAad()` nên phải giữ đồng bộ nếu có dữ liệu cũ |
+| Đường dẫn `<id>/<blobId>/<index>.part` | đồng bộ giữa `chunkObjectKey()` trong `server.js` và các hàm dọn rác `purge*` / `sweepExpired` |
+| Đổi CSP `style-src 'self'` | thanh tiến trình đang dùng `<progress value="…">` chuẩn HTML5 để không cần inline `style="width:…"` — tránh sửa sang inline style làm vi phạm CSP |

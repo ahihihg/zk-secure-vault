@@ -503,3 +503,228 @@ test('tự động di trú database cũ có cột body BLOB sang schema Hybrid c
         fs.rmSync(dataDir, { recursive: true, force: true });
     }
 });
+
+/* ---------------- Tệp lớn chia khối (/api/secret/chunk & /chunks) ---------------- */
+
+test('tệp lớn chia khối (v3/v4): tải nhiều khối, mở lại, sửa dọn blob cũ và xoá sạch trên MinIO', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+
+        // Tạo tệp giả lập 9.000 byte, cắt mỗi khối 2.048 byte -> 5 khối
+        const rawData = new Uint8Array(9000);
+        for (let i = 0; i < rawData.length; i++) rawData[i] = (i * 17 + 3) & 0xff;
+
+        const split = await zk.splitAndEncryptBytes(rawData, { chunkSize: 2048 });
+        assert.equal(split.totalChunks, 5);
+
+        // 1. Đẩy từng khối .part lên /api/secret/chunk
+        for (let idx = 0; idx < split.parts.length; idx++) {
+            const upPart = await fetch(
+                `${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=${idx}`,
+                {
+                    method: 'PUT',
+                    headers: auth(derived.authKeyB64),
+                    body: split.parts[idx]
+                }
+            );
+            assert.equal(upPart.status, 201);
+        }
+
+        // 2. Tra cứu danh sách khối đã tải lên (phục vụ resume)
+        const listRes = await fetch(
+            `${s.base}/api/secret/chunks?blobId=${split.cipher.blobId}`,
+            { headers: auth(derived.authKeyB64) }
+        );
+        assert.equal(listRes.status, 200);
+        const listInfo = await listRes.json();
+        assert.deepEqual(listInfo.uploadedIndices, [0, 1, 2, 3, 4]);
+
+        // 3. Chốt Manifest v3 qua POST /api/secret kèm X-ZKV-Blob-Id
+        const manifest = await zk.encryptManifest(
+            {
+                text: 'Bản thiết kế hệ thống nhiều khối',
+                file: {
+                    name: 'kien-truc-lon.bin',
+                    type: 'application/octet-stream',
+                    size: rawData.length,
+                    blobId: split.cipher.blobId,
+                    fileKey: split.cipher.fileKey,
+                    noncePrefix: split.cipher.noncePrefix,
+                    chunkSize: 2048,
+                    totalChunks: split.totalChunks
+                }
+            },
+            rootKey
+        );
+
+        const postRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: {
+                ...auth(manifest.authKeyB64),
+                'X-ZKV-Blob-Id': split.cipher.blobId
+            },
+            body: manifest.container
+        });
+        assert.equal(postRes.status, 201);
+        const postInfo = await postRes.json();
+        assert.ok(postInfo.chunkBytes > rawData.length);
+        assert.equal(s.s3.objects.has(`${derived.id}/${split.cipher.blobId}/0.part`), true);
+        assert.equal(s.s3.objects.has(`${derived.id}/${split.cipher.blobId}/4.part`), true);
+
+        // 4. Máy người nhận: tải Manifest vài trăm byte, sau đó tải từng khối và ghép lại
+        const getManifestRes = await fetch(`${s.base}/api/secret`, {
+            headers: auth(derived.authKeyB64)
+        });
+        assert.equal(getManifestRes.status, 200);
+        const opened = await zk.decryptPayload(new Uint8Array(await getManifestRes.arrayBuffer()), rootKey);
+        assert.equal(opened.file.chunked, true);
+        assert.equal(opened.file.name, 'kien-truc-lon.bin');
+
+        const downloadedParts = [];
+        for (let idx = 0; idx < opened.file.totalChunks; idx++) {
+            const pRes = await fetch(
+                `${s.base}/api/secret/chunk?blobId=${opened.file.blobId}&index=${idx}`,
+                { headers: auth(derived.authKeyB64) }
+            );
+            assert.equal(pRes.status, 200);
+            downloadedParts.push(new Uint8Array(await pRes.arrayBuffer()));
+        }
+        const rebuilt = await zk.decryptAndJoinChunks(downloadedParts, opened.file);
+        assert.deepEqual(rebuilt, rawData);
+
+        // 5. PUT cập nhật sang chỉ văn bản (bỏ tệp) -> toàn bộ .part của blob cũ phải bị dọn sạch
+        const textOnly = await zk.encryptText('Đã gỡ tệp lớn, chỉ giữ ghi chú', rootKey);
+        const putRes = await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(textOnly.authKeyB64),
+            body: textOnly.container
+        });
+        assert.equal(putRes.status, 200);
+
+        const remainChunks = s.vault.db
+            .prepare('SELECT COUNT(*) AS n FROM secret_chunks WHERE secret_id = ?')
+            .get(derived.id);
+        assert.equal(remainChunks.n, 0);
+        assert.equal(s.s3.objects.has(`${derived.id}/${split.cipher.blobId}/0.part`), false);
+
+        // 6. DELETE xoá nốt secret
+        const delRes = await fetch(`${s.base}/api/secret`, {
+            method: 'DELETE',
+            headers: auth(derived.authKeyB64)
+        });
+        assert.equal(delRes.status, 200);
+    } finally {
+        await s.close();
+    }
+});
+
+test('chốt Manifest v3 khi thiếu khối ở giữa hoặc thiếu X-ZKV-Blob-Id bị chặn 400', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const split = await zk.splitAndEncryptBytes(new Uint8Array(5000), { chunkSize: 2000 }); // 3 khối: 0, 1, 2
+
+        // Cố tình chỉ tải lên khối 0 và khối 2 (bỏ sót khối 1)
+        for (const idx of [0, 2]) {
+            await fetch(`${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=${idx}`, {
+                method: 'PUT',
+                headers: auth(derived.authKeyB64),
+                body: split.parts[idx]
+            });
+        }
+
+        const manifest = await zk.encryptManifest(
+            {
+                text: 'thiếu khối 1',
+                file: {
+                    name: 'loi.bin',
+                    type: 'application/octet-stream',
+                    size: 5000,
+                    blobId: split.cipher.blobId,
+                    fileKey: split.cipher.fileKey,
+                    noncePrefix: split.cipher.noncePrefix,
+                    chunkSize: 2000,
+                    totalChunks: 3
+                }
+            },
+            rootKey
+        );
+
+        // Thiếu X-ZKV-Blob-Id -> 400 BAD_BLOB_ID
+        const noHeaderRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(derived.authKeyB64),
+            body: manifest.container
+        });
+        assert.equal(noHeaderRes.status, 400);
+        assert.equal((await noHeaderRes.json()).error, 'BAD_BLOB_ID');
+
+        // Có X-ZKV-Blob-Id nhưng lủng khối 1 -> 400 INCOMPLETE_CHUNKS
+        const gapRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: { ...auth(derived.authKeyB64), 'X-ZKV-Blob-Id': split.cipher.blobId },
+            body: manifest.container
+        });
+        assert.equal(gapRes.status, 400);
+        assert.equal((await gapRes.json()).error, 'INCOMPLETE_CHUNKS');
+    } finally {
+        await s.close();
+    }
+});
+
+test('tổng dung lượng các khối vượt maxTotalBytes bị chặn 413', async () => {
+    const s = await startServer({ maxTotalBytes: 3000 });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const split = await zk.splitAndEncryptBytes(new Uint8Array(4000), { chunkSize: 2000 }); // 2 khối ~2017 byte/khối
+
+        const r0 = await fetch(`${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=0`, {
+            method: 'PUT',
+            headers: auth(derived.authKeyB64),
+            body: split.parts[0]
+        });
+        assert.equal(r0.status, 201);
+
+        // Khối thứ 2 làm tổng dung lượng vượt 3000 byte -> 413
+        const r1 = await fetch(`${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=1`, {
+            method: 'PUT',
+            headers: auth(derived.authKeyB64),
+            body: split.parts[1]
+        });
+        assert.equal(r1.status, 413);
+    } finally {
+        await s.close();
+    }
+});
+
+test('sweepExpired dọn sạch cả khối mồ côi (upload dở dang chưa chốt Manifest)', async () => {
+    let clock = Date.now();
+    const s = await startServer({ now: () => clock, ttlSeconds: 60 });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const split = await zk.splitAndEncryptBytes(new Uint8Array(1000), { chunkSize: 1000 });
+
+        await fetch(`${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=0`, {
+            method: 'PUT',
+            headers: auth(derived.authKeyB64),
+            body: split.parts[0]
+        });
+        assert.equal(s.s3.objects.has(`${derived.id}/${split.cipher.blobId}/0.part`), true);
+
+        // Người dùng đóng tab luôn không gọi POST /api/secret; sau khi quá hạn TTL, sweepExpired dọn sạch
+        clock += 61_000;
+        s.vault.sweepExpired();
+        await new Promise((r) => setTimeout(r, 20));
+
+        const cnt = s.vault.db.prepare('SELECT COUNT(*) AS n FROM secret_chunks').get().n;
+        assert.equal(cnt, 0);
+        assert.equal(s.s3.objects.has(`${derived.id}/${split.cipher.blobId}/0.part`), false);
+    } finally {
+        await s.close();
+    }
+});

@@ -8,22 +8,84 @@ Mọi endpoint dữ liệu đều yêu cầu header:
 Authorization: Bearer <authKey Base64URL, 43 ký tự>
 ```
 
-`authKey` là giá trị dẫn xuất từ key người dùng (xem [02-thuật toán](02-thuat-toan.md#bước-2--dẫn-xuất-ba-giá-trị-bằng-hkdf)),
-**không phải** key `ZKV1-…`. Người dùng không bao giờ nhìn thấy `authKey`.
+`authKey` là giá trị dẫn xuất từ key người dùng (xem [02-thuật toán](02-thuat-toan.md#bước-2--dẫn-xuất-ba-giá-trị-bằng-hkdf)), **không phải** key `ZKV1-…`.
 
-## Tổng quan
+## Tổng quan các Endpoint
 
-| Method | Đường dẫn | Body | Trả về |
-|---|---|---|---|
-| `POST` | `/api/secret` | gói tin nhị phân v1 hoặc v2 (29 byte – 25 MB) | `201` + JSON |
-| `GET` | `/api/secret` | — | `200` + bytes gói tin |
-| `PUT` | `/api/secret` | gói tin nhị phân mới v1 hoặc v2 (29 byte – 25 MB) | `200` + JSON |
-| `DELETE` | `/api/secret` | — | `200` + JSON |
-| `GET` | `/api/health` | — | `200` + JSON |
+| Method | Đường dẫn | Query / Header phụ | Body | Trả về |
+|---|---|---|---|---|
+| `POST` | `/api/secret` | `X-ZKV-Blob-Id` (nếu là gói v3) | gói v1, v2 hoặc Manifest v3 (29 B – 25 MB) | `201` + JSON |
+| `GET` | `/api/secret` | — | — | `200` + bytes `<id>.zkv` |
+| `PUT` | `/api/secret` | `X-ZKV-Blob-Id` (nếu là gói v3) | gói v1, v2 hoặc Manifest v3 mới | `200` + JSON |
+| `DELETE` | `/api/secret` | — | — | `200` + JSON |
+| `PUT` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | gói khối `.part` (`0x04`, 17 B – 8 MB) | `201` + JSON |
+| `GET` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | — | `200` + bytes `.part` |
+| `GET` | `/api/secret/chunks` | `?blobId=<32hex>` | — | `200` + JSON danh sách khối |
+| `GET` | `/api/health` | — | — | `200` + JSON |
 
-## POST /api/secret
+---
 
-Lưu một gói tin. Server băm `authKey` để ra `id` rồi ghi đè nếu `id` đã tồn tại.
+## 1. PUT /api/secret/chunk
+
+Tải lên một khối bản mã `.part` của tệp lớn trước khi chốt Manifest.
+
+**Query Parameters**
+- `blobId`: chuỗi 32 ký tự hex chữ thường (`/^[0-9a-f]{32}$/`) do client sinh ngẫu nhiên cho tệp.
+- `index`: số nguyên không âm (`0 <= index < 10000`), chỉ số thứ tự của khối.
+
+**Body:** Gói nhị phân có byte đầu `0x04` (`VERSION_CHUNK_PART`) theo sau là `ciphertext ‖ 16B GCM tag`.
+
+**Response `201`**
+```json
+{
+  "ok": true,
+  "id": "110ceb4b4b5810c5fe78756e32c6f7a5",
+  "blobId": "8f3a9c1204e7b5d19a003ef812cd4490",
+  "index": 0,
+  "size": 4194321,
+  "storage": "minio-s3"
+}
+```
+
+**Giới hạn**
+- Mỗi khối tối đa **8 MB** (`maxChunkBytes`, khối chuẩn 4 MB bản rõ tạo ra `4.194.321` byte bản mã).
+- Tổng kích thước các khối của cùng một `blobId` tối đa **2 GB** (`maxTotalBytes`, đổi được bằng biến môi trường `MAX_FILE_MB`).
+- Tối đa **1.200 lượt tải khối lên / phút / IP**.
+
+---
+
+## 2. GET /api/secret/chunks
+
+Kiểm tra các chỉ số khối đã được lưu trên server cho một `blobId` (phục vụ tiếp tục upload / resume khi mạng chập chờn).
+
+**Query Parameters:** `?blobId=<32hex>`
+
+**Response `200`**
+```json
+{
+  "ok": true,
+  "id": "110ceb4b4b5810c5fe78756e32c6f7a5",
+  "blobId": "8f3a9c1204e7b5d19a003ef812cd4490",
+  "uploadedIndices": [0, 1, 2],
+  "totalBytes": 12582963
+}
+```
+
+---
+
+## 3. GET /api/secret/chunk
+
+Tải về đúng một khối bản mã `.part` từ MinIO S3.
+
+**Query Parameters:** `?blobId=<32hex>&index=<n>`
+
+**Response `200`:** `application/octet-stream` chứa bytes của `<id>/<blobId>/<index>.part`.
+
+---
+
+## 4. POST /api/secret
+
+Lưu gói chính `<id>.zkv` (gói v1 chỉ văn bản, gói v2 tệp nhỏ, hoặc gói Manifest v3 của tệp lớn chia khối).
 
 **Header**
 
@@ -31,204 +93,74 @@ Lưu một gói tin. Server băm `authKey` để ra `id` rồi ghi đè nếu `i
 |---|---|
 | `Authorization` | `Bearer <authKey>` |
 | `Content-Type` | `application/octet-stream` |
+| `X-ZKV-Blob-Id` | `<32hex>` *(bắt buộc nếu body là gói Manifest v3 có byte đầu `0x03`)* |
+
+Khi có `X-ZKV-Blob-Id`, server kiểm tra tất cả các khối của `blobId` đó phải liên tục từ `0` đến `N-1` (không bị khuyết khối nào ở giữa), đồng bộ hạn TTL 7 ngày cho các khối và dọn sạch các `blobId` cũ (nếu ghi đè).
 
 **Response `201`**
-
 ```json
 {
   "ok": true,
   "id": "110ceb4b4b5810c5fe78756e32c6f7a5",
-  "size": 49,
+  "size": 12583210,
+  "manifestSize": 247,
+  "chunkBytes": 12582963,
   "expiresAt": 1763513021000,
   "storage": "minio-s3"
 }
 ```
 
-`expiresAt` là mốc thời gian Unix (mili giây). Bản mã luôn được lưu trên MinIO S3 (`<id>.zkv`), còn SQLite chỉ giữ metadata (`id`, `created_at`, `expires_at`).
+---
 
-**Giới hạn**
+## 5. GET /api/secret
 
-- Tối đa **25 MB** mỗi lần gửi (`maxBytes` trong [src/server.js:33](../src/server.js#L33)) — đủ chứa văn bản + tệp đính kèm ≤ 20 MB.
-- Tối đa **20 lượt ghi (`POST`/`PUT`/`DELETE`) / phút / IP**.
-- TTL cố định 7 ngày, đặt trong `DEFAULTS.ttlSeconds`.
+Trả lại bytes của `<id>.zkv`. Với tệp lớn chia khối, response này chỉ nặng vài trăm byte (chứa Manifest đã mã hoá) nên trả về tức thì.
 
-## GET /api/secret
+---
 
-Trả lại đúng bytes đã lưu.
+## 6. PUT /api/secret
 
-**Response `200`**
+Cập nhật nội dung cho bản ghi **đã tồn tại** với cùng key cũ:
+- Nếu gửi kèm `X-ZKV-Blob-Id: <blobId>` (giữ nguyên `blobId` hiện tại khi chỉ sửa text, hoặc truyền `newBlobId` khi đổi tệp mới): server gia hạn TTL thêm 7 ngày cho `blobId` được chọn và **tự động xoá sạch các khối `.part` của mọi `blobId` cũ khác**.
+- Nếu gửi gói v1 không có `X-ZKV-Blob-Id` (gỡ bỏ tệp đính kèm): server tự động xoá sạch mọi khối `.part` từng gắn với `id` đó.
 
-| Header | Ý nghĩa |
-|---|---|
-| `Content-Type` | `application/octet-stream` |
-| `Content-Length` | độ dài gói tin |
-| `X-ZKV-Expires` | mốc hết hạn (mili giây) |
-| `Cache-Control` | `no-store` |
+---
 
-**Lưu ý:** với key sai, server trả `404` chứ không `403`. Lý do: server không có "danh sách
-chủ sở hữu" để mà phân biệt — nó chỉ băm ra một `id` rồi tra bảng. Không tìm thấy và không
-có quyền là **một vài trường hợp giống hệt nhau**, nên không rò rỉ thông tin.
+## 7. DELETE /api/secret
 
-## PUT /api/secret
+Xoá ngay lập tức `<id>.zkv`, toàn bộ các khối `<id>/<blobId>/*.part` trên MinIO S3, và các dòng tương ứng trong cả hai bảng `secrets` & `secret_chunks` của SQLite.
 
-Cập nhật bản mã mới cho một văn bản **đã tồn tại** theo đúng key cũ (giữ nguyên key `ZKV1-…`).
-Client tự mã hoá lại bằng cùng `rootKey` với **IV 12 byte ngẫu nhiên mới** trước khi gửi lên.
+---
 
-**Header**
-
-| Header | Giá trị |
-|---|---|
-| `Authorization` | `Bearer <authKey>` |
-| `Content-Type` | `application/octet-stream` |
-
-**Response `200`**
+## 8. GET /api/health
 
 ```json
 {
   "ok": true,
-  "id": "110ceb4b4b5810c5fe78756e32c6f7a5",
-  "size": 62,
-  "expiresAt": 1763513621000,
-  "storage": "minio-s3"
+  "service": "zk-vault",
+  "storage": "minio-s3",
+  "maxFileBytes": 2147483648,
+  "maxChunkBytes": 8388608,
+  "time": 1762900000000
 }
 ```
 
-**Hành vi & giới hạn**
-
-- Nếu `id` chưa tồn tại hoặc đã hết hạn → trả `404` (`NOT_FOUND` hoặc `EXPIRED`), **không** tự tạo mới như `POST`.
-- Cập nhật thành công sẽ làm mới `expiresAt` thêm 7 ngày kể từ thời điểm sửa.
-- Dùng chung hạn mức ghi (`20` lượt `POST`/`PUT`/`DELETE` / phút / IP) và giới hạn kích thước `maxBytes`.
-
-## DELETE /api/secret
-
-Xoá ngay văn bản gắn với key khỏi server (xoá cả bản ghi SQLite và object `<id>.zkv` trên MinIO S3 nếu đang bật).
-
-**Header**
-
-| Header | Giá trị |
-|---|---|
-| `Authorization` | `Bearer <authKey>` |
-
-**Response `200`**
-
-```json
-{
-  "ok": true,
-  "id": "110ceb4b4b5810c5fe78756e32c6f7a5"
-}
-```
-
-**Hành vi & giới hạn**
-
-- Nếu `id` chưa tồn tại hoặc đã hết hạn → trả `404` (`NOT_FOUND` hoặc `EXPIRED`).
-- Sau khi xoá, mọi yêu cầu `GET` / `PUT` / `DELETE` tiếp theo với cùng key đều trả `404`.
-- Dùng chung hạn mức ghi (`20` lượt / phút / IP).
-
-## GET /api/health
-
-```json
-{ "ok": true, "service": "zk-vault", "storage": "minio-s3", "time": 1762900000000 }
-```
+---
 
 ## Mã lỗi
 
 | HTTP | `error` | Khi nào |
 |---|---|---|
-| `400` | `BAD_CONTAINER` | body ngắn hơn 29 byte |
-| `401` | `UNAUTHORIZED` | thiếu/sai header `Authorization: Bearer …` hoặc `authKey` không hợp lệ |
-| `403` | `FORBIDDEN` | đường dẫn thoát khỏi thư mục public |
-| `404` | `NOT_FOUND` | không có `id` này |
-| `404` | `EXPIRED` | có nhưng đã quá hạn |
-| `405` | `METHOD_NOT_ALLOWED` | dùng phương thức khác |
-| `413` | `PAYLOAD_TOO_LARGE` | body vượt 25 MB |
-| `429` | `RATE_LIMITED` | vượt hạn mức mỗi phút |
+| `400` | `BAD_CONTAINER` | gói `/api/secret` ngắn hơn 29 byte |
+| `400` | `BAD_BLOB_ID` | thiếu hoặc sai định dạng `blobId` 32 ký tự hex |
+| `400` | `BAD_CHUNK_INDEX` | `index` không phải số nguyên hợp lệ (`0..9999`) |
+| `400` | `BAD_CHUNK` | khối `.part` ngắn hơn 17 byte hoặc byte đầu khác `0x04` |
+| `400` | `INCOMPLETE_CHUNKS` | chốt Manifest v3 khi chưa tải lên đủ và liên tục các khối `0..N-1` |
+| `401` | `UNAUTHORIZED` | thiếu/sai header `Authorization: Bearer …` |
+| `403` | `FORBIDDEN` | đường dẫn thoát khỏi thư mục `public` |
+| `404` | `NOT_FOUND` | không có `id` hoặc khối này |
+| `404` | `EXPIRED` | bản ghi đã quá hạn 7 ngày |
+| `405` | `METHOD_NOT_ALLOWED` | sai HTTP method |
+| `413` | `PAYLOAD_TOO_LARGE` | khối đơn vượt 8 MB, gói đơn vượt 25 MB, hoặc tổng các khối vượt 2 GB |
+| `429` | `RATE_LIMITED` | vượt hạn mức request mỗi phút |
 | `500` | `INTERNAL` | lỗi không lường trước |
-
-Mọi lỗi đều có dạng:
-
-```json
-{ "error": "NOT_FOUND", "message": "Không tìm thấy văn bản với key này (hoặc đã hết hạn)." }
-```
-
-## Ví dụ chạy thật
-
-Dùng đúng gói tin 49 byte ở [02-thuật toán](02-thuat-toan.md#ví-dụ-số-thật):
-
-```js
-// ví dụ-gửi.js
-const container = Buffer.from(
-    '01a171075618ebda8508cc4104156fc26280f24bdf1cb3d12291bb218a3706ef6c' +
-    '8dbffe8653c09d3d53b87a3bfcbebf2e',
-    'hex'
-);
-
-const res = await fetch('http://127.0.0.1:8787/api/secret', {
-    method: 'POST',
-    headers: {
-        // authKey ứng với key ZKV1-AAECAwQF… ở tài liệu 02
-        'Authorization': 'Bearer lN7bd6Uxz7lU9DE3BNoZn0P4aD2SvfrfdDM73ZEU5tg',
-        'Content-Type': 'application/octet-stream'
-    },
-    body: container
-});
-
-console.log(res.status, await res.json());
-// 201 { ok: true, id: '110ceb4b4b5810c5fe78756e32c6f7a5', size: 49, expiresAt: … }
-```
-
-Đọc lại:
-
-```js
-const res = await fetch('http://127.0.0.1:8787/api/secret', {
-    headers: { 'Authorization': 'Bearer lN7bd6Uxz7lU9DE3BNoZn0P4aD2SvfrfdDM73ZEU5tg' }
-});
-const bytes = new Uint8Array(await res.arrayBuffer());
-```
-
-Sửa nội dung (gửi gói tin mới đã mã hoá lại cùng key, với IV mới):
-
-```js
-const res = await fetch('http://127.0.0.1:8787/api/secret', {
-    method: 'PUT',
-    headers: {
-        'Authorization': 'Bearer lN7bd6Uxz7lU9DE3BNoZn0P4aD2SvfrfdDM73ZEU5tg',
-        'Content-Type': 'application/octet-stream'
-    },
-    body: newContainer
-});
-console.log(res.status, await res.json());
-// 200 { ok: true, id: '110ceb4b4b5810c5fe78756e32c6f7a5', size: …, expiresAt: …, storage: 'sqlite' }
-```
-
-Xoá văn bản theo key:
-
-```js
-const res = await fetch('http://127.0.0.1:8787/api/secret', {
-    method: 'DELETE',
-    headers: { 'Authorization': 'Bearer lN7bd6Uxz7lU9DE3BNoZn0P4aD2SvfrfdDM73ZEU5tg' }
-});
-console.log(res.status, await res.json());
-// 200 { ok: true, id: '110ceb4b4b5810c5fe78756e32c6f7a5' }
-```
-
-Kiểm tra server sống bằng curl:
-
-```bash
-curl http://127.0.0.1:8787/api/health
-```
-
-## Header bảo mật trên mọi response
-
-```
-Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self';
-  img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none';
-  form-action 'none'; frame-ancestors 'none'
-X-Content-Type-Options: nosniff
-Referrer-Policy: no-referrer
-Cross-Origin-Opener-Policy: same-origin
-Cross-Origin-Resource-Policy: same-origin
-```
-
-CSP nghiêm tới mức **cấm cả `<style>` và `<script>` viết inline** — đó là lý do giao diện
-phải tách thành file `app.js` và `style.css` riêng. Đổi lại, một lỗ hổng XSS (nếu có) cũng
-khó chèn được script lạ để đánh cắp key.

@@ -219,3 +219,128 @@ test('decryptPayload đọc tương thích ngược gói tin v1 (chỉ văn bả
     assert.equal(out.text, 'văn bản kiểu v1');
     assert.equal(out.file, null);
 });
+
+/* ---------------- Gói tin v3 & v4: Tệp lớn chia khối (STREAM AEAD) ---------------- */
+
+test('chia khối & giải mã trọn vòng cho tệp nhiều khối lẻ', async () => {
+    const rootKey = zk.randomKey();
+    const original = new Uint8Array(10_500);
+    for (let i = 0; i < original.length; i++) original[i] = (i * 31 + 7) & 0xff;
+
+    const { cipher, totalChunks, parts } = await zk.splitAndEncryptBytes(original, { chunkSize: 2048 });
+    assert.equal(totalChunks, 6); // 5 khối 2048B + 1 khối cuối 260B
+    assert.equal(parts.length, 6);
+    assert.equal(parts[0][0], zk.VERSION_CHUNK_PART);
+    assert.equal(parts[0].length, 1 + 2048 + 16);
+    assert.equal(parts[5].length, 1 + 260 + 16);
+
+    const manifest = await zk.encryptManifest(
+        {
+            text: 'Bản sao lưu video nhiều khối',
+            file: {
+                name: 'bai-giang-2026.mp4',
+                type: 'video/mp4',
+                size: original.length,
+                blobId: cipher.blobId,
+                fileKey: cipher.fileKey,
+                noncePrefix: cipher.noncePrefix,
+                chunkSize: cipher.chunkSize,
+                totalChunks
+            }
+        },
+        rootKey
+    );
+    assert.equal(manifest.container[0], zk.VERSION_CHUNKED);
+
+    // Manifest mã hoá không rò rỉ tên tệp hay MIME type
+    const rawManifestStr = Buffer.from(manifest.container).toString('latin1');
+    assert.equal(rawManifestStr.includes('bai-giang-2026.mp4'), false);
+    assert.equal(rawManifestStr.includes('video/mp4'), false);
+
+    const opened = await zk.decryptPayload(manifest.container, rootKey);
+    assert.equal(opened.text, 'Bản sao lưu video nhiều khối');
+    assert.equal(opened.file.chunked, true);
+    assert.equal(opened.file.name, 'bai-giang-2026.mp4');
+    assert.equal(opened.file.totalChunks, 6);
+
+    const rebuilt = await zk.decryptAndJoinChunks(parts, opened.file);
+    assert.deepEqual(rebuilt, original);
+});
+
+test('tệp rỗng (0 byte) và tệp chia hết chẵn cho chunkSize đều xử lý chính xác', async () => {
+    // 1. Tệp 0 byte -> vẫn có 1 khối xác thực dài đúng 17 byte
+    const emptySplit = await zk.splitAndEncryptBytes(new Uint8Array(0), { chunkSize: 1024 });
+    assert.equal(emptySplit.totalChunks, 1);
+    assert.equal(emptySplit.parts[0].length, zk.MIN_CHUNK_PART_BYTES);
+    const emptyOut = await zk.decryptAndJoinChunks(emptySplit.parts, {
+        size: 0,
+        blobId: emptySplit.cipher.blobId,
+        fileKey: emptySplit.cipher.fileKey,
+        noncePrefix: emptySplit.cipher.noncePrefix,
+        chunkSize: 1024,
+        totalChunks: 1
+    });
+    assert.equal(emptyOut.length, 0);
+
+    // 2. Tệp 4096 byte chia chẵn cho 2048 -> đúng 2 khối, không dư khối thứ 3
+    const exactBytes = nodeCrypto.randomBytes(4096);
+    const exactSplit = await zk.splitAndEncryptBytes(exactBytes, { chunkSize: 2048 });
+    assert.equal(exactSplit.totalChunks, 2);
+    const exactOut = await zk.decryptAndJoinChunks(exactSplit.parts, {
+        size: 4096,
+        blobId: exactSplit.cipher.blobId,
+        fileKey: exactSplit.cipher.fileKey,
+        noncePrefix: exactSplit.cipher.noncePrefix,
+        chunkSize: 2048,
+        totalChunks: 2
+    });
+    assert.deepEqual(Buffer.from(exactOut), exactBytes);
+});
+
+test('chống tráo thứ tự khối, cắt cụt khối cuối và tráo khối giữa hai tệp', async () => {
+    const dataA = nodeCrypto.randomBytes(5000);
+    const splitA = await zk.splitAndEncryptBytes(dataA, { chunkSize: 2000 });
+    assert.equal(splitA.totalChunks, 3);
+
+    const metaA = {
+        size: dataA.length,
+        blobId: splitA.cipher.blobId,
+        fileKey: splitA.cipher.fileKey,
+        noncePrefix: splitA.cipher.noncePrefix,
+        chunkSize: 2000,
+        totalChunks: 3
+    };
+
+    // 1. Đảo chỗ khối 0 và khối 1 -> lệch index trong IV & AAD -> AUTH_FAILED
+    const swapped = [splitA.parts[1], splitA.parts[0], splitA.parts[2]];
+    await assert.rejects(() => zk.decryptAndJoinChunks(swapped, metaA), (e) => e.code === 'AUTH_FAILED');
+
+    // 2. Cắt mất khối cuối và cố lừa rằng khối 1 là khối cuối (isLast = true) -> lệch cờ isLast trong AAD -> AUTH_FAILED
+    await assert.rejects(
+        () => zk.decryptChunk(splitA.parts[1], splitA.cipher, 1, true),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+    await assert.rejects(
+        () => zk.decryptAndJoinChunks(splitA.parts.slice(0, 2), metaA),
+        (e) => e.code === 'TRUNCATED_STREAM'
+    );
+
+    // 3. Sửa 1 bit ở khối giữa -> AUTH_FAILED
+    const corruptedMid = new Uint8Array(splitA.parts[1]);
+    corruptedMid[10] ^= 0x80;
+    await assert.rejects(
+        () => zk.decryptAndJoinChunks([splitA.parts[0], corruptedMid, splitA.parts[2]], metaA),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+
+    // 4. Lấy khối 0 của tệp B ghép sang tệp A (dù dùng chung fileKey vẫn khác blobId trong AAD) -> AUTH_FAILED
+    const splitB = await zk.splitAndEncryptBytes(nodeCrypto.randomBytes(5000), {
+        chunkSize: 2000,
+        fileKey: splitA.cipher.fileKey,
+        noncePrefix: splitA.cipher.noncePrefix
+    });
+    await assert.rejects(
+        () => zk.decryptAndJoinChunks([splitB.parts[0], splitA.parts[1], splitA.parts[2]], metaA),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+});
