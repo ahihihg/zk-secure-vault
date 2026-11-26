@@ -239,6 +239,71 @@ function createMemoryS3() {
         check(await recvPage.cdp.waitFor(`window.__lastDownloadedSize === ${9 * 1024 * 1024}`, 15000),
             'tải xuống & giải mã ghép đủ đúng 9 MB từ 3 khối');
 
+        /* -------- tạo Kho trống & quản lý nhiều tệp + cây thư mục lồng nhau -------- */
+        await cdp.eval(`document.getElementById('keyBox').hidden = true; document.getElementById('createEmptyBtn').click();`);
+        check(await cdp.waitFor(`!document.getElementById('keyBox').hidden`, 10000), 'tạo Kho trống bằng 1 click');
+        const driveKey = await cdp.eval(`document.getElementById('keyOut').textContent`);
+
+        await recvPage.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(driveKey)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await recvPage.cdp.waitFor(`!document.getElementById('result').hidden && /0 thư mục · 0 tệp/.test(document.getElementById('driveStats').textContent)`),
+            'mở Kho trống hiện 0 thư mục · 0 tệp');
+
+        // Tạo thư mục cấp 1: "Công việc"
+        await recvPage.cdp.eval(`(function(){
+            document.getElementById('driveNewFolderBtn').click();
+            document.getElementById('driveActionInput').value = 'Công việc';
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await recvPage.cdp.waitFor(`/1 thư mục · 0 tệp · .* · v2/.test(document.getElementById('driveStats').textContent)`),
+            'tạo thư mục cấp 1 "Công việc" và nâng phiên bản v2');
+
+        // Mở vào trong "Công việc" và tạo thư mục cấp 2: "Dự án 2026"
+        await recvPage.cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
+        await recvPage.cdp.eval(`(function(){
+            document.getElementById('driveNewFolderBtn').click();
+            document.getElementById('driveActionInput').value = 'Dự án 2026';
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await recvPage.cdp.waitFor(`/2 thư mục · 0 tệp · .* · v3/.test(document.getElementById('driveStats').textContent)`),
+            'tạo thư mục con cấp 2 "Dự án 2026" lồng bên trong');
+
+        // Đi vào "Dự án 2026" và tải cùng lúc 2 tệp lên
+        await recvPage.cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
+        await recvPage.cdp.eval(`(function(){
+            const dt = new DataTransfer();
+            dt.items.add(new File(['Noi dung hop dong PDF'], 'hop-dong.pdf', { type: 'application/pdf' }));
+            dt.items.add(new File(['Bang tinh ngan sach 2026'], 'ngan-sach.xlsx', { type: 'application/octet-stream' }));
+            const up = document.getElementById('driveUploadIn');
+            up.files = dt.files;
+            up.dispatchEvent(new Event('change'));
+        })()`);
+        check(await recvPage.cdp.waitFor(`/2 thư mục · 2 tệp · .* · v4/.test(document.getElementById('driveStats').textContent)`, 10000),
+            'tải nhiều tệp vào thư mục cấp 2 thành công (v4)');
+
+        // Quay về Kho gốc qua Breadcrumb và tìm kiếm "ngan-sach"
+        await recvPage.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        await recvPage.cdp.eval(`(function(){
+            const s = document.getElementById('driveSearch');
+            s.value = 'ngan-sach';
+            s.dispatchEvent(new Event('input'));
+        })()`);
+        check(await recvPage.cdp.eval(`/Công việc \\/ Dự án 2026/.test(document.getElementById('driveList').textContent)`),
+            'tìm kiếm client-side hiện đúng tệp kèm đường dẫn thư mục lồng nhau');
+
+        // Xoá từ khoá tìm kiếm, bấm Xoá thư mục gốc "Công việc" -> xoá đệ quy toàn bộ nhánh
+        await recvPage.cdp.eval(`(function(){
+            const s = document.getElementById('driveSearch');
+            s.value = '';
+            s.dispatchEvent(new Event('input'));
+        })()`);
+        await recvPage.cdp.eval(`document.querySelector('#driveList .drive-actions button.danger').click()`);
+        check(await recvPage.cdp.waitFor(`/0 thư mục · 0 tệp · .* · v5/.test(document.getElementById('driveStats').textContent)`),
+            'xoá thư mục cha tự động xoá đệ quy cả thư mục con và 2 tệp bên trong');
+
         /* -------- lỗi JS -------- */
         const errors = cdp.errors.concat(recvPage.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');

@@ -1,84 +1,66 @@
-# 05 — Đọc code
+# 05 — Hướng dẫn Đọc code
 
-Tài liệu này dẫn bạn đi qua từng file theo đúng thứ tự nên đọc để nắm trọn cơ chế mã hoá chia khối và lưu trữ Hybrid.
+Tài liệu này giúp bạn đi qua từng file mã nguồn theo thứ tự dễ hiểu nhất để nắm rõ cách hệ thống vận hành.
 
-## Cây file
+## Bản đồ các file mã nguồn
 
 ```
-src/crypto.js     884 dòng   lõi mã hoá (HKDF, AES-256-GCM, gói v1/v2 & STREAM AEAD chia khối v3/v4)
-src/keycode.js    178 dòng   định dạng key ZKV1-… (Base64URL, 43 ký tự)
-src/s3.js         185 dòng   client MinIO S3 thuần Node.js (AWS Signature v4)
-src/server.js     889 dòng   HTTP API + SQLite (secrets & secret_chunks) + MinIO S3 + dọn rác
-public/app.js     792 dòng   luồng giao diện: cắt tệp bằng file.slice(4 MB), upload/download đa luồng
-public/index.html 121 dòng   giao diện 2 cột Gửi / Nhận + thanh tiến trình <progress>
-public/style.css  444 dòng   giao diện & thanh tiến trình tuân thủ CSP chặt
+src/crypto.js     ~1184 dòng  Lõi mật mã: HKDF, AES-256-GCM, chia khối STREAM AEAD (v3/v4) & cây thư mục Drive (v5)
+src/keycode.js      178 dòng  Mã hoá / giải mã chuỗi key ZKV1-… (Base64URL, 43 ký tự)
+src/s3.js           185 dòng  Client MinIO S3 thuần Node.js (ký chuẩn AWS Signature v4)
+src/server.js     ~1015 dòng  HTTP API + 3 bảng SQLite + quản lý đa blob, khoá phiên bản & dọn rác
+public/app.js     ~1712 dòng  Giao diện Staging Drive (Cột 1) & Live Drive Explorer (Cột 2)
+public/index.html   174 dòng  Cấu trúc HTML hai cột + thanh đường dẫn Breadcrumb + thanh tiến trình
+public/style.css    695 dòng  Giao diện trình quản lý tệp/thư mục tối giản, tuân thủ chặt CSP
 ```
 
-## Thứ tự đọc đề xuất
+---
 
-1. `src/crypto.js` — nắm cách dẫn xuất khoá và cách đóng gói cả gói đơn (v1/v2) lẫn tệp lớn chia khối (v3 Manifest + v4 khối `.part`).
-2. `src/keycode.js` — hiểu cách mã hoá 32 byte sang chuỗi `ZKV1-…`.
-3. `src/s3.js` — hiểu cách ký AWS Signature v4 kết nối MinIO S3 không cần thư viện ngoài.
-4. `src/server.js` — xem bảng `secret_chunks`, kiểm tra tính liên tục của các khối và cơ chế tự động dọn rác.
-5. `public/app.js` — xem cách trình duyệt xử lý tệp hàng GB mà chỉ dùng vài chục MB RAM.
+## 1. `src/crypto.js` — Tầng mật mã & Kiểm chứng cây thư mục
+
+Đọc theo 3 cụm hàm từ trên xuống dưới:
+
+1. **Dẫn xuất khoá (`deriveKeys`) & Gói cơ sở (`encryptText` / `encryptPayload`)**:
+   - Từ 32 byte gốc `K`, tách hai nhánh độc lập `encKey` (`"zkv1/enc"`) và `authKey` (`"zkv1/auth"`), sau đó băm `authKey` ra `id` 32 ký tự hex.
+2. **Chia khối tệp lớn (`createFileCipher`, `encryptChunk`, `decryptChunk`)**:
+   - Mỗi tệp có bộ `(fileKey, blobId, noncePrefix)` riêng.
+   - `buildChunkIvAndAad()` ghép `IV = noncePrefix (8B) ‖ index (4B)` và `AAD = 0x04 ‖ blobId ‖ index ‖ isLast`, đảm bảo không khối nào bị tráo vị trí hay cắt bớt.
+3. **Cây thư mục mã hoá (`VERSION_DRIVE = 0x05`)**:
+   - `sanitizeNodeName()`: lọc sạch tên tệp/thư mục, cấm ký tự đường dẫn `/`, `\`, `..`.
+   - `validateDriveNodes(nodes)`: kiểm tra mọi `parentId` đều hợp lệ và chạy vòng lặp kiểm tra tổ tiên để chặn đứng chu trình (`CYCLE_DETECTED`).
+   - `collectSubtreeIds(nodes, targetId)`: duyệt DFS gom toàn bộ con/cháu của một thư mục khi cần xoá đệ quy hoặc kiểm tra di chuyển hợp lệ.
+   - `encryptDriveManifest()` & `decryptDriveManifest()`: đóng gói và mở gói toàn bộ cây thư mục dưới byte phiên bản `0x05`.
 
 ---
 
-## 1. src/crypto.js
+## 2. `src/server.js` — Tầng lưu trữ Hybrid, Phiên bản & Dọn rác
 
-### Các hằng số phiên bản
-- `VERSION = 0x01`: gói đơn chỉ chứa văn bản.
-- `VERSION_PAYLOAD = 0x02`: gói đơn gộp văn bản + tệp nhỏ (tương thích ngược).
-- `VERSION_CHUNKED = 0x03`: gói **Manifest** lưu tại `<id>.zkv`, chứa văn bản + thông tin giải mã tệp chia khối (`name`, `type`, `size`, `blobId`, `fileKey`, `noncePrefix`, `chunkSize`, `totalChunks`).
-- `VERSION_CHUNK_PART = 0x04`: gói nhị phân của từng khối `.part` lưu tại `<id>/<blobId>/<i>.part`.
-- `DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024` (4 MB bản rõ cho mỗi khối).
+Những điểm đáng chú ý nhất trong `src/server.js`:
 
-### Nhóm hàm STREAM AEAD cho tệp lớn
-- **`createFileCipher(options)`**: sinh mới (hoặc khôi phục từ Manifest) bộ thông số riêng cho tệp gồm `fileKey` (32B), `blobId` (32 hex), `noncePrefix` (8B) và `CryptoKey` AES-GCM.
-- **`buildChunkIvAndAad(cipher, index, isLast)`**:
-  - Ghép `IV` 12 byte = `noncePrefix (8B) ‖ uint32_be(index) (4B)` (không bao giờ trùng IV giữa các khối).
-  - Ghép `AAD` 38 byte = `0x04 ‖ ASCII(blobId) ‖ uint32_be(index) ‖ (isLast ? 0x01 : 0x00)` (chống đảo thứ tự khối, chống cắt cụt khối cuối, chống chép khối từ tệp khác).
-- **`encryptChunk` & `decryptChunk`**: mã hoá / giải mã một lát cắt 4 MB.
-- **`encryptManifest` & `decryptManifest`**: đóng gói / mở gói Manifest v3 bằng `encKey` dẫn xuất từ Master Key `K`.
-- **`decryptPayload(container, rootKey)`**: điểm vào thống nhất ở phía nhận — tự động nhận diện `0x01`, `0x02` hoặc `0x03`.
-- **`splitAndEncryptBytes` & `decryptAndJoinChunks`**: tiện ích chạy trọn vòng trên mảng byte cho môi trường Node.js và bộ kiểm thử.
+- **Ba bảng SQLite tách biệt rõ trách nhiệm:**
+  - `secrets`: giữ nguyên đúng 3 cột `(id, created_at, expires_at)` để tương thích ngược tuyệt đối.
+  - `vault_meta`: giữ `(secret_id, manifest_version, updated_at)` để mỗi lần `PUT /api/secret` đều tăng `manifest_version` và chặn xung đột `409 VERSION_CONFLICT` khi header `X-ZKV-If-Version` bị cũ.
+  - `secret_chunks`: lưu chỉ số và dung lượng từng khối `.part`.
+- **`validateManifestBlobs(req, id, body)`**:
+  - Hỗ trợ cả gói đơn (`v1`/`v2`), gói 1 tệp chia khối (`v3` qua `X-ZKV-Blob-Id`) và gói Kho đa tệp (`v5` qua `X-ZKV-Blob-Ids`).
+  - Với mọi `blobId` có trong kho, kiểm tra SQL `COUNT(*)`, `MIN(chunk_index) = 0`, `MAX(chunk_index) = COUNT - 1` để chắc chắn không tệp nào bị thiếu khối ở giữa.
+- **`syncAndPurgeVaultBlobs(secretId, keepBlobIds, expiresAt)`**:
+  - Đây là hàm **Garbage Collection chọn lọc**: những `blobId` nào còn mặt trong Manifest mới thì được gia hạn TTL; những `blobId` nào vừa bị người dùng xoá khỏi cây thư mục sẽ lập tức bị xoá khỏi cả `secret_chunks` lẫn bucket MinIO!
 
 ---
 
-## 2. src/server.js
+## 3. `public/app.js` — Trình quản lý Kho trên Trình duyệt
 
-### Hai bảng SQLite trong `data/vault.db`
-1. `secrets (id, created_at, expires_at)`: giữ nguyên 3 cột cho gói chính `<id>.zkv`.
-2. `secret_chunks (secret_id, blob_id, chunk_index, size, created_at, expires_at)`: theo dõi từng khối `<secret_id>/<blob_id>/<chunk_index>.part` trên MinIO. Không lưu tên tệp hay bất kỳ nội dung rõ nào.
+Giao diện gồm hai khu vực phối hợp nhịp nhàng:
 
-### Các hàm xử lý khối quan trọng
-- **`handlePutChunk`** (`PUT /api/secret/chunk`): xác thực `authKey` → kiểm tra `blobId`, `index`, byte đầu `0x04` → cộng tổng dung lượng các khối hiện có để chặn nếu vượt `maxTotalBytes` (mặc định **2 GB**) → đẩy lên MinIO và ghi `secret_chunks`.
-- **`handleGetChunk`** (`GET /api/secret/chunk`): kiểm tra hạn TTL của cả bản ghi gốc lẫn khối → trả bytes `.part` từ MinIO.
-- **`handleListChunks`** (`GET /api/secret/chunks`): trả mảng `uploadedIndices` đã có mặt trên server để hỗ trợ tiếp tục upload khi đứt mạng.
-- **`validateManifestBlob`**: khi client gọi `POST` hoặc `PUT /api/secret` với gói `0x03`, server kiểm tra tất cả khối từ `0` đến `N-1` đã tải lên đầy đủ, không bị hổng khối nào ở giữa (`INCOMPLETE_CHUNKS`).
-- **`purgeOtherBlobsForSecret` & `purgeAllChunksForSecret` & `sweepExpired`**: đảm bảo mỗi khi người dùng đổi sang tệp mới, gỡ tệp, xoá bản ghi, hết hạn 7 ngày hoặc bỏ dở upload giữa chừng, toàn bộ các file `.part` dư thừa trên MinIO đều được thu dọn sạch sẽ.
-
----
-
-## 3. public/app.js
-
-### Bí quyết xử lý tệp hàng GB không tràn RAM trình duyệt
-1. **Lúc chọn tệp (`#fileIn`, `#editFileIn`):** Tuyệt đối **không** gọi `file.arrayBuffer()` trên cả tệp. Trang chỉ giữ đối tượng tham chiếu `File` của trình duyệt (tốn 0 byte cho nội dung tệp).
-2. **Lúc tải lên (`uploadFileInChunks`):**
-   - Dùng 3 worker chạy song song (`UPLOAD_CONCURRENCY = 3`).
-   - Mỗi worker chỉ cắt đúng một miếng 4 MB từ ổ cứng qua `fileObj.slice(start, end).arrayBuffer()`, mã hoá thành `.part` rồi `PUT` lên server (có tự động retry tối đa 3 lần nếu lỗi mạng tạm thời).
-   - Xong miếng nào bộ thu gom rác (GC) giải phóng ngay miếng đó → RAM trình duyệt luôn giữ ở mức thấp (~15–25 MB) dù gửi tệp 2 GB.
-3. **Lúc tải xuống (`downloadChunkedFile`):**
-   - Tải theo cửa sổ trượt 4 khối mỗi nhịp (`DOWNLOAD_CONCURRENCY = 4`).
-   - Ngay khi `ZKCrypto.decryptChunk()` trả về `Uint8Array` 4 MB đã xác thực, hàm gói ngay vào `new Blob([plainChunk])` để trình duyệt chuyển sang vùng nhớ **Blob Storage** (tự động đẩy xuống đĩa tạm nếu tệp lớn, không làm đầy V8 JS Heap!).
-   - Cuối cùng ghép `new Blob(partBlobs, { type })` (chỉ nối tham chiếu, không copy lại mảng byte khổng lồ) và kích hoạt tải xuống máy người dùng.
-
----
-
-## Chỗ dễ sửa hỏng
-
-| Nếu sửa chỗ này | Phải sửa kèm |
-|---|---|
-| Cấu trúc `AAD` hoặc `NONCE_PREFIX_BYTES` trong `crypto.js` | cả `encryptChunk` và `decryptChunk` đều đi qua `buildChunkIvAndAad()` nên phải giữ đồng bộ nếu có dữ liệu cũ |
-| Đường dẫn `<id>/<blobId>/<index>.part` | đồng bộ giữa `chunkObjectKey()` trong `server.js` và các hàm dọn rác `purge*` / `sweepExpired` |
-| Đổi CSP `style-src 'self'` | thanh tiến trình đang dùng `<progress value="…">` chuẩn HTML5 để không cần inline `style="width:…"` — tránh sửa sang inline style làm vi phạm CSP |
+1. **Cột 1 — Staging Drive (`stageNodes`, `renderStageDrive`, `createVaultFromStage`)**:
+   - Cho phép người dùng dựng trước cây thư mục, kéo-thả nhiều tệp, hoặc chọn **Thêm thư mục** từ máy tính (`ensureRelativeFolderPath` tự đọc `file.webkitRelativePath` để tạo lại đúng cấu trúc thư mục con!).
+   - Hoặc bấm **Tạo kho trống** (`createVaultFromStage(true)`) để sinh ngay một kho rỗng `0x05` chỉ trong 1 cú click.
+2. **Cột 2 — Live Drive Explorer (`driveNodes`, `renderLiveDrive`, `commitDriveChanges`)**:
+   - Mở kho từ key `ZKV1-…`, đọc `X-ZKV-Version` lưu vào `activeManifestVersion`.
+   - Hỗ trợ đầy đủ thao tác như Google Drive ngay trên kho đang mở:
+     - Điều hướng nhiều cấp qua `renderBreadcrumbDOM()`.
+     - Tìm kiếm tức thì toàn kho (`#driveSearch`) kèm hiển thị đường dẫn vị trí `📍 Kho gốc / …`.
+     - Tạo thư mục con (`mkdir`), Đổi tên (`rename`), Di chuyển sang nhánh thư mục khác (`move` qua `<select>` đã lọc bỏ cây con bằng `collectSubtreeIds`), và Xoá đệ quy (`deleteDriveNode`).
+     - Tải thêm nhiều tệp / cả thư mục thẳng vào thư mục đang đứng (`uploadFilesIntoLiveDrive`).
+   - **Tự động nâng cấp dữ liệu cũ:** Nếu bạn dán một key cũ (`v1`, `v2` hay `v3`), trang vẫn hiển thị bình thường; ngay khi bạn tạo thêm thư mục hay tải thêm tệp vào kho đó, `ensureLegacyV2MigratedToNodes()` và `commitDriveChanges()` sẽ tự động nâng cấp kho lên chuẩn `v5` mà vẫn giữ nguyên chiếc key cũ!

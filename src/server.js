@@ -36,11 +36,13 @@ const { createS3Client } = require('./s3.js');
 const DEFAULTS = {
     port: Number(process.env.PORT || 8787),
     host: process.env.HOST || '127.0.0.1',
-    maxBytes: 25 * 1024 * 1024,                                   // 25 MB — gói tin đơn (v1/v2/v3 manifest)
-    maxChunkBytes: 8 * 1024 * 1024,                               // 8 MB — giới hạn mỗi khối .part riêng lẻ
-    maxTotalBytes: Number(process.env.MAX_FILE_MB || 2048) * 1024 * 1024, // 2 GB mặc định cho tổng các khối 1 tệp
-    maxChunks: 10000,                                             // tối đa 10.000 khối / tệp
-    ttlSeconds: 7 * 24 * 3600,                                    // 7 ngày
+    maxBytes: 25 * 1024 * 1024,                                     // 25 MB — gói tin đơn / Manifest (v1/v2/v3/v5)
+    maxChunkBytes: 8 * 1024 * 1024,                                 // 8 MB — giới hạn mỗi khối .part riêng lẻ
+    maxTotalBytes: Number(process.env.MAX_FILE_MB || 2048) * 1024 * 1024,  // 2 GB mặc định cho tổng các khối 1 tệp
+    maxVaultBytes: Number(process.env.MAX_VAULT_MB || 5120) * 1024 * 1024, // 5 GB mặc định cho tổng cả Kho lưu trữ
+    maxFilesPerVault: 2000,                                         // tối đa 2.000 tệp trong cùng 1 kho
+    maxChunks: 10000,                                               // tối đa 10.000 khối / tệp
+    ttlSeconds: 7 * 24 * 3600,                                      // 7 ngày
     rateWindowMs: 60 * 1000,
     rateMaxPost: 20,
     rateMaxGet: 120,
@@ -78,12 +80,16 @@ const MIN_CONTAINER_BYTES = 1 + 12 + 16; // version + IV + tag
 const MIN_CHUNK_PART_BYTES = 1 + 16;     // version (0x04) + GCM tag
 const VERSION_CHUNKED = 0x03;
 const VERSION_CHUNK_PART = 0x04;
+const VERSION_DRIVE = 0x05;
 const BLOB_ID_RE = /^[0-9a-f]{32}$/;
 
 /* ------------------------------------------------------------------ */
 
 function createServer(options = {}) {
     const cfg = { ...DEFAULTS, ...options };
+    if (options.maxVaultBytes == null && cfg.maxVaultBytes < cfg.maxTotalBytes) {
+        cfg.maxVaultBytes = cfg.maxTotalBytes;
+    }
     const dataDir = cfg.dataDir || path.join(__dirname, '..', 'data');
     const publicDir = cfg.publicDir || path.join(__dirname, '..', 'public');
     const now = cfg.now || (() => Date.now());
@@ -107,6 +113,12 @@ function createServer(options = {}) {
             expires_at  INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_secrets_expires ON secrets(expires_at);
+
+        CREATE TABLE IF NOT EXISTS vault_meta (
+            secret_id        TEXT PRIMARY KEY,
+            manifest_version INTEGER NOT NULL DEFAULT 1,
+            updated_at       INTEGER NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS secret_chunks (
             secret_id   TEXT NOT NULL,
@@ -147,6 +159,15 @@ function createServer(options = {}) {
     const qDel = db.prepare('DELETE FROM secrets WHERE id = ?');
     const qExpired = db.prepare('SELECT id FROM secrets WHERE expires_at <= ?');
 
+    const qGetVaultMeta = db.prepare('SELECT manifest_version, updated_at FROM vault_meta WHERE secret_id = ?');
+    const qSetVaultMeta = db.prepare(`
+        INSERT INTO vault_meta (secret_id, manifest_version, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(secret_id) DO UPDATE SET
+            manifest_version = excluded.manifest_version,
+            updated_at = excluded.updated_at
+    `);
+    const qDelVaultMeta = db.prepare('DELETE FROM vault_meta WHERE secret_id = ?');
+
     const qPutChunk = db.prepare(`
         INSERT INTO secret_chunks (secret_id, blob_id, chunk_index, size, created_at, expires_at)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -162,6 +183,9 @@ function createServer(options = {}) {
     );
     const qSumBlobOtherChunks = db.prepare(
         'SELECT COALESCE(SUM(size), 0) AS total FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND chunk_index != ?'
+    );
+    const qSumVaultOtherChunks = db.prepare(
+        'SELECT COALESCE(SUM(size), 0) AS total FROM secret_chunks WHERE secret_id = ? AND NOT (blob_id = ? AND chunk_index = ?)'
     );
     const qListBlobChunks = db.prepare(
         'SELECT chunk_index, size FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND expires_at > ? ORDER BY chunk_index ASC'
@@ -179,12 +203,6 @@ function createServer(options = {}) {
     const qDelAllChunksOfSecret = db.prepare(
         'DELETE FROM secret_chunks WHERE secret_id = ?'
     );
-    const qOtherBlobChunks = db.prepare(
-        'SELECT blob_id, chunk_index FROM secret_chunks WHERE secret_id = ? AND blob_id != ?'
-    );
-    const qDelOtherBlobChunks = db.prepare(
-        'DELETE FROM secret_chunks WHERE secret_id = ? AND blob_id != ?'
-    );
     const qExpiredChunks = db.prepare(
         'SELECT secret_id, blob_id, chunk_index FROM secret_chunks WHERE expires_at <= ?'
     );
@@ -200,12 +218,30 @@ function createServer(options = {}) {
         );
     }
 
-    async function purgeOtherBlobsForSecret(secretId, keepBlobId) {
-        const rows = qOtherBlobChunks.all(secretId, keepBlobId);
-        if (rows.length === 0) return;
-        qDelOtherBlobChunks.run(secretId, keepBlobId);
+    /**
+     * Giữ lại đúng các khối thuộc tập `keepBlobSet` (đồng thời gia hạn `expiresAt`),
+     * và xoá sạch mọi khối của các `blobId` đã bị người dùng xoá khỏi Kho!
+     */
+    async function syncAndPurgeVaultBlobs(secretId, keepBlobIds, expiresAt) {
+        const keepSet = new Set(keepBlobIds);
+        if (keepSet.size === 0) {
+            await purgeAllChunksForSecret(secretId);
+            return;
+        }
+
+        for (const blobId of keepSet) {
+            qRefreshBlobExpiry.run(expiresAt, secretId, blobId);
+        }
+
+        const allRows = qAllChunksOfSecret.all(secretId);
+        const toDelete = allRows.filter((r) => !keepSet.has(r.blob_id));
+        if (toDelete.length === 0) return;
+
+        for (const r of toDelete) {
+            qDelSingleChunk.run(secretId, r.blob_id, r.chunk_index);
+        }
         await Promise.allSettled(
-            rows.map((r) => s3.deleteObject(chunkObjectKey(secretId, r.blob_id, r.chunk_index)))
+            toDelete.map((r) => s3.deleteObject(chunkObjectKey(secretId, r.blob_id, r.chunk_index)))
         );
     }
 
@@ -283,6 +319,7 @@ function createServer(options = {}) {
         const rows = qExpired.all(current);
         for (const row of rows) {
             qDel.run(row.id);
+            qDelVaultMeta.run(row.id);
             s3.deleteObject(row.id + '.zkv').catch(() => {});
             const chunks = qAllChunksOfSecret.all(row.id);
             if (chunks.length > 0) {
@@ -350,35 +387,92 @@ function createServer(options = {}) {
     }
 
     /**
-     * Kiểm tra tính toàn vẹn danh sách khối trên server khi nhận Manifest v3 (`0x03`).
-     * Trả về `{ ok: true, blobId, totalChunkBytes }` hoặc `{ ok: false, code, message }`.
+     * Kiểm tra tính toàn vẹn danh sách các blob trên server khi nhận Manifest v3 (`0x03`)
+     * hoặc Drive Manifest đa tệp v5 (`0x05`).
      */
-    function validateManifestBlob(req, id, body) {
-        const rawHeader = req.headers['x-zkv-blob-id'];
-        const blobId = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+    function validateManifestBlobs(req, id, body) {
+        const pkgVer = body[0];
+        const rawSingle = req.headers['x-zkv-blob-id'];
+        const rawMulti = req.headers['x-zkv-blob-ids'];
 
-        if (body[0] !== VERSION_CHUNKED && !blobId) {
-            return { ok: true, blobId: null, totalChunkBytes: 0 };
+        let blobIds = [];
+
+        if (pkgVer === VERSION_DRIVE) {
+            if (rawMulti === undefined) {
+                return {
+                    ok: false,
+                    status: 400,
+                    code: 'BAD_BLOB_ID',
+                    message: 'Gói Drive Manifest (v5) cần gửi kèm header X-ZKV-Blob-Ids.'
+                };
+            }
+            const trimmed = String(rawMulti).trim();
+            if (trimmed !== '' && trimmed !== 'none') {
+                const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+                const unique = new Set();
+                for (const b of parts) {
+                    if (!BLOB_ID_RE.test(b)) {
+                        return {
+                            ok: false,
+                            status: 400,
+                            code: 'BAD_BLOB_ID',
+                            message: 'Mã blobId trong X-ZKV-Blob-Ids không hợp lệ: "' + b + '".'
+                        };
+                    }
+                    unique.add(b);
+                }
+                blobIds = Array.from(unique);
+            }
+        } else if (pkgVer === VERSION_CHUNKED || rawSingle !== undefined) {
+            const single = typeof rawSingle === 'string' ? rawSingle.trim() : '';
+            if (!BLOB_ID_RE.test(single)) {
+                return {
+                    ok: false,
+                    status: 400,
+                    code: 'BAD_BLOB_ID',
+                    message: 'Gói Manifest chia khối thiếu hoặc sai header X-ZKV-Blob-Id.'
+                };
+            }
+            blobIds = [single];
+        } else {
+            return { ok: true, blobIds: [], totalChunkBytes: 0 };
         }
 
-        if (!BLOB_ID_RE.test(blobId)) {
+        if (blobIds.length > cfg.maxFilesPerVault) {
             return {
                 ok: false,
-                code: 'BAD_BLOB_ID',
-                message: 'Gói Manifest chia khối thiếu hoặc sai header X-ZKV-Blob-Id.'
+                status: 400,
+                code: 'TOO_MANY_FILES',
+                message: 'Số lượng tệp vượt giới hạn ' + cfg.maxFilesPerVault + ' tệp mỗi kho.'
             };
         }
 
-        const stats = qCheckBlobContinuity.get(id, blobId, now());
-        if (!stats || stats.cnt === 0 || stats.min_idx !== 0 || stats.max_idx !== stats.cnt - 1) {
+        const current = now();
+        let totalChunkBytes = 0;
+
+        for (const blobId of blobIds) {
+            const stats = qCheckBlobContinuity.get(id, blobId, current);
+            if (!stats || stats.cnt === 0 || stats.min_idx !== 0 || stats.max_idx !== stats.cnt - 1) {
+                return {
+                    ok: false,
+                    status: 400,
+                    code: 'INCOMPLETE_CHUNKS',
+                    message: 'Chưa tải lên đủ và liên tục các khối dữ liệu cho blob ' + blobId.slice(0, 8) + '…'
+                };
+            }
+            totalChunkBytes += stats.total;
+        }
+
+        if (totalChunkBytes > cfg.maxVaultBytes) {
             return {
                 ok: false,
-                code: 'INCOMPLETE_CHUNKS',
-                message: 'Chưa tải lên đủ và liên tục các khối dữ liệu cho tệp này.'
+                status: 413,
+                code: 'PAYLOAD_TOO_LARGE',
+                message: 'Tổng dung lượng kho vượt quá giới hạn ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB.'
             };
         }
 
-        return { ok: true, blobId, totalChunkBytes: stats.total };
+        return { ok: true, blobIds, totalChunkBytes };
     }
 
     /* ---------------- API gói chính (/api/secret) ---------------- */
@@ -404,9 +498,9 @@ function createServer(options = {}) {
             return fail(res, 400, 'BAD_CONTAINER', 'Dữ liệu quá ngắn để là một gói tin ZK-Vault.');
         }
 
-        const check = validateManifestBlob(req, id, body);
+        const check = validateManifestBlobs(req, id, body);
         if (!check.ok) {
-            return fail(res, 400, check.code, check.message);
+            return fail(res, check.status || 400, check.code, check.message);
         }
 
         const createdAt = now();
@@ -414,20 +508,17 @@ function createServer(options = {}) {
 
         await s3.putObject(id + '.zkv', body);
         qPut.run(id, createdAt, expiresAt);
-
-        if (check.blobId) {
-            qRefreshBlobExpiry.run(expiresAt, id, check.blobId);
-            await purgeOtherBlobsForSecret(id, check.blobId);
-        } else {
-            await purgeAllChunksForSecret(id);
-        }
+        qSetVaultMeta.run(id, 1, createdAt);
+        await syncAndPurgeVaultBlobs(id, check.blobIds, expiresAt);
 
         return json(res, 201, {
             ok: true,
             id,
+            version: 1,
             size: body.length + check.totalChunkBytes,
             manifestSize: body.length,
             chunkBytes: check.totalChunkBytes,
+            fileCount: check.blobIds.length,
             expiresAt,
             storage: 'minio-s3'
         });
@@ -449,6 +540,7 @@ function createServer(options = {}) {
         }
         if (row.expires_at <= now()) {
             qDel.run(id);
+            qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Văn bản đã hết hạn và bị xoá khỏi server.');
@@ -457,16 +549,21 @@ function createServer(options = {}) {
         const body = await s3.getObject(id + '.zkv');
         if (!body) {
             qDel.run(id);
+            qDelVaultMeta.run(id);
             await purgeAllChunksForSecret(id);
             return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy gói bản mã trên MinIO.');
         }
+
+        const meta = qGetVaultMeta.get(id);
+        const manifestVersion = meta ? meta.manifest_version : 1;
 
         res.writeHead(200, {
             ...SECURITY_HEADERS,
             'Content-Type': 'application/octet-stream',
             'Content-Length': body.length,
             'Cache-Control': 'no-store',
-            'X-ZKV-Expires': String(row.expires_at)
+            'X-ZKV-Expires': String(row.expires_at),
+            'X-ZKV-Version': String(manifestVersion)
         });
         res.end(body);
         return undefined;
@@ -488,9 +585,26 @@ function createServer(options = {}) {
         }
         if (row.expires_at <= now()) {
             qDel.run(id);
+            qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Văn bản đã hết hạn và bị xoá khỏi server.');
+        }
+
+        // Kiểm tra Optimistic Locking (chống ghi đè khi 2 tab/thiết bị cùng sửa 1 kho)
+        const meta = qGetVaultMeta.get(id);
+        const currentVersion = meta ? meta.manifest_version : 1;
+        const rawIfVer = req.headers['x-zkv-if-version'];
+        if (rawIfVer !== undefined) {
+            const expectedVersion = Number(String(rawIfVer).trim());
+            if (!Number.isInteger(expectedVersion) || expectedVersion !== currentVersion) {
+                return json(res, 409, {
+                    error: 'VERSION_CONFLICT',
+                    currentVersion,
+                    message: 'Kho vừa được thay đổi từ một tab hoặc thiết bị khác (phiên bản #' +
+                        currentVersion + '). Hãy tải lại kho trước khi lưu.'
+                });
+            }
         }
 
         let body;
@@ -504,30 +618,28 @@ function createServer(options = {}) {
             return fail(res, 400, 'BAD_CONTAINER', 'Dữ liệu quá ngắn để là một gói tin ZK-Vault.');
         }
 
-        const check = validateManifestBlob(req, id, body);
+        const check = validateManifestBlobs(req, id, body);
         if (!check.ok) {
-            return fail(res, 400, check.code, check.message);
+            return fail(res, check.status || 400, check.code, check.message);
         }
 
         const updatedAt = now();
         const expiresAt = updatedAt + cfg.ttlSeconds * 1000;
+        const nextVersion = currentVersion + 1;
 
         await s3.putObject(id + '.zkv', body);
         qPut.run(id, updatedAt, expiresAt);
-
-        if (check.blobId) {
-            qRefreshBlobExpiry.run(expiresAt, id, check.blobId);
-            await purgeOtherBlobsForSecret(id, check.blobId);
-        } else {
-            await purgeAllChunksForSecret(id);
-        }
+        qSetVaultMeta.run(id, nextVersion, updatedAt);
+        await syncAndPurgeVaultBlobs(id, check.blobIds, expiresAt);
 
         return json(res, 200, {
             ok: true,
             id,
+            version: nextVersion,
             size: body.length + check.totalChunkBytes,
             manifestSize: body.length,
             chunkBytes: check.totalChunkBytes,
+            fileCount: check.blobIds.length,
             expiresAt,
             storage: 'minio-s3'
         });
@@ -549,6 +661,7 @@ function createServer(options = {}) {
         }
         if (row.expires_at <= now()) {
             qDel.run(id);
+            qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Văn bản đã hết hạn và bị xoá khỏi server.');
@@ -556,6 +669,7 @@ function createServer(options = {}) {
 
         await s3.deleteObject(id + '.zkv');
         await purgeAllChunksForSecret(id);
+        qDelVaultMeta.run(id);
         qDel.run(id);
         return json(res, 200, { ok: true, id });
     }
@@ -613,7 +727,17 @@ function createServer(options = {}) {
                 res,
                 413,
                 'PAYLOAD_TOO_LARGE',
-                'Tổng dung lượng các khối vượt quá giới hạn ' + Math.round(cfg.maxTotalBytes / (1024 * 1024)) + ' MB.'
+                'Tổng dung lượng các khối của tệp vượt quá giới hạn ' + Math.round(cfg.maxTotalBytes / (1024 * 1024)) + ' MB.'
+            );
+        }
+
+        const vaultOtherSum = qSumVaultOtherChunks.get(id, parsed.blobId, parsed.index).total;
+        if (vaultOtherSum + body.length > cfg.maxVaultBytes) {
+            return fail(
+                res,
+                413,
+                'PAYLOAD_TOO_LARGE',
+                'Tổng dung lượng toàn bộ kho vượt quá giới hạn ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB.'
             );
         }
 
@@ -760,6 +884,7 @@ function createServer(options = {}) {
                     service: 'zk-vault',
                     storage: 'minio-s3',
                     maxFileBytes: cfg.maxTotalBytes,
+                    maxVaultBytes: cfg.maxVaultBytes,
                     maxChunkBytes: cfg.maxChunkBytes,
                     time: now()
                 });
@@ -878,7 +1003,8 @@ if (require.main === module) {
         const { server, cfg, dataDir } = createServer({ s3: s3Client });
         server.listen(cfg.port, cfg.host, () => {
             console.log('ZK-Vault chạy tại http://' + cfg.host + ':' + cfg.port);
-            console.log('  tệp tối đa : ' + Math.round(cfg.maxTotalBytes / (1024 * 1024)) + ' MB (chia khối 4 MB)');
+            console.log('  hạn mức kho: ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB / kho (tệp tối đa ' +
+                Math.round(cfg.maxTotalBytes / (1024 * 1024)) + ' MB, chia khối 4 MB)');
             console.log('  TTL        : ' + Math.round(cfg.ttlSeconds / 86400) + ' ngày');
             console.log('  metadata   : SQLite (' + path.join(dataDir, 'vault.db') + ')');
             console.log('  bản mã     : MinIO S3 (' + s3Client.cfg.endpoint + ' / bucket: ' + s3Client.cfg.bucket + ')');

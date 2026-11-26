@@ -728,3 +728,127 @@ test('sweepExpired dọn sạch cả khối mồ côi (upload dở dang chưa ch
         await s.close();
     }
 });
+
+/* ---------------- Kho đa tệp & cây thư mục (Drive v5 + Optimistic Locking) ---------------- */
+
+test('Kho đa tệp & thư mục (v5): lưu nhiều tệp, chặn xung đột phiên bản (409) và xoá chọn lọc đúng blob bị gỡ', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+
+        const f1Bytes = new TextEncoder().encode('Nội dung tệp 1 trong thư mục A');
+        const f2Bytes = new TextEncoder().encode('Nội dung tệp 2 trong thư mục B');
+        const split1 = await zk.splitAndEncryptBytes(f1Bytes, { chunkSize: 1024 });
+        const split2 = await zk.splitAndEncryptBytes(f2Bytes, { chunkSize: 1024 });
+
+        for (const sp of [split1, split2]) {
+            const r = await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(derived.authKeyB64),
+                body: sp.parts[0]
+            });
+            assert.equal(r.status, 201);
+        }
+
+        const initialNodes = [
+            { id: 'f_a', type: 'folder', parentId: 'root', name: 'Thư mục A' },
+            { id: 'f_b', type: 'folder', parentId: 'f_a', name: 'Thư mục con B' },
+            {
+                id: 'n_1', type: 'file', parentId: 'f_a', name: 'tep-1.txt', mime: 'text/plain',
+                size: split1.size, blobId: split1.cipher.blobId, fileKey: split1.cipher.fileKey,
+                noncePrefix: split1.cipher.noncePrefix, chunkSize: 1024, totalChunks: 1
+            },
+            {
+                id: 'n_2', type: 'file', parentId: 'f_b', name: 'tep-2.txt', mime: 'text/plain',
+                size: split2.size, blobId: split2.cipher.blobId, fileKey: split2.cipher.fileKey,
+                noncePrefix: split2.cipher.noncePrefix, chunkSize: 1024, totalChunks: 1
+            }
+        ];
+
+        const driveV1 = await zk.encryptDriveManifest({ text: 'Kho dự án chung', nodes: initialNodes }, rootKey);
+        const postRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: {
+                ...auth(driveV1.authKeyB64),
+                'X-ZKV-Blob-Ids': driveV1.blobIds.join(',')
+            },
+            body: driveV1.container
+        });
+        assert.equal(postRes.status, 201);
+        const postJson = await postRes.json();
+        assert.equal(postJson.version, 1);
+        assert.equal(postJson.fileCount, 2);
+
+        // GET trả về header X-ZKV-Version: 1
+        const getRes = await fetch(`${s.base}/api/secret`, { headers: auth(derived.authKeyB64) });
+        assert.equal(getRes.status, 200);
+        assert.equal(getRes.headers.get('x-zkv-version'), '1');
+
+        // Xoá "Thư mục con B" (kéo theo xoá tep-2.txt, nhưng giữ lại tep-1.txt)
+        const afterDeleteB = initialNodes.filter((n) => n.id !== 'f_b' && n.id !== 'n_2');
+        const driveV2 = await zk.encryptDriveManifest({ text: 'Kho dự án chung', nodes: afterDeleteB }, rootKey);
+
+        const putOk = await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: {
+                ...auth(driveV2.authKeyB64),
+                'X-ZKV-Blob-Ids': driveV2.blobIds.join(','),
+                'X-ZKV-If-Version': '1'
+            },
+            body: driveV2.container
+        });
+        assert.equal(putOk.status, 200);
+        const putJson = await putOk.json();
+        assert.equal(putJson.version, 2);
+
+        // Kiểm tra MinIO: khối của tep-1.txt CÒN NGUYÊN, khối của tep-2.txt ĐÃ BỊ XOÁ SẠCH!
+        assert.equal(s.s3.objects.has(`${derived.id}/${split1.cipher.blobId}/0.part`), true);
+        assert.equal(s.s3.objects.has(`${derived.id}/${split2.cipher.blobId}/0.part`), false);
+
+        // Một tab khác vẫn cầm version cũ (1) cố tình PUT đè -> bị chặn 409 VERSION_CONFLICT!
+        const stalePut = await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: {
+                ...auth(driveV1.authKeyB64),
+                'X-ZKV-Blob-Ids': 'none',
+                'X-ZKV-If-Version': '1'
+            },
+            body: driveV2.container
+        });
+        assert.equal(stalePut.status, 409);
+        const conflictInfo = await stalePut.json();
+        assert.equal(conflictInfo.error, 'VERSION_CONFLICT');
+        assert.equal(conflictInfo.currentVersion, 2);
+        // Và dữ liệu của tep-1.txt không hề bị xoá nhầm khi xung đột!
+        assert.equal(s.s3.objects.has(`${derived.id}/${split1.cipher.blobId}/0.part`), true);
+    } finally {
+        await s.close();
+    }
+});
+
+test('tạo Kho trống (v5 với X-ZKV-Blob-Ids: none) hoạt động trơn tru', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const emptyDrive = await zk.encryptDriveManifest({ text: '', nodes: [] }, rootKey);
+
+        const postRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: {
+                ...auth(emptyDrive.authKeyB64),
+                'X-ZKV-Blob-Ids': 'none'
+            },
+            body: emptyDrive.container
+        });
+        assert.equal(postRes.status, 201);
+
+        const getRes = await fetch(`${s.base}/api/secret`, { headers: auth(emptyDrive.authKeyB64) });
+        assert.equal(getRes.status, 200);
+        const opened = await zk.decryptPayload(new Uint8Array(await getRes.arrayBuffer()), rootKey);
+        assert.equal(opened.isDrive, true);
+        assert.deepEqual(opened.nodes, []);
+    } finally {
+        await s.close();
+    }
+});

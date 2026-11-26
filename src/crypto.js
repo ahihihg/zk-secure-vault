@@ -42,8 +42,10 @@
 
     const VERSION = 0x01;
     const VERSION_PAYLOAD = 0x02;    // gói tin v2: văn bản + tệp đính kèm nhỏ (gộp chung 1 khối GCM)
-    const VERSION_CHUNKED = 0x03;    // gói tin v3: manifest cho tệp lớn chia khối (lưu fileKey, blobId, totalChunks…)
+    const VERSION_CHUNKED = 0x03;    // gói tin v3: manifest cho 1 tệp lớn chia khối
     const VERSION_CHUNK_PART = 0x04; // gói tin từng khối .part lưu trên MinIO: [0x04][ciphertext][16B tag]
+    const VERSION_DRIVE = 0x05;      // gói tin v5: Kho lưu trữ đa tệp & cây thư mục lồng nhau (Zero-Knowledge Drive)
+    const DRIVE_ROOT_ID = 'root';
     const KEY_BYTES = 32;            // AES-256
     const IV_BYTES = 12;             // 96 bit — kích thước nonce khuyến nghị cho GCM
     const NONCE_PREFIX_BYTES = 8;    // 8B tiền tố ngẫu nhiên + 4B chỉ số khối (uint32 BE) = 12B IV
@@ -391,6 +393,10 @@
 
         if (raw[0] === VERSION_CHUNKED) {
             return decryptManifest(raw, rootKey);
+        }
+
+        if (raw[0] === VERSION_DRIVE) {
+            return decryptDriveManifest(raw, rootKey);
         }
 
         if (raw[0] !== VERSION_PAYLOAD) {
@@ -851,11 +857,299 @@
         return joined;
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Kho lưu trữ đa tệp & cây thư mục lồng nhau (Drive Manifest: v5)    */
+    /* ------------------------------------------------------------------ */
+
+    /** Sinh định danh ngẫu nhiên cho thư mục (`f_…`) hoặc tệp (`n_…`) trong cây thư mục. */
+    function randomNodeId(prefix = 'n') {
+        const cleanPrefix = String(prefix || 'n').replace(/[^a-zA-Z0-9]/g, '') || 'n';
+        return cleanPrefix + '_' + toHex(subtle().getRandomValues(new Uint8Array(8)));
+    }
+
+    /** Kiểm tra và chuẩn hoá tên thư mục / tên tệp trong kho. */
+    function sanitizeNodeName(rawName) {
+        if (typeof rawName !== 'string') {
+            throw new VaultError('Tên mục trong kho phải là chuỗi ký tự.', 'BAD_NODE_NAME');
+        }
+        const trimmed = rawName.trim();
+        if (!trimmed || trimmed.length > 255) {
+            throw new VaultError('Tên tệp hoặc thư mục phải dài từ 1 đến 255 ký tự.', 'BAD_NODE_NAME');
+        }
+        if (trimmed === '.' || trimmed === '..' || /[\\/\0]/.test(trimmed)) {
+            throw new VaultError('Tên tệp hoặc thư mục chứa ký tự đường dẫn không hợp lệ.', 'BAD_NODE_NAME');
+        }
+        return trimmed;
+    }
+
+    /**
+     * Thu thập tập hợp ID của `targetId` cùng toàn bộ thư mục con / tệp cháu bên trong nó.
+     * Dùng khi xoá đệ quy cả một nhánh thư mục hoặc chặn di chuyển thư mục cha vào thư mục con.
+     */
+    function collectSubtreeIds(nodes, targetId) {
+        const childrenMap = new Map();
+        for (const n of nodes) {
+            const p = n.parentId || DRIVE_ROOT_ID;
+            if (!childrenMap.has(p)) childrenMap.set(p, []);
+            childrenMap.get(p).push(n.id);
+        }
+
+        const result = new Set();
+        const stack = [targetId];
+        while (stack.length > 0) {
+            const cur = stack.pop();
+            if (result.has(cur)) continue;
+            result.add(cur);
+            const kids = childrenMap.get(cur);
+            if (kids) {
+                for (const k of kids) stack.push(k);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Kiểm tra toàn bộ tính hợp lệ của mảng `nodes` trong Drive Manifest:
+     *   - ID duy nhất, khác 'root'
+     *   - `parentId` trỏ về 'root' hoặc một node có `type === 'folder'`
+     *   - Không tồn tại chu trình cha-con (mọi nhánh đều dẫn về 'root')
+     *   - Mọi node `file` đều có đầy đủ `(blobId, fileKey, noncePrefix, chunkSize, totalChunks)` hợp lệ
+     */
+    async function validateDriveNodes(rawNodes) {
+        if (!Array.isArray(rawNodes)) {
+            throw new VaultError('Danh sách nodes của kho phải là một mảng.', 'BAD_MANIFEST');
+        }
+
+        const byId = new Map();
+        const cleanNodes = [];
+        const blobIdSet = new Set();
+        const nowTs = Date.now();
+
+        for (const item of rawNodes) {
+            if (!item || typeof item !== 'object') {
+                throw new VaultError('Phần tử node trong kho không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const id = String(item.id || '').trim();
+            if (!id || id === DRIVE_ROOT_ID || id.length > 64) {
+                throw new VaultError('ID của node không hợp lệ.', 'BAD_NODE_ID');
+            }
+            if (byId.has(id)) {
+                throw new VaultError('Trùng lặp ID node trong kho: ' + id + '.', 'DUPLICATE_NODE_ID');
+            }
+
+            const type = item.type;
+            if (type !== 'folder' && type !== 'file') {
+                throw new VaultError('Loại node không hợp lệ: ' + String(type) + '.', 'BAD_NODE_TYPE');
+            }
+
+            const name = sanitizeNodeName(item.name);
+            const parentId = item.parentId ? String(item.parentId).trim() : DRIVE_ROOT_ID;
+            const createdAt = Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : nowTs;
+            const updatedAt = Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : createdAt;
+
+            if (type === 'folder') {
+                const folderNode = { id, type: 'folder', parentId, name, createdAt, updatedAt };
+                byId.set(id, folderNode);
+                cleanNodes.push(folderNode);
+            } else {
+                const size = Number(item.size);
+                const chunkSize = item.chunkSize == null ? DEFAULT_CHUNK_BYTES : Number(item.chunkSize);
+                const expectedChunks = countChunksForSize(size, chunkSize);
+                const totalChunks = Number(item.totalChunks);
+
+                if (totalChunks !== expectedChunks) {
+                    throw new VaultError(
+                        'totalChunks của tệp "' + name + '" không khớp với kích thước.',
+                        'BAD_MANIFEST'
+                    );
+                }
+
+                await createFileCipher({
+                    fileKey: item.fileKey,
+                    blobId: item.blobId,
+                    noncePrefix: item.noncePrefix,
+                    chunkSize
+                });
+
+                const mime = String(item.mime || item.typeMime || 'application/octet-stream');
+                const blobId = String(item.blobId);
+                blobIdSet.add(blobId);
+
+                const fileNode = {
+                    id,
+                    type: 'file',
+                    parentId,
+                    name,
+                    mime,
+                    size,
+                    blobId,
+                    fileKey: String(item.fileKey),
+                    noncePrefix: String(item.noncePrefix),
+                    chunkSize,
+                    totalChunks,
+                    createdAt,
+                    updatedAt
+                };
+                byId.set(id, fileNode);
+                cleanNodes.push(fileNode);
+            }
+        }
+
+        // Kiểm tra liên kết cha-con và phát hiện chu trình (cycle detection)
+        for (const node of cleanNodes) {
+            let cursor = node.parentId;
+            const visited = new Set([node.id]);
+
+            while (cursor !== DRIVE_ROOT_ID) {
+                if (visited.has(cursor)) {
+                    throw new VaultError('Cây thư mục chứa vòng lặp cha-con không hợp lệ.', 'CYCLE_DETECTED');
+                }
+                const parentNode = byId.get(cursor);
+                if (!parentNode || parentNode.type !== 'folder') {
+                    throw new VaultError(
+                        'Mục "' + node.name + '" trỏ tới thư mục cha không tồn tại.',
+                        'BAD_PARENT'
+                    );
+                }
+                visited.add(cursor);
+                cursor = parentNode.parentId;
+            }
+        }
+
+        return { nodes: cleanNodes, blobIds: Array.from(blobIdSet) };
+    }
+
+    /**
+     * Mã hoá gói Drive Manifest v5 (`0x05`) lưu tại `<id>.zkv`.
+     * Server và MinIO hoàn toàn không biết có bao nhiêu tệp, bao nhiêu thư mục hay cấu trúc cây ra sao.
+     */
+    async function encryptDriveManifest(drivePayload, rootKey) {
+        if (!drivePayload || typeof drivePayload !== 'object') {
+            throw new TypeError('encryptDriveManifest() cần một object { text, nodes }.');
+        }
+
+        const text = typeof drivePayload.text === 'string' ? drivePayload.text : '';
+        const updatedAt = Number.isFinite(Number(drivePayload.updatedAt))
+            ? Number(drivePayload.updatedAt)
+            : Date.now();
+        const { nodes, blobIds } = await validateDriveNodes(drivePayload.nodes || []);
+
+        const payloadObj = {
+            schema: 1,
+            text,
+            updatedAt,
+            nodes
+        };
+
+        const c = subtle();
+        const derived = await deriveKeys(rootKey);
+        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
+        const plaintext = new TextEncoder().encode(JSON.stringify(payloadObj));
+
+        const sealed = new Uint8Array(await c.subtle.encrypt(
+            {
+                name: 'AES-GCM',
+                iv,
+                additionalData: Uint8Array.of(VERSION_DRIVE),
+                tagLength: TAG_BYTES * 8
+            },
+            derived.encKey,
+            plaintext
+        ));
+
+        const container = new Uint8Array(HEADER_BYTES + sealed.length);
+        container[0] = VERSION_DRIVE;
+        container.set(iv, 1);
+        container.set(sealed, HEADER_BYTES);
+
+        return {
+            container,
+            authKeyB64: derived.authKeyB64,
+            id: derived.id,
+            blobIds
+        };
+    }
+
+    /**
+     * Giải mã gói Drive Manifest v5 (`0x05`) thành cây thư mục & danh sách tệp tại máy khách.
+     */
+    async function decryptDriveManifest(container, rootKey) {
+        const raw = toBytes(container, 'Dữ liệu');
+        if (raw.length < MIN_CONTAINER_BYTES) {
+            throw new VaultError('Dữ liệu quá ngắn để là một gói tin ZK-Vault.', 'BAD_CONTAINER');
+        }
+        if (raw[0] !== VERSION_DRIVE) {
+            throw new VaultError(
+                'Phiên bản định dạng không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
+                'BAD_VERSION'
+            );
+        }
+
+        const c = subtle();
+        const derived = await deriveKeys(rootKey);
+        const iv = raw.slice(1, HEADER_BYTES);
+        const sealed = raw.slice(HEADER_BYTES);
+
+        let plainBuf;
+        try {
+            plainBuf = await c.subtle.decrypt(
+                {
+                    name: 'AES-GCM',
+                    iv,
+                    additionalData: Uint8Array.of(VERSION_DRIVE),
+                    tagLength: TAG_BYTES * 8
+                },
+                derived.encKey,
+                sealed
+            );
+        } catch {
+            throw new VaultError('Sai key hoặc dữ liệu đã bị thay đổi (thẻ xác thực không khớp).', 'AUTH_FAILED');
+        }
+
+        let parsed;
+        try {
+            parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+        } catch {
+            throw new VaultError('Drive Manifest JSON sau giải mã không hợp lệ.', 'BAD_CONTAINER');
+        }
+
+        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.nodes)) {
+            throw new VaultError('Cấu trúc Drive Manifest không hợp lệ.', 'BAD_CONTAINER');
+        }
+
+        const { nodes, blobIds } = await validateDriveNodes(parsed.nodes);
+        const files = nodes.filter((n) => n.type === 'file');
+        const singleFileCompat = files.length === 1
+            ? {
+                chunked: true,
+                name: files[0].name,
+                type: files[0].mime,
+                size: files[0].size,
+                blobId: files[0].blobId,
+                fileKey: files[0].fileKey,
+                noncePrefix: files[0].noncePrefix,
+                chunkSize: files[0].chunkSize,
+                totalChunks: files[0].totalChunks
+            }
+            : null;
+
+        return {
+            isDrive: true,
+            text: typeof parsed.text === 'string' ? parsed.text : '',
+            updatedAt: Number(parsed.updatedAt || 0),
+            nodes,
+            blobIds,
+            file: singleFileCompat
+        };
+    }
+
     return {
         VERSION,
         VERSION_PAYLOAD,
         VERSION_CHUNKED,
         VERSION_CHUNK_PART,
+        VERSION_DRIVE,
+        DRIVE_ROOT_ID,
         KEY_BYTES,
         IV_BYTES,
         NONCE_PREFIX_BYTES,
@@ -865,6 +1159,10 @@
         DEFAULT_CHUNK_BYTES,
         VaultError,
         randomKey,
+        randomNodeId,
+        sanitizeNodeName,
+        collectSubtreeIds,
+        validateDriveNodes,
         deriveKeys,
         encryptText,
         decryptText,
@@ -876,6 +1174,8 @@
         decryptChunk,
         encryptManifest,
         decryptManifest,
+        encryptDriveManifest,
+        decryptDriveManifest,
         splitAndEncryptBytes,
         decryptAndJoinChunks,
         bytesToBase64Url,

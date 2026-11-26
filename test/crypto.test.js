@@ -344,3 +344,89 @@ test('chống tráo thứ tự khối, cắt cụt khối cuối và tráo khố
         (e) => e.code === 'AUTH_FAILED'
     );
 });
+
+/* ---------------- Gói tin v5: Kho lưu trữ đa tệp & cây thư mục (Drive) ---------------- */
+
+test('encryptDriveManifest / decryptPayload (v5): cây thư mục lồng nhau nhiều tầng & nhiều tệp', async () => {
+    const rootKey = zk.randomKey();
+    const split1 = await zk.splitAndEncryptBytes(new TextEncoder().encode('Tài liệu hợp đồng A'), { chunkSize: 1024 });
+    const split2 = await zk.splitAndEncryptBytes(new TextEncoder().encode('Bảng tính ngân sách B'), { chunkSize: 1024 });
+
+    const nodes = [
+        { id: 'f_work', type: 'folder', parentId: 'root', name: 'Công việc' },
+        { id: 'f_2026', type: 'folder', parentId: 'f_work', name: 'Dự án 2026' },
+        {
+            id: 'n_doc1',
+            type: 'file',
+            parentId: 'f_2026',
+            name: 'hop-dong-A.pdf',
+            mime: 'application/pdf',
+            size: split1.size,
+            blobId: split1.cipher.blobId,
+            fileKey: split1.cipher.fileKey,
+            noncePrefix: split1.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: split1.totalChunks
+        },
+        {
+            id: 'n_doc2',
+            type: 'file',
+            parentId: 'root',
+            name: 'ngan-sach-B.xlsx',
+            mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            size: split2.size,
+            blobId: split2.cipher.blobId,
+            fileKey: split2.cipher.fileKey,
+            noncePrefix: split2.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: split2.totalChunks
+        }
+    ];
+
+    const sealed = await zk.encryptDriveManifest({ text: 'Kho chung phòng R&D', nodes }, rootKey);
+    assert.equal(sealed.container[0], zk.VERSION_DRIVE);
+    assert.equal(sealed.blobIds.length, 2);
+
+    // Không rò rỉ tên thư mục hay tên tệp trong bản mã
+    const rawStr = Buffer.from(sealed.container).toString('latin1');
+    assert.equal(rawStr.includes('Dự án 2026'), false);
+    assert.equal(rawStr.includes('hop-dong-A.pdf'), false);
+    assert.equal(rawStr.includes('ngan-sach-B.xlsx'), false);
+
+    const out = await zk.decryptPayload(sealed.container, rootKey);
+    assert.equal(out.isDrive, true);
+    assert.equal(out.text, 'Kho chung phòng R&D');
+    assert.equal(out.nodes.length, 4);
+    assert.equal(out.file, null); // Vì có > 1 tệp nên không rút gọn thành single file
+
+    // Kiểm tra gom cây con đệ quy của thư mục f_work (phải gồm f_work, f_2026, n_doc1)
+    const sub = zk.collectSubtreeIds(out.nodes, 'f_work');
+    assert.deepEqual(Array.from(sub).sort(), ['f_2026', 'f_work', 'n_doc1']);
+});
+
+test('validateDriveNodes chặn chu trình thư mục (cycle), parent mồ côi và tên không hợp lệ', async () => {
+    // 1. Chu trình A -> B -> A
+    await assert.rejects(
+        () => zk.validateDriveNodes([
+            { id: 'f_a', type: 'folder', parentId: 'f_b', name: 'A' },
+            { id: 'f_b', type: 'folder', parentId: 'f_a', name: 'B' }
+        ]),
+        (e) => e.code === 'CYCLE_DETECTED'
+    );
+
+    // 2. Thư mục trỏ tới parent không tồn tại
+    await assert.rejects(
+        () => zk.validateDriveNodes([
+            { id: 'f_orphan', type: 'folder', parentId: 'khong_co', name: 'Mồ côi' }
+        ]),
+        (e) => e.code === 'BAD_PARENT'
+    );
+
+    // 3. Tên chứa dấu gạch chéo đường dẫn bị từ chối
+    await assert.rejects(
+        () => zk.validateDriveNodes([
+            { id: 'f_bad', type: 'folder', parentId: 'root', name: '../thoat-ra-ngoai' }
+        ]),
+        (e) => e.code === 'BAD_NODE_NAME'
+    );
+});

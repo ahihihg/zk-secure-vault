@@ -1,143 +1,95 @@
-# 01 — Kiến trúc
+# 01 — Kiến trúc (1 Key = 1 Kho lưu trữ đa tệp & đa thư mục)
 
-## Ba thành phần
-
-```
-┌───────────────────────────┐        ┌────────────────────────────────────┐
-│  TRÌNH DUYỆT              │        │  SERVER (Node.js)                  │
-│                           │  HTTPS │                                    │
-│  public/index.html        │◄──────►│  src/server.js                     │
-│  public/app.js            │        │  ├─ POST/GET/PUT/DELETE /api/secret│
-│  src/crypto.js  ──────────┤        │  ├─ PUT/GET /api/secret/chunk      │
-│  src/keycode.js           │        │  ├─ GET     /api/secret/chunks     │
-│                           │        │  ├─ GET     /api/health            │
-│  sinh key, cắt khối 4 MB, │        │  └─ file tĩnh                      │
-│  mã hoá & giải mã v1..v4  │        │                                    │
-│  (text + tệp lớn ≤ 2 GB)  │        │  SQLite: data/vault.db             │
-└───────────────────────────┘        │   ├─ secrets (id, created, expires)│
-                                     │   └─ secret_chunks (chỉ số khối)   │
-                                     │  MinIO S3: src/s3.js (AWS SigV4)   │
-                                     │   ├─ <id>.zkv (gói đơn / Manifest) │
-                                     │   └─ <id>/<blobId>/<i>.part        │
-                                     └────────────────────────────────────┘
-```
-
-Điểm cốt lõi: **không có thành phần nào ở giữa biết nội dung**. Server là một cái tủ có
-khoá số, chỉ giữ hộp đã niêm phong và trả lại đúng cái hộp đó cho ai trình đúng "vé".
-
----
-
-## Vì sao tệp lớn phải tách thành Manifest (`<id>.zkv`) và các khối `.part`?
-
-Nếu nhồi cả một tệp 1 GB vào một lần gọi `AES-256-GCM` duy nhất (như gói v2 cũ):
-1. Trình duyệt phải đọc toàn bộ 1 GB vào `ArrayBuffer` trên RAM → tràn bộ nhớ ngay lập tức.
-2. Khi người nhận mới dán key chỉ để xem tên tệp hay dòng ghi chú, trình duyệt cũng buộc phải tải hết 1 GB.
-3. Khi sửa lại vài chữ trong phần văn bản mà giữ nguyên tệp đính kèm, client lại phải upload lại từ đầu 1 GB.
-
-Bằng cách tách thành **2 lớp** (gói Manifest `0x03` vài trăm byte + mảng các khối cố định `4 MB` mang định dạng `0x04`):
-- **Không tràn RAM:** Trình duyệt dùng `file.slice(start, end)` chỉ đọc đúng `4 MB` từ đĩa mỗi nhịp, mã hoá xong đẩy đi ngay (tối đa 3 luồng song song ≈ 12 MB trên RAM).
-- **Mở key tức thì (< 10 ms):** Dán key vào chỉ tải `<id>.zkv` vài trăm byte là thấy ngay văn bản, tên tệp, dung lượng và tổng số khối. Chỉ khi bấm **Tải tệp xuống** mới tải từng khối 4 MB.
-- **Sửa văn bản 0ms upload lại tệp:** Nếu chỉ sửa dòng ghi chú mà giữ nguyên tệp 1 GB, trình duyệt chỉ mã hoá lại Manifest vài trăm byte trỏ về `blobId` cũ!
-
----
-
-## Luồng gửi (Văn bản hoặc Tệp lớn chia khối)
+## Bức tranh tổng quan
 
 ```
-Người gửi                                                  Server + MinIO S3
-─────────────────────────────────────────────────────────────────────────────────
-1. gõ đoạn text (≤ 200 từ) và/hoặc chọn tệp đính kèm (≤ 2 GB)
-2. bấm "Mã hoá & lưu"
-   ├─ sinh K = 32 byte ngẫu nhiên
-   ├─ encKey  = HKDF(K, "zkv1/enc")
-   ├─ authKey = HKDF(K, "zkv1/auth")
-   └─ id      = SHA-256("zkv1/id" ‖ authKey)[0..15]
-
-   [Nếu có tệp đính kèm — chế độ chia khối STREAM AEAD]
-   ├─ sinh fileKey (32B), blobId (32 hex), noncePrefix (8B)
-   ├─ cắt tệp bằng file.slice() theo từng khối 4 MB (i = 0 .. N-1):
-   │    IV_i  = noncePrefix ‖ uint32_be(i)
-   │    AAD_i = 0x04 ‖ blobId ‖ uint32_be(i) ‖ isLast
-   │    PUT /api/secret/chunk?blobId=…&index=i (3 luồng song song)
-   │                          ────────────────────► lưu <id>/<blobId>/<i>.part lên MinIO
-   │                                                ghi metadata khối vào secret_chunks
-   ├─ đóng gói Manifest v3 (0x03) bằng encKey:
-   │    chứa { text, file: { name, type, size, blobId, fileKey, noncePrefix, chunkSize, totalChunks } }
-   └─ POST /api/secret (kèm header X-ZKV-Blob-Id: <blobId>)
-                              ────────────────────► kiểm tra đủ liên tục các khối 0..N-1
-                                                    PUT <id>.zkv lên MinIO S3
-                                                    ghi secrets & đồng bộ hạn TTL cho các khối
-                              ◄──────────────────── { ok, id, size, manifestSize, chunkBytes, expiresAt }
-3. hiện key ZKV1-… cho người dùng
-```
-
-*(Nếu chỉ gửi văn bản không kèm tệp, client dùng thẳng gói v1 `0x01` trong một request `POST /api/secret` duy nhất như trước).*
-
----
-
-## Luồng nhận & Tải tệp theo yêu cầu
-
-```
-Người nhận                                                 Server + MinIO S3
-─────────────────────────────────────────────────────────────────────────────────
-1. dán key ZKV1-… vào ô
-   ├─ giải Base64URL, đòi đúng 43 ký tự
-   ├─ authKey = HKDF(K, "zkv1/auth")
-   └─ GET /api/secret, Bearer authKey
-                              ────────────────────► tìm metadata trong SQLite, kiểm hạn
-                              ◄──────────────────── trả <id>.zkv (chỉ vài trăm byte nếu là Manifest v3)
-2. giải mã gói <id>.zkv bằng encKey:
-   └─ hiện ngay văn bản gốc + thẻ thông tin tệp (tên, kích thước, số khối)
-
-3. khi người dùng bấm "Tải tệp xuống":
-   ├─ tải theo cửa sổ trượt (4 khối song song):
-   │    GET /api/secret/chunk?blobId=…&index=i
-   ├─ decryptChunk(): xác thực thẻ GCM với fileKey + IV_i + AAD_i (chống tráo thứ tự & cắt cụt)
-   ├─ bọc ngay từng khối giải mã vào Browser Blob Storage (giải phóng Uint8Array khỏi V8 Heap)
-   └─ ghép các Blob con thành tệp gốc và lưu xuống máy người dùng
+┌─────────────────────────────────┐        ┌─────────────────────────────────────────┐
+│  TRÌNH DUYỆT (CLIENT)           │        │  SERVER (Node.js)                       │
+│                                 │  HTTPS │                                         │
+│  public/index.html              │◄──────►│  src/server.js                          │
+│  public/app.js                  │        │  ├─ POST/GET/PUT/DELETE /api/secret     │
+│  src/crypto.js  ────────────────┤        │  ├─ PUT/GET /api/secret/chunk           │
+│  src/keycode.js                 │        │  ├─ GET     /api/secret/chunks          │
+│                                 │        │  └─ GET     /api/health                 │
+│  • Giải mã cây thư mục (v5)     │        │                                         │
+│  • Điều hướng kho con nhiều cấp │        │  SQLite (data/vault.db — chỉ metadata): │
+│  • Cắt tệp 4 MB (file.slice)    │        │   ├─ secrets (id, created_at, expires)  │
+│  • Đổi tên / di chuyển / tìm    │        │   ├─ vault_meta (manifest_version)      │
+│  • Tệp ≤ 2 GB · Kho ≤ 5 GB      │        │   └─ secret_chunks (chỉ số & kích thước)│
+└─────────────────────────────────┘        │                                         │
+                                           │  MinIO S3 (src/s3.js — lưu phẳng 100%): │
+                                           │   ├─ <id>.zkv (Bản đồ cây thư mục v5)   │
+                                           │   └─ <id>/<blobId>/<i>.part (khối 4 MB) │
+                                           └─────────────────────────────────────────┘
 ```
 
 ---
 
-## Luồng sửa (giữ nguyên key, dọn rác nguyên tử)
+## Nguyên lý cốt lõi: Cây thư mục ở Client — Lưu trữ phẳng trên MinIO
 
-1. Đã mở nội dung bằng key `ZKV1-…` → bấm **Sửa nội dung**.
-2. Có 3 trường hợp khi bấm **Lưu thay đổi**:
-   - **Chỉ sửa văn bản, giữ nguyên tệp chia khối đang có:** Client **không tải lại** bất kỳ khối 4 MB nào — chỉ mã hoá lại Manifest v3 với IV mới trỏ về `blobId` hiện tại rồi gửi `PUT /api/secret` kèm `X-ZKV-Blob-Id`.
-   - **Đổi sang tệp mới:** Client cắt tệp mới thành các khối 4 MB đẩy lên `newBlobId`, sau đó gửi `PUT /api/secret` kèm `X-ZKV-Blob-Id: <newBlobId>`. Server tự động **xoá sạch toàn bộ khối `.part` của `blobId` cũ** trên cả SQLite và MinIO! (Nếu đang upload tệp mới mà đứt mạng, tệp cũ vẫn nguyên vẹn 100%).
-   - **Gỡ tệp đính kèm (chỉ giữ văn bản):** Client gửi gói v1 `0x01` không kèm `X-ZKV-Blob-Id` → Server tự động xoá sạch mọi khối `.part` cũ của bản ghi đó.
+Khi thiết kế tính năng **"1 key mở 1 kho chứa nhiều file và nhiều kho nhỏ lồng nhau"**, sai lầm phổ biến là tạo thư mục thật trên server/MinIO. Nếu làm vậy, server sẽ biết ngay cấu trúc cây thư mục của người dùng, và mỗi lần đổi tên hay di chuyển một thư mục nặng 2 GB sẽ phải copy lại hàng trăm file trên S3.
 
----
+`ZK-Vault` giải quyết triệt để bằng cách **tách rời hoàn toàn tầng logic và tầng vật lý**:
 
-## Luồng xoá & Tự động dọn rác
+```
+GÓC NHÌN NGƯỜI DÙNG (sau khi giải mã <id>.zkv tại trình duyệt)
+  🏠 Kho gốc (root)
+   ├── 📁 Công việc (id: f_work, parentId: root)
+   │    └── 📁 Dự án 2026 (id: f_2026, parentId: f_work)
+   │         ├── 📕 hop-dong.pdf   ──► trỏ tới blob_a1 + fileKey_1
+   │         └── 📄 ngan-sach.xlsx ──► trỏ tới blob_b2 + fileKey_2
+   └── 🖼️ anh-ky-niem.jpg          ──► trỏ tới blob_c3 + fileKey_3
 
-- **Xoá chủ động (`DELETE /api/secret`):** Server xoá `<id>.zkv`, truy vấn bảng `secret_chunks` để xoá toàn bộ `<id>/<blobId>/<i>.part` trên MinIO S3 và xoá sạch bản ghi trong cả 2 bảng SQLite.
-- **Tự dọn định kỳ (`sweepExpired` — mỗi 10 phút):**
-  1. Xoá mọi bản ghi hết hạn 7 ngày trong `secrets` kèm tất cả các khối `.part` liên quan.
-  2. Quét riêng bảng `secret_chunks` để xoá cả các **khối mồ côi** (trường hợp người gửi đang upload dở chừng vài chục khối rồi tắt máy luôn không bao giờ gọi `POST /api/secret`).
+GÓC NHÌN MINIO S3 & SERVER (phẳng hoàn toàn, mù cấu trúc)
+  bucket zk-vault/
+   ├── 110ceb4b…zkv                     (chỉ ~1 KB: bản đồ kho đã mã hoá bằng encKey)
+   ├── 110ceb4b…/blob_a1/0.part         (khối 4 MB mã hoá bằng fileKey_1)
+   ├── 110ceb4b…/blob_b2/0.part         (khối 4 MB mã hoá bằng fileKey_2)
+   └── 110ceb4b…/blob_c3/0.part         (khối 4 MB mã hoá bằng fileKey_3)
+```
 
----
-
-## Ai giữ gì
-
-| Giá trị | Ai tạo | Client có | Server có | Có trong SQLite / MinIO |
-|---|---|---|---|---|
-| `K` (key người dùng) | client | ✅ (trong RAM) | ❌ | ❌ |
-| `encKey` (mã hoá gói chính / Manifest) | client | ✅ | ❌ | ❌ |
-| `fileKey` (mã hoá từng khối 4 MB của tệp) | client | ✅ (nằm trong Manifest mã hoá) | ❌ | ❌ (chỉ nằm bên trong bản mã `<id>.zkv`) |
-| `authKey` | client | ✅ | ✅ (qua header) | ❌ (chỉ lưu hash `id`) |
-| `id` = SHA-256("zkv1/id"‖authKey)[0..15] | cả hai tính độc lập | ✅ | ✅ | ✅ (`secrets.id`, tiền tố trên MinIO) |
-| `blobId` (32 hex ngẫu nhiên cho tệp) | client | ✅ | ✅ | ✅ (`secret_chunks.blob_id`, đường dẫn `.part`) |
-| Bản mã Manifest (`<id>.zkv`) & khối (`.part`) | client | ✅ | ✅ | ✅ (trên MinIO S3) |
-| Văn bản gốc, tên tệp, MIME, dữ liệu tệp | client | chỉ khi giải mã | ❌ | ❌ |
+### 4 lợi ích lớn của kiến trúc này:
+1. **Bảo mật cấu trúc 100%:** Server không biết kho có bao nhiêu thư mục, lồng sâu mấy chục tầng, hay hai tệp nào nằm chung thư mục với nhau.
+2. **Mở kho tức thì (< 10 ms):** Khi dán key `ZKV1-…`, trình duyệt chỉ tải mỗi file bản đồ `<id>.zkv` (vài KB) là vẽ xong toàn bộ cây thư mục. Người dùng bấm tải tệp nào mới tải các khối `.part` của đúng tệp đó.
+3. **Đổi tên / Di chuyển thư mục trong chớp mắt:** Đổi tên hoặc kéo cả một nhánh thư mục 3 GB sang thư mục khác chỉ là sửa trường `name` hoặc `parentId` trong JSON rồi mã hoá lại `<id>.zkv` — **0 byte** dữ liệu `.part` trên MinIO phải di chuyển!
+4. **Mỗi tệp một khoá riêng (`fileKey`):** Hỏng hoặc xoá một tệp không ảnh hưởng các tệp khác, và dễ dàng mở rộng tính năng chia sẻ lẻ 1 tệp về sau.
 
 ---
 
-## Những quyết định thiết kế và lý do
+## Các luồng hoạt động chính
 
-| Quyết định | Vì sao |
-|---|---|
-| Mã hoá ở client, không ở server | Server giữ khoá thì không còn zero-knowledge; một lần lộ DB/MinIO là lộ tất |
-| Đánh số chỉ mục khối (`0..N-1`) + móc xích AAD thay vì Danh sách liên kết (Linked List) | Cho phép tải/upload song song đa luồng và đọc ngẫu nhiên `O(1)` mà vẫn chống tráo thứ tự và chống cắt cụt chặt chẽ bằng toán học |
-| Mỗi tệp có `fileKey` + `blobId` riêng lưu trong Manifest | Mở đường cho kiến trúc nhiều tệp/thư mục (1 key = 1 kho chứa nhiều tệp), sửa text không cần upload lại tệp lớn, đổi tệp mới đảm bảo tính nguyên tử |
-| Giữ nguyên bảng `secrets` 3 cột, tách bảng `secret_chunks` | Hoàn toàn tương thích ngược với dữ liệu v1/v2 cũ; SQLite chỉ lưu chỉ số và kích thước khối để kiểm soát hạn mức 2 GB và dọn rác |
+### 1. Tạo kho mới (Cột 1 — Staging Drive hoặc Tạo kho trống)
+- Người dùng có thể:
+  - Tạo sẵn cây thư mục con, kéo-thả nhiều tệp, hoặc chọn **Thêm cả thư mục** từ máy tính (giữ nguyên cấu trúc thư mục con nhờ `webkitRelativePath`), rồi bấm **Mã hoá & lưu**.
+  - Hoặc bấm **Tạo kho trống** chỉ với 1 click để nhận ngay key `ZKV1-…`, sau đó mở sang Cột 2 và làm việc trực tiếp như Google Drive.
+- Với mỗi tệp, trình duyệt cắt lát `4 MB` bằng `file.slice()`, mã hoá từng khối đẩy lên `PUT /api/secret/chunk`, rồi đóng gói toàn bộ cây thư mục vào gói **Drive Manifest v5 (`0x05`)** gửi lên `POST /api/secret` kèm header `X-ZKV-Blob-Ids`.
+
+### 2. Mở & Quản lý kho trực tiếp bằng Key (Cột 2 — Live Drive Explorer)
+Sau khi dán key `ZKV1-…`:
+- **Điều hướng nhiều tầng:** Bấm vào thư mục để đi sâu vào kho con, bấm thanh đường dẫn **Breadcrumb** (`🏠 Kho gốc › 📁 Công việc › 📁 Dự án 2026`) để quay ra bất kỳ cấp cha nào.
+- **Tìm kiếm phía client:** Gõ từ khoá vào ô tìm kiếm sẽ lọc ngay mọi tệp/thư mục khớp tên trên toàn kho kèm đường dẫn vị trí của chúng (server không hề biết bạn đang tìm từ gì).
+- **Thêm tệp / Thêm thư mục mới:** Đẩy các khối 4 MB của tệp mới lên MinIO, thêm node mới vào mảng `nodes`, rồi gửi `PUT /api/secret` cập nhật bản đồ kho.
+- **Đổi tên / Di chuyển:** Sửa `name` hoặc `parentId` (tự động chặn chuyển thư mục cha vào chính thư mục con của nó để tránh vòng lặp) rồi cập nhật bản đồ kho.
+- **Xoá tệp hoặc xoá cả nhánh thư mục:** Thu thập đệ quy toàn bộ tệp con/cháu nằm trong thư mục bị xoá, loại khỏi Manifest và gửi danh sách `X-ZKV-Blob-Ids` còn lại lên server → **Server tự động xoá sạch đúng các khối `.part` của những tệp vừa bị gỡ trên MinIO**, giữ nguyên các tệp còn lại!
+
+---
+
+## Chống xung đột khi mở cùng 1 Key ở nhiều nơi (Optimistic Locking)
+
+Vì mô hình không tài khoản cho phép 2 tab hoặc 2 người cùng mở chung 1 key `ZKV1-…`, nếu cả hai cùng thêm tệp một lúc thì người lưu sau có nguy cơ ghi đè làm mất tệp vừa thêm của người lưu trước.
+
+Hệ thống giải quyết bằng bảng `vault_meta (secret_id, manifest_version, updated_at)` trong SQLite:
+1. Khi mở kho (`GET /api/secret`), server trả kèm header `X-ZKV-Version: <N>` (ví dụ `1`).
+2. Mỗi lần cập nhật kho (`PUT /api/secret`), trình duyệt gửi kèm `X-ZKV-If-Version: 1`.
+3. Nếu `manifest_version` trên server vẫn là `1` → lưu thành công và nâng lên `2`.
+4. Nếu một thiết bị khác đã nhanh tay lưu lên `2` trước đó → server từ chối ngay với mã **`409 VERSION_CONFLICT`** (không ghi đè và không xoá nhầm các khối mới!), nhắc người dùng bấm **↻ Làm mới** để đồng bộ cây thư mục mới nhất.
+
+---
+
+## Ba bảng SQLite trong `data/vault.db`
+
+| Bảng | Các cột | Vai trò |
+|---|---|---|
+| `secrets` | `id`, `created_at`, `expires_at` | Quản lý thời hạn sống (TTL 7 ngày) của kho/bản ghi gốc |
+| `vault_meta` | `secret_id`, `manifest_version`, `updated_at` | Đếm số phiên bản bản đồ kho phục vụ chống ghi đè đồng thời (`409`) |
+| `secret_chunks` | `secret_id`, `blob_id`, `chunk_index`, `size`, `created_at`, `expires_at` | Theo dõi các khối `.part` trên MinIO để kiểm soát hạn mức (2 GB/tệp, 5 GB/kho) và dọn rác |

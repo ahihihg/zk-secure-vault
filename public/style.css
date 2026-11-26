@@ -25,9 +25,9 @@ body {
 }
 
 .wrap {
-    max-width: 960px;
+    max-width: 1120px;
     margin: 0 auto;
-    padding: 34px 20px 70px;
+    padding: 32px 20px 70px;
 }
 
 /* ---------- phần đầu trang ---------- */
@@ -53,19 +53,19 @@ body {
     margin: 0;
     color: var(--muted);
     font-size: 14.5px;
-    max-width: 62ch;
+    max-width: 72ch;
 }
 
 /* ---------- bố cục ---------- */
 
 .grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 16px;
+    grid-template-columns: 1fr 1.12fr;
+    gap: 18px;
     align-items: start;
 }
 
-@media (max-width: 800px) {
+@media (max-width: 900px) {
     .grid {
         grid-template-columns: 1fr;
     }
@@ -105,7 +105,7 @@ body {
 
 textarea {
     width: 100%;
-    padding: 11px 13px;
+    padding: 10px 13px;
     border: 1px solid #cbd5e1;
     border-radius: 10px;
     font: inherit;
@@ -113,13 +113,27 @@ textarea {
     color: inherit;
     background: #fff;
     resize: vertical;
-    min-height: 150px;
+    min-height: 110px;
 }
 
-textarea:focus {
+textarea:focus,
+.text-input:focus,
+.select-input:focus {
     outline: 2px solid #a5b4fc;
     outline-offset: 1px;
     border-color: var(--brand);
+}
+
+.text-input,
+.select-input {
+    padding: 6px 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font: inherit;
+    font-size: 13px;
+    color: inherit;
+    background: #fff;
+    min-width: 0;
 }
 
 /* Key Base64URL phân biệt hoa/thường -> tuyệt đối không dùng text-transform */
@@ -127,7 +141,7 @@ textarea:focus {
     font-family: var(--mono);
     font-size: 13px;
     letter-spacing: .04em;
-    min-height: 66px;
+    min-height: 64px;
     line-height: 1.7;
 }
 
@@ -156,7 +170,7 @@ button {
     font-size: 13.5px;
     border-radius: 9px;
     border: 1px solid transparent;
-    padding: 9px 16px;
+    padding: 8px 15px;
     cursor: pointer;
 }
 
@@ -198,6 +212,19 @@ button.danger {
 button.danger:hover {
     background: #fef2f2;
     border-color: #f87171;
+}
+
+button.btn-sm,
+.file-label.btn-sm {
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 7px;
+}
+
+button.btn-xs {
+    padding: 3px 8px;
+    font-size: 11.5px;
+    border-radius: 6px;
 }
 
 button:disabled {
@@ -276,8 +303,8 @@ button:disabled {
 
 .result {
     margin-top: 16px;
-    border: 1px solid #bbf7d0;
-    background: #f0fdf4;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
     border-radius: 12px;
     padding: 14px;
 }
@@ -286,38 +313,54 @@ button:disabled {
     white-space: pre-wrap;
     word-break: break-word;
     background: #fff;
-    border: 1px solid #d1fae5;
+    border: 1px solid var(--line);
     border-radius: 9px;
-    padding: 12px 14px;
+    padding: 11px 13px;
     font-size: 14px;
-    max-height: 340px;
+    max-height: 240px;
     overflow: auto;
+    margin-bottom: 12px;
 }
 
 .edit-box {
     margin-top: 12px;
     padding-top: 12px;
-    border-top: 1px solid #bbf7d0;
+    border-top: 1px solid var(--line);
 }
 
 .edit-box textarea {
-    min-height: 110px;
+    min-height: 95px;
 }
 
-/* ---------- đính kèm & tải tệp ---------- */
+/* ---------- đính kèm & trình quản lý Kho (Drive Explorer) ---------- */
 
-.file-picker {
+.stage-drive {
+    margin-top: 12px;
+    border: 1px dashed #cbd5e1;
+    border-radius: 11px;
+    padding: 10px 12px;
+    background: #fafbff;
+    transition: border-color .15s, background .15s;
+}
+
+.stage-drive.drag-over,
+.drive-list.drag-over {
+    border-color: var(--brand);
+    background: #eef2ff;
+}
+
+.stage-summary {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-top: 10px;
+    margin-top: 6px;
     flex-wrap: wrap;
 }
 
 .file-label {
     display: inline-block;
     background: #fff;
-    border: 1px dashed #94a3b8;
+    border: 1px solid #cbd5e1;
     border-radius: 8px;
     color: #334155;
     padding: 6px 11px;
@@ -333,24 +376,25 @@ button:disabled {
 }
 
 .file-meta {
-    font-size: 12.5px;
+    font-size: 12px;
     color: #0f172a;
-    background: #f1f5f9;
-    padding: 4px 9px;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    padding: 3px 9px;
     border-radius: 6px;
-    max-width: 240px;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
 .file-clear {
-    padding: 4px 9px;
-    font-size: 12px;
+    padding: 3px 8px;
+    font-size: 11.5px;
 }
 
 .file-result {
-    margin-top: 12px;
+    margin-bottom: 12px;
 }
 
 .file-card {
@@ -358,10 +402,10 @@ button:disabled {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    background: #fff;
+    background: #f0fdf4;
     border: 1px solid #bbf7d0;
     border-radius: 9px;
-    padding: 10px 12px;
+    padding: 9px 12px;
     flex-wrap: wrap;
 }
 
@@ -380,6 +424,213 @@ button:disabled {
 .file-size {
     font-size: 12px;
     color: var(--muted);
+}
+
+.drive-explorer {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    padding: 12px;
+}
+
+.drive-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.drive-stats {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--brand);
+    background: var(--brand-soft);
+    padding: 3px 9px;
+    border-radius: 999px;
+}
+
+.drive-search-row {
+    margin-bottom: 8px;
+}
+
+.drive-search-row .text-input {
+    width: 100%;
+}
+
+.drive-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.toolbar-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.breadcrumb {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    min-width: 0;
+}
+
+.crumb-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--brand);
+    padding: 2px 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border-radius: 6px;
+}
+
+.crumb-btn:hover {
+    background: var(--brand-soft);
+}
+
+.crumb-btn.active {
+    color: var(--ink);
+    cursor: default;
+}
+
+.crumb-btn.active:hover {
+    background: transparent;
+}
+
+.crumb-sep {
+    color: #94a3b8;
+    font-size: 12px;
+    user-select: none;
+}
+
+.inline-action {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 8px;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    border-radius: 8px;
+    flex-wrap: wrap;
+}
+
+.inline-action[hidden] {
+    display: none;
+}
+
+.inline-action .text-input,
+.inline-action .select-input {
+    flex: 1 1 160px;
+}
+
+.inline-label {
+    font-size: 12px;
+    font-weight: 650;
+    color: #312e81;
+}
+
+.drive-list {
+    margin-top: 8px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: #fff;
+    max-height: 330px;
+    overflow-y: auto;
+}
+
+.stage-list {
+    max-height: 210px;
+}
+
+.drive-empty {
+    padding: 18px 12px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--muted);
+}
+
+.drive-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-bottom: 1px solid #f1f5f9;
+    font-size: 13px;
+}
+
+.drive-row:last-child {
+    border-bottom: none;
+}
+
+.drive-row:hover {
+    background: #f8fafc;
+}
+
+.drive-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.drive-icon {
+    font-size: 15px;
+    flex: 0 0 auto;
+}
+
+.drive-title-group {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.drive-name-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    margin: 0;
+    text-align: left;
+    font: inherit;
+    font-weight: 600;
+    color: var(--ink);
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.drive-name-btn.is-folder {
+    color: var(--brand-dark);
+}
+
+.drive-name-btn.is-folder:hover {
+    text-decoration: underline;
+}
+
+.drive-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.drive-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
 }
 
 .footer {
