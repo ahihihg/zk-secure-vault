@@ -1,10 +1,13 @@
 /**
- * Kiểm thử end-to-end bằng Chrome headless: thao tác thật như người dùng.
+ * Kiểm thử End-to-End bằng Chrome headless cho ZK-Vault Drive:
+ *   - Tạo kho mới 1 click, kiểm tra key ZKV1-…
+ *   - Tạo cây thư mục lồng 2 cấp ("Công việc" -> "Dự án 2026")
+ *   - Tạo, xem và sửa trực tiếp tệp văn bản .txt ngay trong thư mục con
+ *   - Tải lên tệp lớn 9 MB (chia 3 khối 4 MB)
+ *   - Mở kho trên tab thứ 2 chỉ bằng key, tìm kiếm theo đường dẫn, tải tệp 9 MB về máy
+ *   - Đổi tên, xoá đệ quy nhánh thư mục và xoá toàn bộ kho
  *
  *   node test/e2e.cjs
- *
- * Cần Chrome hoặc Edge (đặt biến môi trường CHROME nếu cài ở chỗ khác).
- * Script tự bật một server tạm trên cổng ngẫu nhiên rồi mở trình duyệt.
  */
 'use strict';
 
@@ -28,8 +31,6 @@ if (!CHROME) {
 const DOCS = path.join(__dirname, '..', 'docs');
 const PORT_DEBUG = 9336;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/* ----------------------------- CDP ----------------------------- */
 
 class CDP {
     constructor(ws) {
@@ -66,7 +67,7 @@ class CDP {
         return r.result.value;
     }
 
-    async waitFor(expr, timeoutMs = 8000) {
+    async waitFor(expr, timeoutMs = 10000) {
         const end = Date.now() + timeoutMs;
         while (Date.now() < end) {
             if (await this.eval(expr)) return true;
@@ -89,11 +90,9 @@ async function openTab(url) {
     const cdp = new CDP(ws);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
-    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 820, deviceScaleFactor: 1, mobile: false });
-
-    // Điều hướng tường minh: không dựa vào /json/new?url= (hành vi khác nhau giữa các bản Chrome)
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1120, height: 860, deviceScaleFactor: 1, mobile: false });
     await cdp.send('Page.navigate', { url });
-    await sleep(1000);
+    await sleep(900);
 
     return { cdp, ws };
 }
@@ -103,8 +102,6 @@ async function shot(cdp, file) {
     fs.mkdirSync(DOCS, { recursive: true });
     fs.writeFileSync(file, Buffer.from(png.data, 'base64'));
 }
-
-/* ----------------------------- chạy ----------------------------- */
 
 function createMemoryS3() {
     const objects = new Map();
@@ -141,171 +138,144 @@ function createMemoryS3() {
             catch { await sleep(250); }
         }
 
-        /* -------- gửi -------- */
-        const sendPage = await openTab(origin + '/');
-        tabs.push(sendPage.ws);
-        const cdp = sendPage.cdp;
+        /* -------- Tab 1: Tạo kho & dựng cây thư mục + tệp -------- */
+        const tab1 = await openTab(origin + '/');
+        tabs.push(tab1.ws);
+        const cdp = tab1.cdp;
 
         check(await cdp.eval('!!window.ZKCrypto && !!window.ZKKeycode'), 'trang nạp được thư viện mã hoá');
-        check(await cdp.eval(`document.getElementById('send').disabled`), 'nút gửi bị khoá khi chưa nhập gì');
         check((await cdp.eval(`getComputedStyle(document.getElementById('keyIn')).textTransform`)) === 'none',
             'ô nhập key không bị CSS đổi hoa/thường');
 
-        const tooLong = Array.from({ length: 201 }, (_, i) => 'tu' + i).join(' ');
-        await cdp.eval(`(function(){const el=document.getElementById('plain');el.value=${JSON.stringify(tooLong)};el.dispatchEvent(new Event('input'));})()`);
-        check(await cdp.eval(`document.getElementById('send').disabled`), 'vượt 200 từ thì không gửi được');
-        check((await cdp.eval(`document.getElementById('counter').textContent`)) === '201/200 từ', 'bộ đếm báo 201/200 từ');
-
-        const text = 'Mã dự phòng két sắt: 4821. Hạn đổi ngày 30/11. Ai đọc được nhớ huỷ sau khi dùng.';
-        await cdp.eval(`(function(){const el=document.getElementById('plain');el.value=${JSON.stringify(text)};el.dispatchEvent(new Event('input'));})()`);
-        check(!(await cdp.eval(`document.getElementById('send').disabled`)), 'nhập text hợp lệ thì bật nút gửi');
-
-        await cdp.eval(`document.getElementById('send').click()`);
-        check(await cdp.waitFor(`!document.getElementById('keyBox').hidden`), 'mã hoá và lưu xong, hiện key');
+        // 1. Tạo kho mới chỉ bằng 1 click
+        await cdp.eval(`document.getElementById('createVaultBtn').click()`);
+        check(await cdp.waitFor(`!document.getElementById('driveWorkspace').hidden && !document.getElementById('keyBox').hidden`),
+            'bấm Tạo kho mới mở ngay không gian Drive và hiện key');
 
         const keyText = await cdp.eval(`document.getElementById('keyOut').textContent`);
-        check(/^ZKV1-[A-Za-z0-9_-]{43}$/.test(keyText), 'key đúng định dạng', keyText.slice(0, 22) + '…');
+        check(/^ZKV1-[A-Za-z0-9_-]{43}$/.test(keyText), 'key đúng định dạng 48 ký tự', keyText.slice(0, 22) + '…');
 
-        await shot(cdp, path.join(DOCS, 'screenshot-send.png'));
-
-        /* -------- nhận -------- */
-        const recvPage = await openTab(origin + '/');
-        tabs.push(recvPage.ws);
-
-        await recvPage.cdp.eval(`(function(){const el=document.getElementById('keyIn');el.value=${JSON.stringify(keyText)};el.dispatchEvent(new Event('input'));})()`);
-        check(await recvPage.cdp.waitFor(`!document.getElementById('result').hidden`), 'dán key là tự động mở (không bấm nút)');
-        check((await recvPage.cdp.eval(`document.getElementById('textOut').textContent`)) === text, 'trả về đúng văn bản gốc');
-
-        await shot(recvPage.cdp, path.join(DOCS, 'screenshot-open.png'));
-
-        /* -------- sửa văn bản theo key -------- */
-        const updatedText = 'Mã dự phòng két sắt mới: 9900 (đã cập nhật).';
-        await recvPage.cdp.eval(`document.getElementById('editBtn').click()`);
-        check(await recvPage.cdp.eval(`!document.getElementById('editBox').hidden`), 'bấm Sửa hiện ô chỉnh sửa');
-        await recvPage.cdp.eval(`(function(){const el=document.getElementById('editPlain');el.value=${JSON.stringify(updatedText)};el.dispatchEvent(new Event('input'));})()`);
-        await recvPage.cdp.eval(`document.getElementById('saveEditBtn').click()`);
-        check(await recvPage.cdp.waitFor(`document.getElementById('editBox').hidden && document.getElementById('textOut').textContent === ${JSON.stringify(updatedText)}`),
-            'lưu chỉnh sửa thành công và cập nhật nội dung hiển thị');
-
-        /* -------- xoá văn bản theo key -------- */
-        await recvPage.cdp.eval(`document.getElementById('delBtn').click()`);
-        check(await recvPage.cdp.waitFor(`document.getElementById('result').hidden`), 'xoá xong ẩn khung kết quả');
-        check(/Đã xoá văn bản/i.test(await recvPage.cdp.eval(`document.getElementById('recvMsg').textContent`)), 'thông báo đã xoá văn bản');
-
-        /* -------- key sai -------- */
-        const broken = keyText.slice(0, 10) + (keyText[10] === 'A' ? 'B' : 'A') + keyText.slice(11);
-        await recvPage.cdp.eval(`(function(){const el=document.getElementById('keyIn');el.value=${JSON.stringify(broken)};el.dispatchEvent(new Event('input'));})()`);
-        await sleep(500);
-        check(await recvPage.cdp.eval(`document.getElementById('result').hidden`), 'key gõ sai thì không hiện gì');
-        check(/không tìm thấy|43 ký tự|không hợp lệ/i.test(await recvPage.cdp.eval(`document.getElementById('recvMsg').textContent`)), 'báo rõ là key không dùng được');
-
-        /* -------- gửi & giải mã tệp lớn 9 MB (chia 3 khối 4 MB) -------- */
+        // 2. Tạo thư mục cấp 1: "Công việc"
         await cdp.eval(`(function(){
-            const size = 9 * 1024 * 1024;
-            const buf = new Uint8Array(size);
-            for (let i = 0; i < size; i += 4096) buf[i] = (i >> 12) & 0xff;
-            const f = new File([buf], 'du-lieu-lon-9mb.bin', { type: 'application/octet-stream' });
-            const dt = new DataTransfer();
-            dt.items.add(f);
-            const fileIn = document.getElementById('fileIn');
-            fileIn.files = dt.files;
-            fileIn.dispatchEvent(new Event('change'));
-            const plain = document.getElementById('plain');
-            plain.value = 'Gửi kèm tệp 9 MB chia khối';
-            plain.dispatchEvent(new Event('input'));
-        })()`);
-        check(/3 khối/.test(await cdp.eval(`document.getElementById('fileMeta').textContent`)), 'UI nhận diện tệp 9 MB gồm 3 khối');
-
-        await cdp.eval(`document.getElementById('keyBox').hidden = true; document.getElementById('send').click();`);
-        check(await cdp.waitFor(`!document.getElementById('keyBox').hidden`, 15000), 'upload tệp 9 MB (3 khối) thành công');
-        const bigKey = await cdp.eval(`document.getElementById('keyOut').textContent`);
-
-        await recvPage.cdp.eval(`(function(){
-            window.__lastDownloadedSize = -1;
-            const origCreate = URL.createObjectURL.bind(URL);
-            URL.createObjectURL = function(blob) {
-                window.__lastDownloadedSize = blob.size;
-                return origCreate(blob);
-            };
-            const el = document.getElementById('keyIn');
-            el.value = ${JSON.stringify(bigKey)};
-            el.dispatchEvent(new Event('input'));
-        })()`);
-        check(await recvPage.cdp.waitFor(`!document.getElementById('fileResult').hidden`), 'mở Manifest tệp 9 MB tức thì');
-        check((await recvPage.cdp.eval(`document.getElementById('fileNameOut').textContent`)) === 'du-lieu-lon-9mb.bin', 'giải mã đúng tên tệp 9 MB');
-        check(/3 khối/.test(await recvPage.cdp.eval(`document.getElementById('fileSizeOut').textContent`)), 'hiển thị rõ 3 khối ở khung Nhận');
-
-        await recvPage.cdp.eval(`document.getElementById('downloadFileBtn').click()`);
-        check(await recvPage.cdp.waitFor(`window.__lastDownloadedSize === ${9 * 1024 * 1024}`, 15000),
-            'tải xuống & giải mã ghép đủ đúng 9 MB từ 3 khối');
-
-        /* -------- tạo Kho trống & quản lý nhiều tệp + cây thư mục lồng nhau -------- */
-        await cdp.eval(`document.getElementById('keyBox').hidden = true; document.getElementById('createEmptyBtn').click();`);
-        check(await cdp.waitFor(`!document.getElementById('keyBox').hidden`, 10000), 'tạo Kho trống bằng 1 click');
-        const driveKey = await cdp.eval(`document.getElementById('keyOut').textContent`);
-
-        await recvPage.cdp.eval(`(function(){
-            const el = document.getElementById('keyIn');
-            el.value = ${JSON.stringify(driveKey)};
-            el.dispatchEvent(new Event('input'));
-        })()`);
-        check(await recvPage.cdp.waitFor(`!document.getElementById('result').hidden && /0 thư mục · 0 tệp/.test(document.getElementById('driveStats').textContent)`),
-            'mở Kho trống hiện 0 thư mục · 0 tệp');
-
-        // Tạo thư mục cấp 1: "Công việc"
-        await recvPage.cdp.eval(`(function(){
             document.getElementById('driveNewFolderBtn').click();
             document.getElementById('driveActionInput').value = 'Công việc';
             document.getElementById('driveActionConfirm').click();
         })()`);
-        check(await recvPage.cdp.waitFor(`/1 thư mục · 0 tệp · .* · v2/.test(document.getElementById('driveStats').textContent)`),
-            'tạo thư mục cấp 1 "Công việc" và nâng phiên bản v2');
+        check(await cdp.waitFor(`/1 thư mục · 0 tệp · .* · v2/.test(document.getElementById('driveStats').textContent)`),
+            'tạo thư mục cấp 1 "Công việc" thành công (v2)');
 
-        // Mở vào trong "Công việc" và tạo thư mục cấp 2: "Dự án 2026"
-        await recvPage.cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
-        await recvPage.cdp.eval(`(function(){
+        // 3. Đi vào "Công việc" và tạo thư mục con cấp 2: "Dự án 2026"
+        await cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
+        await cdp.eval(`(function(){
             document.getElementById('driveNewFolderBtn').click();
             document.getElementById('driveActionInput').value = 'Dự án 2026';
             document.getElementById('driveActionConfirm').click();
         })()`);
-        check(await recvPage.cdp.waitFor(`/2 thư mục · 0 tệp · .* · v3/.test(document.getElementById('driveStats').textContent)`),
-            'tạo thư mục con cấp 2 "Dự án 2026" lồng bên trong');
+        check(await cdp.waitFor(`/2 thư mục · 0 tệp · .* · v3/.test(document.getElementById('driveStats').textContent)`),
+            'tạo thư mục con cấp 2 "Dự án 2026" lồng bên trong (v3)');
 
-        // Đi vào "Dự án 2026" và tải cùng lúc 2 tệp lên
-        await recvPage.cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
-        await recvPage.cdp.eval(`(function(){
+        // 4. Mở "Dự án 2026" và tạo tệp văn bản .txt trực tiếp trên trình duyệt
+        await cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
+        await cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'ke-hoach.txt';
+            document.getElementById('noteContentInput').value = 'Mục tiêu quý 4: hoàn thành ổ đĩa đám mây Zero-Knowledge.';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /2 thư mục · 1 tệp · .* · v4/.test(document.getElementById('driveStats').textContent)`),
+            'tạo và mã hoá tệp văn bản ke-hoach.txt ngay trong thư mục cấp 2 (v4)');
+
+        // 5. Xem & sửa lại tệp ke-hoach.txt trực tiếp
+        await cdp.eval(`document.querySelector('#driveList .drive-name-btn').click()`);
+        check(await cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden`), 'mở lại tệp .txt để xem/sửa trực tiếp');
+        check((await cdp.eval(`document.getElementById('noteContentInput').value`)).includes('ổ đĩa đám mây Zero-Knowledge'),
+            'giải mã đúng nội dung tệp ke-hoach.txt');
+        await cdp.eval(`(function(){
+            document.getElementById('noteContentInput').value = 'Nội dung kế hoạch đã cập nhật phiên bản mới.';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /v5/.test(document.getElementById('driveStats').textContent)`),
+            'cập nhật tệp .txt thành công và nâng lên v5');
+
+        // 6. Quay ra Kho gốc và tải lên tệp lớn 9 MB (chia 3 khối 4 MB)
+        await cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        await cdp.eval(`(function(){
+            const size = 9 * 1024 * 1024;
+            const buf = new Uint8Array(size);
+            for (let i = 0; i < size; i += 4096) buf[i] = (i >> 12) & 0xff;
             const dt = new DataTransfer();
-            dt.items.add(new File(['Noi dung hop dong PDF'], 'hop-dong.pdf', { type: 'application/pdf' }));
-            dt.items.add(new File(['Bang tinh ngan sach 2026'], 'ngan-sach.xlsx', { type: 'application/octet-stream' }));
+            dt.items.add(new File([buf], 'du-lieu-lon-9mb.bin', { type: 'application/octet-stream' }));
             const up = document.getElementById('driveUploadIn');
             up.files = dt.files;
             up.dispatchEvent(new Event('change'));
         })()`);
-        check(await recvPage.cdp.waitFor(`/2 thư mục · 2 tệp · .* · v4/.test(document.getElementById('driveStats').textContent)`, 10000),
-            'tải nhiều tệp vào thư mục cấp 2 thành công (v4)');
+        check(await cdp.waitFor(`/2 thư mục · 2 tệp · .* · v6/.test(document.getElementById('driveStats').textContent)`, 15000),
+            'tải lên tệp lớn 9 MB (3 khối 4 MB) thành công (v6)');
+        check(/3 khối/.test(await cdp.eval(`document.getElementById('driveList').textContent`)),
+            'danh sách kho hiển thị rõ 3 khối cho tệp 9 MB');
 
-        // Quay về Kho gốc qua Breadcrumb và tìm kiếm "ngan-sach"
-        await recvPage.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
-        await recvPage.cdp.eval(`(function(){
+        await shot(cdp, path.join(DOCS, 'screenshot-send.png'));
+
+        /* -------- Tab 2: Mở lại kho bằng key, tìm kiếm, tải tệp 9 MB & xoá -------- */
+        const tab2 = await openTab(origin + '/');
+        tabs.push(tab2.ws);
+
+        await tab2.cdp.eval(`(function(){
+            window.__downloadedBytes = -1;
+            const origCreate = URL.createObjectURL.bind(URL);
+            URL.createObjectURL = function(blob) {
+                window.__downloadedBytes = blob.size;
+                return origCreate(blob);
+            };
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
+            'dán key ở máy khác là tự động giải mã mở kho');
+
+        // Tải xuống tệp 9 MB từ 3 khối
+        await tab2.cdp.eval(`document.querySelector('#driveList .download-item-btn').click()`);
+        check(await tab2.cdp.waitFor(`window.__downloadedBytes === ${9 * 1024 * 1024}`, 15000),
+            'tải xuống & giải mã ghép đủ đúng 9 MB từ 3 khối');
+
+        // Tìm kiếm "ke-hoach" từ thư mục gốc
+        await tab2.cdp.eval(`(function(){
             const s = document.getElementById('driveSearch');
-            s.value = 'ngan-sach';
+            s.value = 'ke-hoach';
             s.dispatchEvent(new Event('input'));
         })()`);
-        check(await recvPage.cdp.eval(`/Công việc \\/ Dự án 2026/.test(document.getElementById('driveList').textContent)`),
+        check(await tab2.cdp.eval(`/Công việc \\/ Dự án 2026/.test(document.getElementById('driveList').textContent)`),
             'tìm kiếm client-side hiện đúng tệp kèm đường dẫn thư mục lồng nhau');
 
-        // Xoá từ khoá tìm kiếm, bấm Xoá thư mục gốc "Công việc" -> xoá đệ quy toàn bộ nhánh
-        await recvPage.cdp.eval(`(function(){
+        await shot(tab2.cdp, path.join(DOCS, 'screenshot-open.png'));
+
+        // Xoá từ khoá tìm kiếm, xoá thư mục "Công việc" -> xoá đệ quy nhánh con nhưng giữ nguyên tệp 9 MB ở gốc!
+        await tab2.cdp.eval(`(function(){
             const s = document.getElementById('driveSearch');
             s.value = '';
             s.dispatchEvent(new Event('input'));
         })()`);
-        await recvPage.cdp.eval(`document.querySelector('#driveList .drive-actions button.danger').click()`);
-        check(await recvPage.cdp.waitFor(`/0 thư mục · 0 tệp · .* · v5/.test(document.getElementById('driveStats').textContent)`),
-            'xoá thư mục cha tự động xoá đệ quy cả thư mục con và 2 tệp bên trong');
+        await tab2.cdp.eval(`document.querySelector('#driveList .drive-row button.danger').click()`);
+        check(await tab2.cdp.waitFor(`/0 thư mục · 1 tệp · .* · v7/.test(document.getElementById('driveStats').textContent)`),
+            'xoá thư mục cha tự động xoá đệ quy nhánh con và giữ nguyên tệp ở gốc (v7)');
 
-        /* -------- lỗi JS -------- */
-        const errors = cdp.errors.concat(recvPage.cdp.errors);
+        // Xoá toàn bộ kho
+        await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden`),
+            'xoá toàn bộ kho thành công và đóng không gian làm việc');
+
+        // Thử nhập key sai / key đã xoá
+        await tab2.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        await sleep(500);
+        check(await tab2.cdp.eval(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
+            'key của kho đã xoá không còn mở lại được nữa');
+
+        const errors = cdp.errors.concat(tab2.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');
 
         console.log(fails ? '\n' + fails + ' kiểm tra THẤT BẠI' : '\nTất cả kiểm tra đều đạt');

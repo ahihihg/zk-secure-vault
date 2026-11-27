@@ -1,34 +1,36 @@
 /*!
- * crypto.js — lõi mã hoá của ZK-Vault.
+ * crypto.js — Lõi mật mã của ZK-Vault Drive.
  *
- * Toàn bộ việc mã hoá diễn ra trên máy người dùng. Server chỉ nhận bản mã.
+ * Toàn bộ việc dẫn xuất khoá, mã hoá cây thư mục và cắt khối tệp lớn diễn ra
+ * ngay trên trình duyệt của người dùng. Server và MinIO S3 chỉ nhận bản mã.
  *
- * ── TỪ MỘT KEY DUY NHẤT SINH RA BA GIÁ TRỊ ──────────────────────────────
+ * ── 1. TỪ MỘT MASTER KEY DUY NHẤT SINH RA BA GIÁ TRỊ ────────────────────
  *
- *   K (32 byte, người dùng giữ — chính là "key" ZKV1-…)
+ *   K (32 byte ngẫu nhiên — hiển thị cho người dùng dạng "ZKV1-…")
  *    │
- *    ├─ HKDF-SHA256(K, "zkv1/enc")  → encKey  32B  → AES-256-GCM, KHÔNG rời máy
- *    ├─ HKDF-SHA256(K, "zkv1/auth") → authKey 32B  → gửi server trong header
- *    └─ SHA-256("zkv1/id" ‖ authKey)[0..15] → id   → server dùng để tra cứu
+ *    ├─ HKDF-SHA256(K, "zkv1/enc")  → encKey  (32B) → mã hoá bản đồ kho, KHÔNG rời máy
+ *    ├─ HKDF-SHA256(K, "zkv1/auth") → authKey (32B) → gửi trong header Authorization
+ *    └─ SHA-256("zkv1/id" ‖ authKey)[0..15] → id    → định danh 32 hex trên server
  *
- * Server nhận `id` và `authKey`, KHÔNG BAO GIỜ nhận `encKey` hay `K`.
- * Vì `id` là ảnh một chiều của authKey nên biết id cũng không tải được bản mã.
+ * ── 2. HAI ĐỊNH DẠNG GÓI NHỊ PHÂN DUY NHẤT CỦA HỆ THỐNG ────────────────
  *
- * ── GÓI TIN ĐƠN (v1 = 0x01 chỉ văn bản, v2 = 0x02 văn bản + tệp nhỏ) ──
+ *   A) Bản đồ Kho — Drive Manifest (<id>.zkv, byte đầu VERSION_DRIVE = 0x05):
+ *      +---------+-----------+-----------------------------------+----------+
+ *      | 0x05    | IV 12 B   | Ciphertext JSON cây thư mục nodes | tag 16 B |
+ *      +---------+-----------+-----------------------------------+----------+
+ *      Mã hoá bằng `encKey` (AAD = [0x05]). Chứa danh sách thư mục và tệp tin
+ *      liên kết qua `parentId`, kèm khoá riêng `(fileKey, blobId, noncePrefix)`
+ *      của từng tệp.
  *
- *   +---------+-----------+------------------+----------+
- *   | version | IV 12 B   | bản mã           | tag 16 B |
- *   +---------+-----------+------------------+----------+
- *
- * ── TỆP LỚN CHIA KHỐI (v3 = 0x03 manifest + v4 = 0x04 từng khối .part) ──
- *
- *   Manifest (<id>.zkv, byte đầu 0x03): mã hoá bằng encKey, giữ JSON gồm:
- *     { text, file: { name, type, size, blobId, fileKey, noncePrefix, chunkSize, totalChunks } }
- *
- *   Từng khối thứ i (<id>/<blobId>/<i>.part, byte đầu 0x04): mã hoá bằng fileKey riêng:
- *     IV_i  = noncePrefix (8B) ‖ uint32_be(i) (4B)          → 12B duy nhất cho mỗi khối
- *     AAD_i = 0x04 ‖ ASCII(blobId, 32B) ‖ uint32_be(i) ‖ isLast(0x00|0x01)
- *     → Chống tráo thứ tự khối, chống cắt cụt khối cuối và chống chép khối từ tệp khác.
+ *   B) Khối dữ liệu tệp — Chunk Part (<id>/<blobId>/<i>.part, VERSION_CHUNK_PART = 0x04):
+ *      +---------+-----------------------------------+----------+
+ *      | 0x04    | Ciphertext của lát cắt (≤ 4 MB)   | tag 16 B |
+ *      +---------+-----------------------------------+----------+
+ *      Mã hoá bằng `fileKey` riêng của tệp theo chuẩn STREAM AEAD:
+ *        IV_i  = noncePrefix (8B) ‖ uint32_be(i) (4B)
+ *        AAD_i = 0x04 ‖ ASCII(blobId, 32B) ‖ uint32_be(i) (4B) ‖ isLast(0x00|0x01)
+ *      → Đọc/ghi song song O(1), chống trùng IV, chống đảo thứ tự khối, chống
+ *        cắt cụt khối cuối và chống ghép tráo khối giữa các tệp.
  */
 (function (root, factory) {
     const api = factory();
@@ -40,24 +42,23 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
     'use strict';
 
-    const VERSION = 0x01;
-    const VERSION_PAYLOAD = 0x02;    // gói tin v2: văn bản + tệp đính kèm nhỏ (gộp chung 1 khối GCM)
-    const VERSION_CHUNKED = 0x03;    // gói tin v3: manifest cho 1 tệp lớn chia khối
-    const VERSION_CHUNK_PART = 0x04; // gói tin từng khối .part lưu trên MinIO: [0x04][ciphertext][16B tag]
-    const VERSION_DRIVE = 0x05;      // gói tin v5: Kho lưu trữ đa tệp & cây thư mục lồng nhau (Zero-Knowledge Drive)
+    const VERSION_CHUNK_PART = 0x04; // gói nhị phân của từng khối tệp ≤ 4 MB (.part)
+    const VERSION_DRIVE = 0x05;      // gói nhị phân của Bản đồ Kho (Drive Manifest <id>.zkv)
     const DRIVE_ROOT_ID = 'root';
-    const KEY_BYTES = 32;            // AES-256
-    const IV_BYTES = 12;             // 96 bit — kích thước nonce khuyến nghị cho GCM
-    const NONCE_PREFIX_BYTES = 8;    // 8B tiền tố ngẫu nhiên + 4B chỉ số khối (uint32 BE) = 12B IV
-    const TAG_BYTES = 16;            // thẻ xác thực 128 bit
+
+    const KEY_BYTES = 32;            // AES-256 (256 bit)
+    const IV_BYTES = 12;             // 96 bit — kích thước nonce chuẩn của AES-GCM
+    const NONCE_PREFIX_BYTES = 8;    // 8B tiền tố ngẫu nhiên + 4B chỉ số khối = 12B IV
+    const TAG_BYTES = 16;            // thẻ xác thực GCM 128 bit
     const HEADER_BYTES = 1 + IV_BYTES;
-    const MIN_CONTAINER_BYTES = HEADER_BYTES + TAG_BYTES;
-    const MIN_CHUNK_PART_BYTES = 1 + TAG_BYTES;
-    const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB bản rõ mỗi khối
+    const MIN_CONTAINER_BYTES = HEADER_BYTES + TAG_BYTES; // 29 byte
+    const MIN_CHUNK_PART_BYTES = 1 + TAG_BYTES;           // 17 byte
+    const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;          // 4 MB bản rõ mỗi khối
 
     const HKDF_INFO_ENC = 'zkv1/enc';
     const HKDF_INFO_AUTH = 'zkv1/auth';
     const ID_DOMAIN = 'zkv1/id';
+    const BLOB_ID_RE = /^[0-9a-f]{32}$/;
 
     class VaultError extends Error {
         constructor(message, code) {
@@ -68,7 +69,7 @@
     }
 
     /* ------------------------------------------------------------------ */
-    /* Tiện ích                                                            */
+    /* Tiện ích nhị phân & Base64URL                                       */
     /* ------------------------------------------------------------------ */
 
     function subtle() {
@@ -87,7 +88,9 @@
         if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) {
             return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
         }
-        if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) return new Uint8Array(value);
+        if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) {
+            return new Uint8Array(value);
+        }
         throw new TypeError((label || 'Giá trị') + ' phải là Uint8Array/ArrayBuffer.');
     }
 
@@ -106,7 +109,6 @@
     const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     const LOOKUP = new Map(Array.from(ALPHABET, (ch, i) => [ch, i]));
 
-    /** Uint8Array -> Base64URL (không có '='). */
     function bytesToBase64Url(bytes) {
         const src = toBytes(bytes, 'dữ liệu');
         let out = '';
@@ -134,10 +136,11 @@
         return out;
     }
 
-    /** Base64URL -> Uint8Array, kiểm tra nghiêm ngặt (không padding, không bit thừa). */
     function base64UrlToBytes(text) {
         const s = String(text).trim();
-        if (s.length % 4 === 1) throw new VaultError('Chuỗi Base64URL có độ dài không hợp lệ.', 'BAD_BASE64');
+        if (s.length % 4 === 1) {
+            throw new VaultError('Chuỗi Base64URL có độ dài không hợp lệ.', 'BAD_BASE64');
+        }
 
         const out = new Uint8Array(Math.floor((s.length * 3) / 4));
         let acc = 0;
@@ -146,7 +149,9 @@
 
         for (let i = 0; i < s.length; i++) {
             const v = LOOKUP.get(s[i]);
-            if (v === undefined) throw new VaultError('Ký tự Base64URL không hợp lệ: "' + s[i] + '".', 'BAD_BASE64');
+            if (v === undefined) {
+                throw new VaultError('Ký tự Base64URL không hợp lệ: "' + s[i] + '".', 'BAD_BASE64');
+            }
             acc = (acc << 6) | v;
             bits += 6;
             if (bits >= 8) {
@@ -155,7 +160,9 @@
                 acc &= (1 << bits) - 1;
             }
         }
-        if (bits > 0 && acc !== 0) throw new VaultError('Base64URL không canonical.', 'BAD_BASE64');
+        if (bits > 0 && acc !== 0) {
+            throw new VaultError('Base64URL không canonical.', 'BAD_BASE64');
+        }
         return out.slice(0, o);
     }
 
@@ -165,20 +172,17 @@
         return out;
     }
 
-    /** 32 byte ngẫu nhiên từ CSPRNG của hệ điều hành. */
+    /** Sinh Master Key 32 byte ngẫu nhiên từ CSPRNG của hệ điều hành. */
     function randomKey() {
         return subtle().getRandomValues(new Uint8Array(KEY_BYTES));
     }
 
     /* ------------------------------------------------------------------ */
-    /* Dẫn xuất khoá                                                       */
+    /* Dẫn xuất khoá (HKDF-SHA256)                                         */
     /* ------------------------------------------------------------------ */
 
     /**
-     * K -> { encKey, authKey, authKeyB64, id }
-     *
-     * @param {Uint8Array} rootKey 32 byte (chính là key người dùng giữ)
-     * @returns {Promise<{encKey: CryptoKey, authKey: Uint8Array, authKeyB64: string, id: string}>}
+     * K (32 byte) -> { encKey, authKey, authKeyB64, id }
      */
     async function deriveKeys(rootKey) {
         const c = subtle();
@@ -201,7 +205,6 @@
             KEY_BYTES * 8
         );
 
-        // Hai "nhánh" độc lập: lộ nhánh này không suy ra được nhánh kia
         const [encBits, authBits] = await Promise.all([
             derive(HKDF_INFO_ENC),
             derive(HKDF_INFO_AUTH)
@@ -216,7 +219,6 @@
             ['encrypt', 'decrypt']
         );
 
-        // id = 16 byte đầu của SHA-256("zkv1/id" ‖ authKey)
         const digest = await c.subtle.digest(
             'SHA-256',
             concatBytes([new TextEncoder().encode(ID_DOMAIN), authKey])
@@ -227,251 +229,15 @@
     }
 
     /* ------------------------------------------------------------------ */
-    /* Mã hoá / giải mã văn bản                                            */
+    /* Mã hoá / giải mã tệp chia khối (STREAM AEAD: VERSION_CHUNK_PART)    */
     /* ------------------------------------------------------------------ */
 
     /**
-     * @param {string} text văn bản cần mã hoá
-     * @param {Uint8Array} rootKey 32 byte
-     * @returns {Promise<{container: Uint8Array, authKeyB64: string, id: string}>}
-     */
-    async function encryptText(text, rootKey) {
-        if (typeof text !== 'string') throw new TypeError('encryptText() cần một string.');
-
-        const c = subtle();
-        const derived = await deriveKeys(rootKey);
-
-        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
-        const plaintext = new TextEncoder().encode(text);
-
-        // WebCrypto trả về [ciphertext ‖ tag] gộp chung
-        const sealed = new Uint8Array(await c.subtle.encrypt(
-            {
-                name: 'AES-GCM',
-                iv,
-                additionalData: Uint8Array.of(VERSION),
-                tagLength: TAG_BYTES * 8
-            },
-            derived.encKey,
-            plaintext
-        ));
-
-        const container = new Uint8Array(HEADER_BYTES + sealed.length);
-        container[0] = VERSION;
-        container.set(iv, 1);
-        container.set(sealed, HEADER_BYTES);
-
-        return { container, authKeyB64: derived.authKeyB64, id: derived.id };
-    }
-
-    /**
-     * @param {Uint8Array} container gói tin tải về từ server
-     * @param {Uint8Array} rootKey
-     * @returns {Promise<string>} văn bản gốc
-     */
-    async function decryptText(container, rootKey) {
-        const c = subtle();
-        const raw = toBytes(container, 'Dữ liệu');
-
-        if (raw.length < MIN_CONTAINER_BYTES) {
-            throw new VaultError('Dữ liệu quá ngắn để là một gói tin ZK-Vault.', 'BAD_CONTAINER');
-        }
-        if (raw[0] !== VERSION) {
-            throw new VaultError(
-                'Phiên bản định dạng không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
-                'BAD_VERSION'
-            );
-        }
-
-        const derived = await deriveKeys(rootKey);
-        const iv = raw.slice(1, HEADER_BYTES);
-        const sealed = raw.slice(HEADER_BYTES);
-
-        let plaintext;
-        try {
-            plaintext = await c.subtle.decrypt(
-                {
-                    name: 'AES-GCM',
-                    iv,
-                    additionalData: Uint8Array.of(VERSION),
-                    tagLength: TAG_BYTES * 8
-                },
-                derived.encKey,
-                sealed
-            );
-        } catch {
-            // GCM không phân biệt được "sai khoá" và "bị sửa" — cả hai đều là lỗi xác thực
-            throw new VaultError('Sai key hoặc dữ liệu đã bị thay đổi (thẻ xác thực không khớp).', 'AUTH_FAILED');
-        }
-
-        return new TextDecoder().decode(plaintext);
-    }
-
-    /* ------------------------------------------------------------------ */
-    /* Mã hoá / giải mã gói tin đa phương tiện (Văn bản + File đính kèm)   */
-    /* ------------------------------------------------------------------ */
-
-    /**
-     * Đóng gói cả văn bản và tệp đính kèm (cùng tên file, MIME type) vào một
-     * khối plaintext duy nhất rồi mã hoá bằng AES-256-GCM (VERSION_PAYLOAD = 0x02).
-     * Server và MinIO hoàn toàn không biết tên file hay định dạng file.
-     *
-     * Cấu trúc plaintext bên trong bản mã v2:
-     *   [4 byte uint32 BE: độ dài JSON metadata]
-     *   [JSON UTF-8: { text: string, file: { name, type, size } | null }]
-     *   [Bytes nhị phân của file (nếu có)]
-     *
-     * @param {{ text?: string, file?: { name: string, type?: string, data: Uint8Array|ArrayBuffer } | null }} payload
-     * @param {Uint8Array} rootKey 32 byte
-     */
-    async function encryptPayload(payload, rootKey) {
-        if (!payload || typeof payload !== 'object') {
-            throw new TypeError('encryptPayload() cần một object { text, file }.');
-        }
-
-        const text = typeof payload.text === 'string' ? payload.text : '';
-        let fileBytes = new Uint8Array(0);
-        let fileMeta = null;
-
-        if (payload.file != null) {
-            if (!payload.file.name || typeof payload.file.name !== 'string') {
-                throw new TypeError('file.name phải là chuỗi tên tệp hợp lệ.');
-            }
-            fileBytes = toBytes(payload.file.data, 'Nội dung tệp');
-            fileMeta = {
-                name: payload.file.name,
-                type: payload.file.type || 'application/octet-stream',
-                size: fileBytes.length
-            };
-        }
-
-        const c = subtle();
-        const derived = await deriveKeys(rootKey);
-        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
-
-        const metaBytes = new TextEncoder().encode(JSON.stringify({ text, file: fileMeta }));
-        const lenBuf = new Uint8Array(4);
-        new DataView(lenBuf.buffer).setUint32(0, metaBytes.length, false);
-
-        const plaintext = concatBytes([lenBuf, metaBytes, fileBytes]);
-
-        const sealed = new Uint8Array(await c.subtle.encrypt(
-            {
-                name: 'AES-GCM',
-                iv,
-                additionalData: Uint8Array.of(VERSION_PAYLOAD),
-                tagLength: TAG_BYTES * 8
-            },
-            derived.encKey,
-            plaintext
-        ));
-
-        const container = new Uint8Array(HEADER_BYTES + sealed.length);
-        container[0] = VERSION_PAYLOAD;
-        container.set(iv, 1);
-        container.set(sealed, HEADER_BYTES);
-
-        return { container, authKeyB64: derived.authKeyB64, id: derived.id };
-    }
-
-    /**
-     * Giải mã gói tin v1 (chỉ văn bản), v2 (văn bản + tệp nhỏ), hoặc v3 (manifest tệp chia khối).
-     *
-     * @param {Uint8Array} container
-     * @param {Uint8Array} rootKey
-     */
-    async function decryptPayload(container, rootKey) {
-        const raw = toBytes(container, 'Dữ liệu');
-        if (raw.length < MIN_CONTAINER_BYTES) {
-            throw new VaultError('Dữ liệu quá ngắn để là một gói tin ZK-Vault.', 'BAD_CONTAINER');
-        }
-
-        if (raw[0] === VERSION) {
-            const text = await decryptText(raw, rootKey);
-            return { text, file: null };
-        }
-
-        if (raw[0] === VERSION_CHUNKED) {
-            return decryptManifest(raw, rootKey);
-        }
-
-        if (raw[0] === VERSION_DRIVE) {
-            return decryptDriveManifest(raw, rootKey);
-        }
-
-        if (raw[0] !== VERSION_PAYLOAD) {
-            throw new VaultError(
-                'Phiên bản định dạng không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
-                'BAD_VERSION'
-            );
-        }
-
-        const c = subtle();
-        const derived = await deriveKeys(rootKey);
-        const iv = raw.slice(1, HEADER_BYTES);
-        const sealed = raw.slice(HEADER_BYTES);
-
-        let decryptedBuf;
-        try {
-            decryptedBuf = await c.subtle.decrypt(
-                {
-                    name: 'AES-GCM',
-                    iv,
-                    additionalData: Uint8Array.of(VERSION_PAYLOAD),
-                    tagLength: TAG_BYTES * 8
-                },
-                derived.encKey,
-                sealed
-            );
-        } catch {
-            throw new VaultError('Sai key hoặc dữ liệu đã bị thay đổi (thẻ xác thực không khớp).', 'AUTH_FAILED');
-        }
-
-        const plain = new Uint8Array(decryptedBuf);
-        if (plain.length < 4) {
-            throw new VaultError('Cấu trúc dữ liệu giải mã không hợp lệ.', 'BAD_CONTAINER');
-        }
-
-        const metaLen = new DataView(plain.buffer, plain.byteOffset, plain.byteLength).getUint32(0, false);
-        if (4 + metaLen > plain.length) {
-            throw new VaultError('Header metadata của tệp bị hỏng.', 'BAD_CONTAINER');
-        }
-
-        let meta;
-        try {
-            meta = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + metaLen)));
-        } catch {
-            throw new VaultError('Metadata JSON sau giải mã không hợp lệ.', 'BAD_CONTAINER');
-        }
-
-        const fileBytes = plain.slice(4 + metaLen);
-        const file = meta.file
-            ? {
-                name: String(meta.file.name || 'file.bin'),
-                type: String(meta.file.type || 'application/octet-stream'),
-                size: fileBytes.length,
-                data: fileBytes
-            }
-            : null;
-
-        return {
-            text: typeof meta.text === 'string' ? meta.text : '',
-            file
-        };
-    }
-
-    /* ------------------------------------------------------------------ */
-    /* Mã hoá / giải mã tệp lớn chia khối (STREAM AEAD: v3 & v4)           */
-    /* ------------------------------------------------------------------ */
-
-    const BLOB_ID_RE = /^[0-9a-f]{32}$/;
-
-    /**
-     * Khởi tạo hoặc khôi phục bộ thông số mật mã cho một tệp chia khối:
-     *   - fileKey      : khoá AES-256-GCM riêng cho tệp (32 byte)
-     *   - blobId       : định danh ngẫu nhiên 32 ký tự hex trên MinIO
-     *   - noncePrefix  : 8 byte tiền tố ngẫu nhiên cho bộ đếm IV 12 byte
-     *   - chunkSize    : kích thước tối đa mỗi khối bản rõ (mặc định 4 MB)
+     * Khởi tạo hoặc khôi phục bộ thông số mật mã độc lập của một tệp tin:
+     *   - fileKey     : khoá AES-256-GCM riêng của tệp (32 byte)
+     *   - blobId      : định danh phẳng 32 ký tự hex trên MinIO
+     *   - noncePrefix : 8 byte tiền tố ngẫu nhiên cho bộ đếm Nonce
+     *   - chunkSize   : kích thước tối đa mỗi khối bản rõ (mặc định 4 MB)
      */
     async function createFileCipher(options = {}) {
         const c = subtle();
@@ -544,11 +310,6 @@
         return createFileCipher(cipherOrMeta);
     }
 
-    /**
-     * Tạo cặp (IV 12B, AAD 38B) cho khối thứ `index`:
-     *   IV  = noncePrefix (8B) ‖ uint32_be(index) (4B)
-     *   AAD = 0x04 ‖ ASCII(blobId, 32B) ‖ uint32_be(index) (4B) ‖ (isLast ? 0x01 : 0x00)
-     */
     function buildChunkIvAndAad(cipher, index, isLast) {
         if (!Number.isInteger(index) || index < 0 || index > 0xffffffff) {
             throw new VaultError('Chỉ số khối không hợp lệ: ' + index + '.', 'BAD_CHUNK_INDEX');
@@ -568,9 +329,6 @@
         return { iv, aad };
     }
 
-    /**
-     * Mã hoá một khối bản rõ thành gói `.part`: [0x04 (1B)][ciphertext][16B GCM tag].
-     */
     async function encryptChunk(plainChunk, cipherOrMeta, index, isLast) {
         const c = subtle();
         const plain = toBytes(plainChunk, 'Khối dữ liệu');
@@ -594,9 +352,6 @@
         return out;
     }
 
-    /**
-     * Giải mã và kiểm tra tính toàn vẹn / đúng thứ tự của một gói `.part`.
-     */
     async function decryptChunk(partContainer, cipherOrMeta, index, isLast) {
         const c = subtle();
         const raw = toBytes(partContainer, 'Gói khối dữ liệu');
@@ -634,7 +389,6 @@
         }
     }
 
-    /** Tính tổng số khối cần thiết cho tệp có độ dài `totalBytes` (tệp 0 byte vẫn có 1 khối rỗng). */
     function countChunksForSize(totalBytes, chunkSize = DEFAULT_CHUNK_BYTES) {
         if (!Number.isInteger(totalBytes) || totalBytes < 0) {
             throw new VaultError('Kích thước tệp không hợp lệ.', 'BAD_SIZE');
@@ -645,163 +399,6 @@
         return totalBytes === 0 ? 1 : Math.ceil(totalBytes / chunkSize);
     }
 
-    /**
-     * Mã hoá gói Manifest v3 (`0x03`) lưu tại `<id>.zkv`.
-     * Manifest chỉ vài trăm byte, giữ văn bản kèm thông tin giải mã tệp chia khối.
-     */
-    async function encryptManifest(manifestPayload, rootKey) {
-        if (!manifestPayload || typeof manifestPayload !== 'object' || !manifestPayload.file) {
-            throw new TypeError('encryptManifest() cần { text, file } với thông tin tệp chia khối.');
-        }
-
-        const text = typeof manifestPayload.text === 'string' ? manifestPayload.text : '';
-        const f = manifestPayload.file;
-
-        if (!f.name || typeof f.name !== 'string') {
-            throw new TypeError('file.name phải là chuỗi tên tệp hợp lệ.');
-        }
-
-        const size = Number(f.size);
-        const chunkSize = f.chunkSize == null ? DEFAULT_CHUNK_BYTES : Number(f.chunkSize);
-        const expectedChunks = countChunksForSize(size, chunkSize);
-        const totalChunks = Number(f.totalChunks);
-
-        if (totalChunks !== expectedChunks) {
-            throw new VaultError(
-                'totalChunks (' + totalChunks + ') không khớp với kích thước tệp (' + expectedChunks + ').',
-                'BAD_MANIFEST'
-            );
-        }
-
-        // Kiểm tra định dạng fileKey, blobId, noncePrefix trước khi đóng gói
-        await createFileCipher({
-            fileKey: f.fileKey,
-            blobId: f.blobId,
-            noncePrefix: f.noncePrefix,
-            chunkSize
-        });
-
-        const cleanManifest = {
-            text,
-            file: {
-                name: f.name,
-                type: f.type || 'application/octet-stream',
-                size,
-                blobId: String(f.blobId),
-                fileKey: String(f.fileKey),
-                noncePrefix: String(f.noncePrefix),
-                chunkSize,
-                totalChunks
-            }
-        };
-
-        const c = subtle();
-        const derived = await deriveKeys(rootKey);
-        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
-        const plaintext = new TextEncoder().encode(JSON.stringify(cleanManifest));
-
-        const sealed = new Uint8Array(await c.subtle.encrypt(
-            {
-                name: 'AES-GCM',
-                iv,
-                additionalData: Uint8Array.of(VERSION_CHUNKED),
-                tagLength: TAG_BYTES * 8
-            },
-            derived.encKey,
-            plaintext
-        ));
-
-        const container = new Uint8Array(HEADER_BYTES + sealed.length);
-        container[0] = VERSION_CHUNKED;
-        container.set(iv, 1);
-        container.set(sealed, HEADER_BYTES);
-
-        return { container, authKeyB64: derived.authKeyB64, id: derived.id };
-    }
-
-    /**
-     * Giải mã gói Manifest v3 (`0x03`), trả về văn bản và thông số giải mã từng khối của tệp.
-     */
-    async function decryptManifest(container, rootKey) {
-        const raw = toBytes(container, 'Dữ liệu');
-        if (raw.length < MIN_CONTAINER_BYTES) {
-            throw new VaultError('Dữ liệu quá ngắn để là một gói tin ZK-Vault.', 'BAD_CONTAINER');
-        }
-        if (raw[0] !== VERSION_CHUNKED) {
-            throw new VaultError(
-                'Phiên bản định dạng không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
-                'BAD_VERSION'
-            );
-        }
-
-        const c = subtle();
-        const derived = await deriveKeys(rootKey);
-        const iv = raw.slice(1, HEADER_BYTES);
-        const sealed = raw.slice(HEADER_BYTES);
-
-        let plainBuf;
-        try {
-            plainBuf = await c.subtle.decrypt(
-                {
-                    name: 'AES-GCM',
-                    iv,
-                    additionalData: Uint8Array.of(VERSION_CHUNKED),
-                    tagLength: TAG_BYTES * 8
-                },
-                derived.encKey,
-                sealed
-            );
-        } catch {
-            throw new VaultError('Sai key hoặc dữ liệu đã bị thay đổi (thẻ xác thực không khớp).', 'AUTH_FAILED');
-        }
-
-        let parsed;
-        try {
-            parsed = JSON.parse(new TextDecoder().decode(plainBuf));
-        } catch {
-            throw new VaultError('Manifest JSON sau giải mã không hợp lệ.', 'BAD_CONTAINER');
-        }
-
-        const f = parsed && parsed.file;
-        if (!f || typeof f !== 'object') {
-            throw new VaultError('Manifest thiếu thông tin tệp đính kèm.', 'BAD_CONTAINER');
-        }
-
-        const size = Number(f.size);
-        const chunkSize = Number(f.chunkSize);
-        const totalChunks = Number(f.totalChunks);
-        const expectedChunks = countChunksForSize(size, chunkSize);
-
-        if (totalChunks !== expectedChunks) {
-            throw new VaultError('Thông số khối trong Manifest không nhất quán.', 'BAD_CONTAINER');
-        }
-
-        await createFileCipher({
-            fileKey: f.fileKey,
-            blobId: f.blobId,
-            noncePrefix: f.noncePrefix,
-            chunkSize
-        });
-
-        return {
-            text: typeof parsed.text === 'string' ? parsed.text : '',
-            file: {
-                chunked: true,
-                name: String(f.name || 'file.bin'),
-                type: String(f.type || 'application/octet-stream'),
-                size,
-                blobId: String(f.blobId),
-                fileKey: String(f.fileKey),
-                noncePrefix: String(f.noncePrefix),
-                chunkSize,
-                totalChunks
-            }
-        };
-    }
-
-    /**
-     * Tiện ích cắt mảng byte thành nhiều khối và mã hoá tuần tự (hữu ích cho Node.js & kiểm thử).
-     */
     async function splitAndEncryptBytes(data, options = {}) {
         const bytes = toBytes(data, 'Nội dung tệp');
         const cipher = await createFileCipher(options);
@@ -819,10 +416,6 @@
         return { cipher, totalChunks, size: bytes.length, parts };
     }
 
-    /**
-     * Tiện ích giải mã danh sách các khối `.part` và ghép lại thành mảng byte gốc,
-     * đồng thời kiểm tra chặt số lượng khối và cờ `isLast` để chống cắt cụt.
-     */
     async function decryptAndJoinChunks(partContainers, fileMeta) {
         if (!Array.isArray(partContainers)) {
             throw new TypeError('partContainers phải là mảng các khối .part.');
@@ -858,16 +451,14 @@
     }
 
     /* ------------------------------------------------------------------ */
-    /* Kho lưu trữ đa tệp & cây thư mục lồng nhau (Drive Manifest: v5)    */
+    /* Bản đồ Kho & Cây thư mục lồng nhau (Drive Manifest: VERSION_DRIVE)  */
     /* ------------------------------------------------------------------ */
 
-    /** Sinh định danh ngẫu nhiên cho thư mục (`f_…`) hoặc tệp (`n_…`) trong cây thư mục. */
     function randomNodeId(prefix = 'n') {
         const cleanPrefix = String(prefix || 'n').replace(/[^a-zA-Z0-9]/g, '') || 'n';
         return cleanPrefix + '_' + toHex(subtle().getRandomValues(new Uint8Array(8)));
     }
 
-    /** Kiểm tra và chuẩn hoá tên thư mục / tên tệp trong kho. */
     function sanitizeNodeName(rawName) {
         if (typeof rawName !== 'string') {
             throw new VaultError('Tên mục trong kho phải là chuỗi ký tự.', 'BAD_NODE_NAME');
@@ -882,10 +473,6 @@
         return trimmed;
     }
 
-    /**
-     * Thu thập tập hợp ID của `targetId` cùng toàn bộ thư mục con / tệp cháu bên trong nó.
-     * Dùng khi xoá đệ quy cả một nhánh thư mục hoặc chặn di chuyển thư mục cha vào thư mục con.
-     */
     function collectSubtreeIds(nodes, targetId) {
         const childrenMap = new Map();
         for (const n of nodes) {
@@ -908,13 +495,6 @@
         return result;
     }
 
-    /**
-     * Kiểm tra toàn bộ tính hợp lệ của mảng `nodes` trong Drive Manifest:
-     *   - ID duy nhất, khác 'root'
-     *   - `parentId` trỏ về 'root' hoặc một node có `type === 'folder'`
-     *   - Không tồn tại chu trình cha-con (mọi nhánh đều dẫn về 'root')
-     *   - Mọi node `file` đều có đầy đủ `(blobId, fileKey, noncePrefix, chunkSize, totalChunks)` hợp lệ
-     */
     async function validateDriveNodes(rawNodes) {
         if (!Array.isArray(rawNodes)) {
             throw new VaultError('Danh sách nodes của kho phải là một mảng.', 'BAD_MANIFEST');
@@ -971,7 +551,7 @@
                     chunkSize
                 });
 
-                const mime = String(item.mime || item.typeMime || 'application/octet-stream');
+                const mime = String(item.mime || 'application/octet-stream');
                 const blobId = String(item.blobId);
                 blobIdSet.add(blobId);
 
@@ -995,7 +575,6 @@
             }
         }
 
-        // Kiểm tra liên kết cha-con và phát hiện chu trình (cycle detection)
         for (const node of cleanNodes) {
             let cursor = node.parentId;
             const visited = new Set([node.id]);
@@ -1020,15 +599,13 @@
     }
 
     /**
-     * Mã hoá gói Drive Manifest v5 (`0x05`) lưu tại `<id>.zkv`.
-     * Server và MinIO hoàn toàn không biết có bao nhiêu tệp, bao nhiêu thư mục hay cấu trúc cây ra sao.
+     * Mã hoá gói Drive Manifest (`0x05`) lưu tại `<id>.zkv`.
      */
     async function encryptDriveManifest(drivePayload, rootKey) {
         if (!drivePayload || typeof drivePayload !== 'object') {
-            throw new TypeError('encryptDriveManifest() cần một object { text, nodes }.');
+            throw new TypeError('encryptDriveManifest() cần một object { nodes }.');
         }
 
-        const text = typeof drivePayload.text === 'string' ? drivePayload.text : '';
         const updatedAt = Number.isFinite(Number(drivePayload.updatedAt))
             ? Number(drivePayload.updatedAt)
             : Date.now();
@@ -1036,7 +613,6 @@
 
         const payloadObj = {
             schema: 1,
-            text,
             updatedAt,
             nodes
         };
@@ -1071,12 +647,12 @@
     }
 
     /**
-     * Giải mã gói Drive Manifest v5 (`0x05`) thành cây thư mục & danh sách tệp tại máy khách.
+     * Giải mã gói Drive Manifest (`0x05`) thành cây thư mục & danh sách tệp tại máy khách.
      */
     async function decryptDriveManifest(container, rootKey) {
         const raw = toBytes(container, 'Dữ liệu');
         if (raw.length < MIN_CONTAINER_BYTES) {
-            throw new VaultError('Dữ liệu quá ngắn để là một gói tin ZK-Vault.', 'BAD_CONTAINER');
+            throw new VaultError('Dữ liệu quá ngắn để là một gói Drive Manifest.', 'BAD_CONTAINER');
         }
         if (raw[0] !== VERSION_DRIVE) {
             throw new VaultError(
@@ -1103,7 +679,7 @@
                 sealed
             );
         } catch {
-            throw new VaultError('Sai key hoặc dữ liệu đã bị thay đổi (thẻ xác thực không khớp).', 'AUTH_FAILED');
+            throw new VaultError('Sai key hoặc dữ liệu kho đã bị thay đổi (thẻ xác thực không khớp).', 'AUTH_FAILED');
         }
 
         let parsed;
@@ -1118,35 +694,15 @@
         }
 
         const { nodes, blobIds } = await validateDriveNodes(parsed.nodes);
-        const files = nodes.filter((n) => n.type === 'file');
-        const singleFileCompat = files.length === 1
-            ? {
-                chunked: true,
-                name: files[0].name,
-                type: files[0].mime,
-                size: files[0].size,
-                blobId: files[0].blobId,
-                fileKey: files[0].fileKey,
-                noncePrefix: files[0].noncePrefix,
-                chunkSize: files[0].chunkSize,
-                totalChunks: files[0].totalChunks
-            }
-            : null;
 
         return {
-            isDrive: true,
-            text: typeof parsed.text === 'string' ? parsed.text : '',
             updatedAt: Number(parsed.updatedAt || 0),
             nodes,
-            blobIds,
-            file: singleFileCompat
+            blobIds
         };
     }
 
     return {
-        VERSION,
-        VERSION_PAYLOAD,
-        VERSION_CHUNKED,
         VERSION_CHUNK_PART,
         VERSION_DRIVE,
         DRIVE_ROOT_ID,
@@ -1164,16 +720,10 @@
         collectSubtreeIds,
         validateDriveNodes,
         deriveKeys,
-        encryptText,
-        decryptText,
-        encryptPayload,
-        decryptPayload,
         createFileCipher,
         countChunksForSize,
         encryptChunk,
         decryptChunk,
-        encryptManifest,
-        decryptManifest,
         encryptDriveManifest,
         decryptDriveManifest,
         splitAndEncryptBytes,

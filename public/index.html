@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="referrer" content="no-referrer">
-    <title>ZK-Vault — Kho lưu trữ nhiều tệp &amp; thư mục bằng một key</title>
+    <title>ZK-Vault Drive — Ổ đĩa đám mây mã hoá bằng một key</title>
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="stylesheet" href="/style.css">
 </head>
@@ -15,153 +15,107 @@
 
         <header class="hero">
             <div class="brand">ZK-VAULT DRIVE</div>
-            <h1>Một key mở cả kho tệp tin &amp; thư mục mã hoá</h1>
-            <p>Tạo cây thư mục lồng nhau và lưu trữ nhiều tệp lớn (mỗi tệp ≤ <span id="maxLimitHero">2 GB</span>, cả kho ≤ <span id="maxVaultHero">5 GB</span>, tự chia khối 4 MB) chỉ bằng một key duy nhất.
-                Server và MinIO S3 hoàn toàn không biết tên tệp hay cấu trúc thư mục.</p>
+            <h1>Ổ đĩa đám mây Zero-Knowledge bằng một key duy nhất</h1>
+            <p>Quản lý cây thư mục nhiều tầng và lưu trữ tệp lớn (mỗi tệp ≤ <span id="maxLimitHero">2 GB</span>, cả kho ≤ <span id="maxVaultHero">5 GB</span>, tự chia khối 4 MB) không cần tài khoản.
+                Server và MinIO S3 hoàn toàn mù tên tệp lẫn cấu trúc thư mục.</p>
         </header>
 
-        <div class="grid">
-
-            <!-- ================= CỘT 1: TẠO KHO MỚI ================= -->
-            <section class="card">
-                <h2><span class="num">1</span> Tạo kho mới / Gửi dữ liệu</h2>
-
-                <textarea id="plain" rows="5" spellcheck="false"
-                    placeholder="Ghi chú chung của kho hoặc đoạn văn bản cần gửi (tuỳ chọn, ≤ 200 từ)…"></textarea>
-
-                <!-- Cây thư mục chuẩn bị gửi (Staging Drive) -->
-                <div class="stage-drive" id="stageDropZone">
-                    <div class="drive-toolbar">
-                        <nav class="breadcrumb" id="stageBreadcrumb" aria-label="Đường dẫn tạo kho"></nav>
-                        <div class="toolbar-btns">
-                            <button class="ghost btn-sm" id="stageNewFolderBtn" type="button">+ Thư mục</button>
-                            <label class="ghost file-label btn-sm" id="fileInLabel" for="fileIn">📎 Thêm tệp</label>
-                            <input type="file" id="fileIn" multiple hidden>
-                            <label class="ghost file-label btn-sm" for="folderIn">📁 Thêm thư mục</label>
-                            <input type="file" id="folderIn" webkitdirectory directory multiple hidden>
-                        </div>
-                    </div>
-
-                    <div class="inline-action" id="stageFolderBar" hidden>
-                        <input type="text" id="stageFolderInput" class="text-input" maxlength="255"
-                            placeholder="Nhập tên thư mục con mới…">
-                        <button class="primary btn-sm" id="stageFolderConfirm" type="button">Tạo</button>
-                        <button class="ghost btn-sm" id="stageFolderCancel" type="button">Huỷ</button>
-                    </div>
-
-                    <div class="stage-summary" id="stageSummaryRow">
-                        <span class="file-meta" id="fileMeta" hidden></span>
-                        <button class="ghost file-clear" id="clearFileBtn" type="button" hidden>Xoá hết mục đã chọn</button>
-                    </div>
-
-                    <div class="drive-list stage-list" id="stageList"></div>
-                </div>
-
-                <div class="row">
-                    <span class="counter" id="counter">0/200 từ</span>
-                    <button class="ghost" id="createEmptyBtn" type="button">Tạo kho trống</button>
-                    <button class="primary" id="send" disabled>Mã hoá &amp; lưu</button>
-                </div>
-
-                <p class="msg" id="sendMsg" hidden></p>
-                <progress class="progress" id="sendProgress" value="0" max="100" hidden></progress>
-
-                <div class="keybox" id="keyBox" hidden>
-                    <div class="label">Chìa khoá duy nhất mở kho (gửi cho người nhận hoặc lưu lại)</div>
-                    <div class="key" id="keyOut"></div>
+        <!-- ================= KHỞI TẠO / MỞ KHO ================= -->
+        <section class="card access-card">
+            <div class="access-grid">
+                <div class="access-col">
+                    <h2><span class="num">1</span> Khởi tạo kho mới</h2>
+                    <p class="sub-desc">Tạo ngay một kho lưu trữ 256-bit mới để bắt đầu tạo thư mục và tải tệp lên.</p>
                     <div class="row">
-                        <button class="ghost" id="copyBtn" type="button">Copy key</button>
-                        <button class="ghost" id="tryBtn" type="button">Mở kho ngay →</button>
+                        <button class="primary" id="createVaultBtn" type="button">✨ Tạo kho mới</button>
+                        <label class="ghost file-label" for="quickUploadIn">📤 Tạo kho kèm tệp…</label>
+                        <input type="file" id="quickUploadIn" multiple hidden>
                     </div>
                 </div>
-            </section>
 
-            <!-- ================= CỘT 2: MỞ & QUẢN LÝ KHO ================= -->
-            <section class="card">
-                <h2><span class="num">2</span> Mở &amp; quản lý kho bằng key</h2>
+                <div class="access-col">
+                    <h2><span class="num">2</span> Mở kho bằng key có sẵn</h2>
+                    <input type="text" id="keyIn" class="key-input" spellcheck="false" autocomplete="off"
+                        autocapitalize="off" autocorrect="off" placeholder="Dán key ZKV1-… vào đây để mở kho tự động">
+                    <p class="hint">Key phân biệt chữ hoa và chữ thường — dán nguyên văn, tự động giải mã cây thư mục.</p>
+                </div>
+            </div>
 
-                <label class="label" for="keyIn">Dán key vào đây</label>
-                <textarea id="keyIn" class="key-input" rows="2" spellcheck="false" autocomplete="off"
-                    autocapitalize="off" autocorrect="off" placeholder="ZKV1-…"></textarea>
-                <p class="hint">Key phân biệt chữ hoa và chữ thường — dán nguyên văn, tự động giải mã cây thư mục.</p>
+            <p class="msg" id="statusMsg" hidden></p>
+            <progress class="progress" id="mainProgress" value="0" max="100" hidden></progress>
 
-                <p class="msg" id="recvMsg" hidden></p>
-                <progress class="progress" id="recvProgress" value="0" max="100" hidden></progress>
-
-                <div class="result" id="result" hidden>
-                    <div class="label" id="textLabel">Ghi chú / Văn bản gốc</div>
-                    <div class="text" id="textOut"></div>
-
-                    <!-- Thẻ tải nhanh khi kho có đúng 1 tệp (và tương thích gói v2/v3) -->
-                    <div class="file-result" id="fileResult" hidden>
-                        <div class="label">Tệp đính kèm nhanh</div>
-                        <div class="file-card">
-                            <div class="file-info">
-                                <strong id="fileNameOut"></strong>
-                                <span class="file-size" id="fileSizeOut"></span>
-                            </div>
-                            <button class="primary btn-sm" id="downloadFileBtn" type="button">Tải tệp xuống</button>
-                        </div>
-                    </div>
-
-                    <!-- Trình quản lý Kho đa tệp & thư mục lồng nhau (Zero-Knowledge Drive) -->
-                    <div class="drive-explorer" id="driveBox">
-                        <div class="drive-header">
-                            <span class="drive-stats" id="driveStats">Kho lưu trữ</span>
-                            <button class="ghost btn-xs" id="driveReloadBtn" type="button" title="Tải lại phiên bản mới nhất từ server">↻ Làm mới</button>
-                        </div>
-
-                        <div class="drive-search-row">
-                            <input type="search" id="driveSearch" class="text-input"
-                                placeholder="🔍 Tìm nhanh tên tệp hoặc thư mục trong kho…">
-                        </div>
-
-                        <div class="drive-toolbar">
-                            <nav class="breadcrumb" id="driveBreadcrumb" aria-label="Đường dẫn trong kho"></nav>
-                            <div class="toolbar-btns">
-                                <button class="ghost btn-sm" id="driveNewFolderBtn" type="button">+ Thư mục mới</button>
-                                <label class="ghost file-label btn-sm" for="driveUploadIn">+ Tải tệp lên</label>
-                                <input type="file" id="driveUploadIn" multiple hidden>
-                                <label class="ghost file-label btn-sm" for="driveUploadFolderIn">+ Tải thư mục</label>
-                                <input type="file" id="driveUploadFolderIn" webkitdirectory directory multiple hidden>
-                            </div>
-                        </div>
-
-                        <!-- Khung thao tác inline: Tạo thư mục / Đổi tên / Di chuyển -->
-                        <div class="inline-action" id="driveActionPanel" hidden>
-                            <span class="inline-label" id="driveActionLabel"></span>
-                            <input type="text" id="driveActionInput" class="text-input" maxlength="255" hidden>
-                            <select id="driveMoveSelect" class="select-input" hidden></select>
-                            <button class="primary btn-sm" id="driveActionConfirm" type="button">Lưu</button>
-                            <button class="ghost btn-sm" id="driveActionCancel" type="button">Huỷ</button>
-                        </div>
-
-                        <div class="drive-list" id="driveList"></div>
-                    </div>
-
-                    <div class="row" id="resultActions">
-                        <button class="ghost" id="editBtn" type="button">Sửa ghi chú</button>
-                        <button class="danger" id="delBtn" type="button">Xoá toàn bộ kho</button>
-                    </div>
-
-                    <div class="edit-box" id="editBox" hidden>
-                        <label class="label" for="editPlain">Sửa ghi chú / văn bản của kho (giữ nguyên key)</label>
-                        <textarea id="editPlain" rows="4" spellcheck="false"
-                            placeholder="Nhập nội dung ghi chú mới…"></textarea>
-                        <div class="row">
-                            <span class="counter" id="editCounter">0/200 từ</span>
-                            <button class="ghost" id="cancelEditBtn" type="button">Huỷ</button>
-                            <button class="primary" id="saveEditBtn" type="button">Lưu thay đổi</button>
-                        </div>
+            <div class="keybox" id="keyBox" hidden>
+                <div class="keybox-top">
+                    <span class="label">Chìa khoá duy nhất của kho đang mở (hãy lưu lại cẩn thận — mất key là mất toàn bộ kho)</span>
+                    <div class="toolbar-btns">
+                        <button class="ghost btn-sm" id="copyBtn" type="button">Copy key</button>
+                        <button class="ghost btn-sm" id="lockVaultBtn" type="button">Đóng kho</button>
                     </div>
                 </div>
-            </section>
+                <div class="key" id="keyOut"></div>
+            </div>
+        </section>
 
-        </div>
+        <!-- ================= KHÔNG GIAN QUẢN LÝ KHO (DRIVE WORKSPACE) ================= -->
+        <section class="card workspace-card" id="driveWorkspace" hidden>
+            <div class="workspace-header">
+                <div class="stats-wrap">
+                    <span class="drive-stats" id="driveStats">📁 0 thư mục · 0 tệp · 0 byte · v1</span>
+                    <span class="expiry-badge" id="driveExpiry"></span>
+                </div>
+                <div class="toolbar-btns">
+                    <button class="ghost btn-sm" id="driveReloadBtn" type="button" title="Đồng bộ bản đồ kho mới nhất từ server">↻ Làm mới</button>
+                    <button class="danger btn-sm" id="delVaultBtn" type="button">🗑 Xoá toàn bộ kho</button>
+                </div>
+            </div>
+
+            <div class="workspace-bar">
+                <nav class="breadcrumb" id="driveBreadcrumb" aria-label="Đường dẫn thư mục"></nav>
+                <input type="search" id="driveSearch" class="text-input search-box"
+                    placeholder="🔍 Tìm nhanh tên tệp hoặc thư mục…">
+            </div>
+
+            <div class="action-toolbar">
+                <button class="ghost btn-sm" id="driveNewFolderBtn" type="button">📁 + Thư mục mới</button>
+                <button class="ghost btn-sm" id="driveNewNoteBtn" type="button">📝 + Tạo tệp .txt</button>
+                <label class="primary file-btn btn-sm" for="driveUploadIn">⬆ Tải tệp lên</label>
+                <input type="file" id="driveUploadIn" multiple hidden>
+                <label class="ghost file-label btn-sm" for="driveUploadFolderIn">📂 Tải cả thư mục</label>
+                <input type="file" id="driveUploadFolderIn" webkitdirectory directory multiple hidden>
+            </div>
+
+            <!-- Thanh thao tác nhanh: Tạo thư mục / Đổi tên / Di chuyển -->
+            <div class="inline-action" id="driveActionPanel" hidden>
+                <span class="inline-label" id="driveActionLabel"></span>
+                <input type="text" id="driveActionInput" class="text-input" maxlength="255" hidden>
+                <select id="driveMoveSelect" class="select-input" hidden></select>
+                <button class="primary btn-sm" id="driveActionConfirm" type="button">Lưu</button>
+                <button class="ghost btn-sm" id="driveActionCancel" type="button">Huỷ</button>
+            </div>
+
+            <!-- Trình tạo / xem / sửa tệp văn bản (.txt) ngay trong kho -->
+            <div class="note-editor" id="noteEditorPanel" hidden>
+                <div class="note-editor-head">
+                    <span class="inline-label" id="noteEditorTitle">Tạo tệp văn bản mới</span>
+                    <input type="text" id="noteNameInput" class="text-input note-name-input" maxlength="255"
+                        placeholder="Tên tệp (ví dụ: ghi-chu.txt)">
+                </div>
+                <textarea id="noteContentInput" rows="7" spellcheck="false"
+                    placeholder="Nhập nội dung tệp văn bản tại đây…"></textarea>
+                <div class="row">
+                    <span class="hint" id="noteEditorHint">Tệp sẽ được mã hoá bằng khoá riêng và lưu vào thư mục hiện tại.</span>
+                    <button class="ghost btn-sm" id="noteCancelBtn" type="button">Đóng</button>
+                    <button class="primary btn-sm" id="noteSaveBtn" type="button">Mã hoá &amp; lưu tệp</button>
+                </div>
+            </div>
+
+            <!-- Danh sách Thư mục & Tệp tin (hỗ trợ Kéo & Thả tệp trực tiếp) -->
+            <div class="drive-list" id="driveList"></div>
+        </section>
 
         <footer class="footer">
-            AES-256-GCM chạy hoàn toàn trong trình duyệt · cây thư mục &amp; tên tệp được mã hoá kín ·
-            server và MinIO chỉ giữ các khối nhị phân phẳng
+            HKDF-SHA256 + AES-256-GCM STREAM AEAD chạy hoàn toàn trong trình duyệt ·
+            cây thư mục &amp; tên tệp được mã hoá kín · MinIO S3 chỉ lưu các khối nhị phân phẳng 4 MB
         </footer>
 
     </main>
