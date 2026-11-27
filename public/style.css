@@ -27,33 +27,19 @@ body {
 .wrap {
     max-width: 1040px;
     margin: 0 auto;
-    padding: 32px 20px 70px;
+    padding: 28px 20px 70px;
 }
 
-/* ---------- phần đầu trang ---------- */
-
-.hero {
-    margin-bottom: 20px;
+.brand-bar {
+    margin-bottom: 16px;
 }
 
-.brand {
-    font-size: 11px;
-    letter-spacing: .18em;
-    font-weight: 800;
-    color: var(--brand);
-}
-
-.hero h1 {
-    margin: 6px 0 6px;
-    font-size: 27px;
-    letter-spacing: -.02em;
-}
-
-.hero p {
+.site-title {
     margin: 0;
-    color: var(--muted);
-    font-size: 14.5px;
-    max-width: 75ch;
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -.02em;
+    color: var(--brand);
 }
 
 /* ---------- thẻ chung ---------- */

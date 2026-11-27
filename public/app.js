@@ -1265,11 +1265,9 @@
                 if (!info) return;
                 if (Number.isFinite(info.maxFileBytes) && info.maxFileBytes > 0) {
                     maxFileBytes = info.maxFileBytes;
-                    if ($('maxLimitHero')) $('maxLimitHero').textContent = formatBytes(maxFileBytes);
                 }
                 if (Number.isFinite(info.maxVaultBytes) && info.maxVaultBytes > 0) {
                     maxVaultBytes = info.maxVaultBytes;
-                    if ($('maxVaultHero')) $('maxVaultHero').textContent = formatBytes(maxVaultBytes);
                 }
             })
             .catch(() => {});
