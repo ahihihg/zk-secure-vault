@@ -71,16 +71,53 @@
         return m.startsWith('text/') || /^(txt|md|json|csv|log|yml|yaml|xml|ini)$/.test(ext);
     }
 
-    function fileIcon(mime, name) {
-        const m = String(mime || '').toLowerCase();
-        const ext = String(name || '').split('.').pop().toLowerCase();
-        if (m.startsWith('image/')) return '🖼️';
-        if (m.startsWith('video/')) return '🎬';
-        if (m.startsWith('audio/')) return '🎵';
-        if (m === 'application/pdf' || ext === 'pdf') return '📕';
-        if (/(zip|rar|7z|tar|gz)/.test(m) || /^(zip|rar|7z|tar|gz)$/.test(ext)) return '🗜️';
-        if (m.startsWith('text/') || /^(txt|md|json|csv|log)$/.test(ext)) return '📝';
-        return '📄';
+    function createSvgIcon(kind, size) {
+        const ns = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(ns, 'svg');
+        const px = String(size || 17);
+        svg.setAttribute('width', px);
+        svg.setAttribute('height', px);
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '1.9');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+
+        const add = (tag, attrs) => {
+            const el = document.createElementNS(ns, tag);
+            for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+            svg.appendChild(el);
+        };
+
+        if (kind === 'home') {
+            add('path', { d: 'm3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' });
+            add('polyline', { points: '9 22 9 12 15 12 15 22' });
+        } else if (kind === 'folder') {
+            add('path', { d: 'M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z' });
+        } else if (kind === 'note') {
+            add('path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' });
+            add('polyline', { points: '14 2 14 8 20 8' });
+            add('line', { x1: '8', y1: '13', x2: '16', y2: '13' });
+            add('line', { x1: '8', y1: '17', x2: '13', y2: '17' });
+        } else if (kind === 'image') {
+            add('rect', { x: '3', y: '3', width: '18', height: '18', rx: '2' });
+            add('circle', { cx: '8.5', cy: '8.5', r: '1.5' });
+            add('polyline', { points: '21 15 16 10 5 21' });
+        } else {
+            add('path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' });
+            add('polyline', { points: '14 2 14 8 20 8' });
+        }
+        return svg;
+    }
+
+    function fileVisualKind(item) {
+        if (item.type === 'folder') return { icon: 'folder', badge: 'is-folder' };
+        if (isEditableTextFile(item)) return { icon: 'note', badge: 'is-note' };
+        const m = String(item.mime || '').toLowerCase();
+        if (m.startsWith('image/')) return { icon: 'image', badge: 'is-file' };
+        return { icon: 'file', badge: 'is-file' };
     }
 
     function triggerBrowserDownload(blob, filename) {
@@ -193,19 +230,72 @@
             if (idx > 0) {
                 const sep = document.createElement('span');
                 sep.className = 'crumb-sep';
-                sep.textContent = '›';
+                sep.textContent = '/';
                 navEl.appendChild(sep);
             }
             const btn = document.createElement('button');
             btn.type = 'button';
             const isLast = idx === chain.length - 1;
             btn.className = 'crumb-btn' + (isLast ? ' active' : '');
-            btn.textContent = (idx === 0 ? '🏠 ' : '📁 ') + crumb.name;
+            if (idx === 0) {
+                btn.appendChild(createSvgIcon('home', 15));
+            }
+            const label = document.createElement('span');
+            label.textContent = crumb.name;
+            btn.appendChild(label);
             if (!isLast) {
                 btn.addEventListener('click', () => onNavigate(crumb.id));
             }
             navEl.appendChild(btn);
         });
+    }
+
+    function renderSidebarTreeDOM(treeEl, nodes, activeFolderId, onNavigate) {
+        if (!treeEl) return;
+        treeEl.textContent = '';
+
+        const countDirectChildren = (parentId) =>
+            nodes.filter((n) => (n.parentId || ROOT_ID) === parentId).length;
+
+        const appendTreeNode = (id, name, depth, isRoot) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            const depthClass = depth > 0 ? ' tree-item-depth-' + Math.min(depth, 3) : '';
+            btn.className = 'tree-item' + depthClass + (activeFolderId === id ? ' active' : '');
+
+            const left = document.createElement('span');
+            left.className = 'tree-item-left';
+            left.appendChild(createSvgIcon(isRoot ? 'home' : 'folder', 14));
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'tree-item-name';
+            nameSpan.textContent = name;
+            left.appendChild(nameSpan);
+
+            const countSpan = document.createElement('span');
+            countSpan.className = 'tree-item-count';
+            countSpan.textContent = String(countDirectChildren(id));
+
+            btn.appendChild(left);
+            btn.appendChild(countSpan);
+            btn.addEventListener('click', () => onNavigate(id));
+            treeEl.appendChild(btn);
+        };
+
+        appendTreeNode(ROOT_ID, 'Kho gốc', 0, true);
+
+        const walk = (parentId, depth) => {
+            const childFolders = nodes
+                .filter((n) => n.type === 'folder' && (n.parentId || ROOT_ID) === parentId)
+                .sort((a, b) => a.name.localeCompare(b.name, 'vi', { sensitivity: 'base' }));
+
+            for (const f of childFolders) {
+                appendTreeNode(f.id, f.name, depth, false);
+                walk(f.id, depth + 1);
+            }
+        };
+
+        walk(ROOT_ID, 1);
     }
 
     /* ------------------------------------------------------------------ */
@@ -377,8 +467,14 @@
         closeInlineDriveAction();
         closeNoteEditor();
         $('driveWorkspace').hidden = true;
+        $('accessPanel').hidden = false;
         $('keyBox').hidden = true;
+        $('keyBox').classList.remove('is-expanded');
+        if ($('toggleKeyBtn')) $('toggleKeyBtn').textContent = 'Xem';
         $('keyOut').textContent = '';
+        if ($('accessFeedbackMount') && $('feedbackBar')) {
+            $('accessFeedbackMount').appendChild($('feedbackBar'));
+        }
         activeKeyString = '';
         activeRootKey = null;
         activeAuthKeyB64 = '';
@@ -402,8 +498,14 @@
         $('driveSearch').value = '';
 
         $('keyOut').textContent = activeKeyString;
+        $('keyBox').classList.remove('is-expanded');
+        if ($('toggleKeyBtn')) $('toggleKeyBtn').textContent = 'Xem';
         $('keyBox').hidden = false;
+        $('accessPanel').hidden = true;
         $('driveWorkspace').hidden = false;
+        if ($('workspaceFeedbackMount') && $('feedbackBar')) {
+            $('workspaceFeedbackMount').appendChild($('feedbackBar'));
+        }
         renderDriveWorkspace();
     }
 
@@ -597,8 +699,33 @@
             document.execCommand('copy');
             ta.remove();
         }
-        $('copyBtn').textContent = 'Đã copy ✓';
+        $('copyBtn').textContent = 'Đã copy';
         setTimeout(() => { $('copyBtn').textContent = 'Copy key'; }, 1600);
+    });
+
+    if ($('toggleKeyBtn')) {
+        $('toggleKeyBtn').addEventListener('click', () => {
+            const expanded = $('keyBox').classList.toggle('is-expanded');
+            $('toggleKeyBtn').textContent = expanded ? 'Thu gọn' : 'Xem';
+        });
+    }
+
+    function applyTheme(dark) {
+        if (dark) {
+            document.documentElement.setAttribute('data-theme', 'dark');
+        } else {
+            document.documentElement.removeAttribute('data-theme');
+        }
+        document.querySelectorAll('.theme-toggle-btn').forEach((btn) => {
+            btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
+        });
+    }
+
+    document.querySelectorAll('.theme-toggle-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+            applyTheme(!isDark);
+        });
     });
 
     $('lockVaultBtn').addEventListener('click', () => {
@@ -618,7 +745,7 @@
         const totalSize = files.reduce((acc, f) => acc + f.size, 0);
 
         $('driveStats').textContent =
-            '📁 ' + folders.length + ' thư mục · ' + files.length + ' tệp · ' +
+            folders.length + ' thư mục · ' + files.length + ' tệp · ' +
             formatBytes(totalSize) + ' · v' + activeManifestVersion;
 
         if (activeExpiresAt > 0) {
@@ -632,14 +759,17 @@
             driveFolderId = ROOT_ID;
         }
 
-        renderBreadcrumbDOM($('driveBreadcrumb'), driveNodes, driveFolderId, (id) => {
+        const navigateToFolder = (id) => {
             driveFolderId = id;
             $('driveSearch').value = '';
             driveSearchQuery = '';
             closeInlineDriveAction();
             closeNoteEditor();
             renderDriveWorkspace();
-        });
+        };
+
+        renderBreadcrumbDOM($('driveBreadcrumb'), driveNodes, driveFolderId, navigateToFolder);
+        renderSidebarTreeDOM($('driveFolderTree'), driveNodes, driveFolderId, navigateToFolder);
 
         const listEl = $('driveList');
         listEl.textContent = '';
@@ -654,7 +784,7 @@
             empty.className = 'drive-empty';
             empty.textContent = q
                 ? 'Không tìm thấy tệp hay thư mục nào khớp từ khoá "' + driveSearchQuery.trim() + '".'
-                : 'Thư mục này đang trống — hãy tạo thư mục con, tạo tệp .txt, tải tệp lên hoặc kéo-thả tệp thẳng vào khung này.';
+                : 'Thư mục này đang trống — tạo thư mục mới, tạo tệp .txt hoặc tải tệp từ thanh bên trái.';
             listEl.appendChild(empty);
             return;
         }
@@ -667,9 +797,10 @@
             const main = document.createElement('div');
             main.className = 'drive-main';
 
+            const visual = fileVisualKind(item);
             const icon = document.createElement('span');
-            icon.className = 'drive-icon';
-            icon.textContent = item.type === 'folder' ? '📁' : fileIcon(item.mime, item.name);
+            icon.className = 'drive-icon ' + visual.badge;
+            icon.appendChild(createSvgIcon(visual.icon, 17));
 
             const titleGroup = document.createElement('div');
             titleGroup.className = 'drive-title-group';
@@ -679,14 +810,7 @@
             nameBtn.className = 'drive-name-btn' + (item.type === 'folder' ? ' is-folder' : '');
             nameBtn.textContent = item.name;
             if (item.type === 'folder') {
-                nameBtn.addEventListener('click', () => {
-                    driveFolderId = item.id;
-                    $('driveSearch').value = '';
-                    driveSearchQuery = '';
-                    closeInlineDriveAction();
-                    closeNoteEditor();
-                    renderDriveWorkspace();
-                });
+                nameBtn.addEventListener('click', () => navigateToFolder(item.id));
             } else if (isEditableTextFile(item)) {
                 nameBtn.addEventListener('click', () => openTextFileInEditor(item));
             } else {
@@ -695,14 +819,19 @@
 
             const sub = document.createElement('span');
             sub.className = 'drive-sub';
-            const locPrefix = q ? '📍 ' + getFolderPathString(driveNodes, item.parentId || ROOT_ID) + ' · ' : '';
+            const locPath = q ? getFolderPathString(driveNodes, item.parentId || ROOT_ID) : '';
+
+            const metaCol = document.createElement('div');
+            metaCol.className = 'drive-meta-col';
 
             if (item.type === 'folder') {
                 const subIds = ZKCrypto.collectSubtreeIds(driveNodes, item.id);
-                sub.textContent = locPrefix + (subIds.size - 1) + ' mục bên trong';
+                sub.textContent = locPath || 'Thư mục';
+                metaCol.textContent = (subIds.size - 1) + ' mục bên trong';
             } else {
                 const chunksLabel = item.totalChunks > 1 ? ' · ' + item.totalChunks + ' khối' : '';
-                sub.textContent = locPrefix + formatBytes(item.size) + chunksLabel + ' · ' + item.mime;
+                sub.textContent = locPath ? (locPath + ' · ' + item.mime) : item.mime;
+                metaCol.textContent = formatBytes(item.size) + chunksLabel;
             }
 
             titleGroup.appendChild(nameBtn);
@@ -718,21 +847,14 @@
                 openBtn.type = 'button';
                 openBtn.className = 'ghost btn-xs';
                 openBtn.textContent = 'Mở';
-                openBtn.addEventListener('click', () => {
-                    driveFolderId = item.id;
-                    $('driveSearch').value = '';
-                    driveSearchQuery = '';
-                    closeInlineDriveAction();
-                    closeNoteEditor();
-                    renderDriveWorkspace();
-                });
+                openBtn.addEventListener('click', () => navigateToFolder(item.id));
                 actions.appendChild(openBtn);
             } else {
                 if (isEditableTextFile(item)) {
                     const viewBtn = document.createElement('button');
                     viewBtn.type = 'button';
                     viewBtn.className = 'ghost btn-xs';
-                    viewBtn.textContent = '👁 Xem / Sửa';
+                    viewBtn.textContent = 'Xem / Sửa';
                     viewBtn.addEventListener('click', () => openTextFileInEditor(item));
                     actions.appendChild(viewBtn);
                 }
@@ -740,33 +862,34 @@
                 const dlBtn = document.createElement('button');
                 dlBtn.type = 'button';
                 dlBtn.className = 'primary btn-xs download-item-btn';
-                dlBtn.textContent = '⬇ Tải';
+                dlBtn.textContent = 'Tải';
                 dlBtn.addEventListener('click', () => downloadFileItem(item));
                 actions.appendChild(dlBtn);
             }
 
             const renBtn = document.createElement('button');
             renBtn.type = 'button';
-            renBtn.className = 'ghost btn-xs';
+            renBtn.className = 'row-text-btn';
             renBtn.textContent = 'Đổi tên';
             renBtn.addEventListener('click', () => openRenameAction(item));
             actions.appendChild(renBtn);
 
             const mvBtn = document.createElement('button');
             mvBtn.type = 'button';
-            mvBtn.className = 'ghost btn-xs';
+            mvBtn.className = 'row-text-btn';
             mvBtn.textContent = 'Chuyển';
             mvBtn.addEventListener('click', () => openMoveAction(item));
             actions.appendChild(mvBtn);
 
             const rmBtn = document.createElement('button');
             rmBtn.type = 'button';
-            rmBtn.className = 'danger btn-xs';
+            rmBtn.className = 'row-text-btn danger';
             rmBtn.textContent = 'Xoá';
             rmBtn.addEventListener('click', () => deleteDriveNode(item));
             actions.appendChild(rmBtn);
 
             row.appendChild(main);
+            row.appendChild(metaCol);
             row.appendChild(actions);
             listEl.appendChild(row);
         }
@@ -847,7 +970,7 @@
         if (!activeRootKey || busy) return;
         closeInlineDriveAction();
         editingNoteNodeId = null;
-        $('noteEditorTitle').textContent = '📝 Tạo tệp văn bản mới trong "' +
+        $('noteEditorTitle').textContent = 'Tạo tệp văn bản mới trong "' +
             getBreadcrumbChain(driveNodes, driveFolderId).slice(-1)[0].name + '"';
         $('noteNameInput').value = 'ghi-chu.txt';
         $('noteContentInput').value = '';
@@ -865,7 +988,7 @@
             const blob = await downloadChunkedFileToBlob(item, activeAuthKeyB64, null);
             const text = await blob.text();
             editingNoteNodeId = item.id;
-            $('noteEditorTitle').textContent = '📝 Xem / Sửa tệp văn bản';
+            $('noteEditorTitle').textContent = 'Xem / Sửa tệp văn bản';
             $('noteNameInput').value = item.name;
             $('noteContentInput').value = text;
             $('noteEditorPanel').hidden = false;
@@ -1015,12 +1138,12 @@
             ? ZKCrypto.collectSubtreeIds(driveNodes, item.id)
             : new Set();
 
-        const candidates = [{ id: ROOT_ID, label: '🏠 Kho gốc' }];
+        const candidates = [{ id: ROOT_ID, label: 'Kho gốc' }];
         for (const f of driveNodes) {
             if (f.type === 'folder' && !forbidden.has(f.id)) {
                 candidates.push({
                     id: f.id,
-                    label: '📁 ' + getFolderPathString(driveNodes, f.id)
+                    label: getFolderPathString(driveNodes, f.id)
                 });
             }
         }

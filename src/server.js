@@ -70,7 +70,8 @@ const MIME = {
     '.js': 'text/javascript; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
     '.svg': 'image/svg+xml',
-    '.ico': 'image/x-icon'
+    '.ico': 'image/x-icon',
+    '.woff2': 'font/woff2'
 };
 
 const MIN_CONTAINER_BYTES = 1 + 12 + 16; // version (0x05) + IV (12B) + GCM tag (16B)
