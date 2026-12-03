@@ -379,6 +379,290 @@ test('kiểm tra phân quyền, TTL hết hạn, dọn khối mồ côi, giới 
     }
 });
 
+test('cấu hình thời gian tự huỷ: mặc định không tự huỷ, hẹn giờ tuỳ chỉnh & PATCH /api/secret/expiry', async () => {
+    let clock = Date.now();
+    const s = await startServer({ now: () => clock });
+    try {
+        // 1. Tạo kho kèm 1 tệp không truyền X-ZKV-TTL -> mặc định Không tự huỷ (expiresAt = 0)
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const split = await zk.splitAndEncryptBytes(new TextEncoder().encode('Dữ liệu lưu dài hạn'), { chunkSize: 1024 });
+
+        const putChunkRes = await fetch(`${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=0`, {
+            method: 'PUT',
+            headers: auth(derived.authKeyB64),
+            body: split.parts[0]
+        });
+        assert.equal(putChunkRes.status, 201);
+
+        const sealed = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_perm', type: 'file', parentId: 'root', name: 'luu-dai-han.txt',
+                mime: 'text/plain', size: split.size, blobId: split.cipher.blobId,
+                fileKey: split.cipher.fileKey, noncePrefix: split.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+
+        const postRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(sealed.authKeyB64, { 'X-ZKV-Blob-Ids': sealed.blobIds.join(',') }),
+            body: sealed.container
+        });
+        assert.equal(postRes.status, 201);
+        const postInfo = await postRes.json();
+        assert.equal(postInfo.expiresAt, 0);
+        assert.equal(postInfo.ttlSeconds, 0);
+
+        // Tua thời gian 365 ngày & chạy sweepExpired -> kho và khối vẫn còn nguyên
+        clock += 365 * 86400 * 1000;
+        assert.equal(s.vault.sweepExpired(), 0);
+        const getAfterYear = await fetch(`${s.base}/api/secret`, { headers: auth(derived.authKeyB64) });
+        assert.equal(getAfterYear.status, 200);
+        assert.equal(getAfterYear.headers.get('x-zkv-expires'), '0');
+        const chunkAfterYear = await fetch(
+            `${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=0`,
+            { headers: auth(derived.authKeyB64) }
+        );
+        assert.equal(chunkAfterYear.status, 200);
+
+        // 2. Bật hẹn giờ tự huỷ sau 120 giây qua PATCH /api/secret/expiry
+        const patchTimed = await fetch(`${s.base}/api/secret/expiry`, {
+            method: 'PATCH',
+            headers: auth(derived.authKeyB64, { 'X-ZKV-TTL': '120' })
+        });
+        assert.equal(patchTimed.status, 200);
+        const timedInfo = await patchTimed.json();
+        assert.equal(timedInfo.expiresAt, clock + 120_000);
+
+        // PUT bản đồ không truyền X-ZKV-TTL phải giữ nguyên hạn tự huỷ đã cấu hình
+        clock += 30_000;
+        const putKeepRes = await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(sealed.authKeyB64, {
+                'X-ZKV-Blob-Ids': sealed.blobIds.join(','),
+                'X-ZKV-If-Version': '1'
+            }),
+            body: sealed.container
+        });
+        assert.equal(putKeepRes.status, 200);
+        assert.equal((await putKeepRes.json()).expiresAt, timedInfo.expiresAt);
+
+        // 3. Tắt tự huỷ trở lại (X-ZKV-TTL: 0) -> vượt qua mốc 120s ban đầu vẫn sống bình thường
+        const patchNever = await fetch(`${s.base}/api/secret/expiry`, {
+            method: 'PATCH',
+            headers: auth(derived.authKeyB64, { 'X-ZKV-TTL': '0' })
+        });
+        assert.equal(patchNever.status, 200);
+        assert.equal((await patchNever.json()).expiresAt, 0);
+
+        clock += 10 * 86400 * 1000;
+        assert.equal(s.vault.sweepExpired(), 0);
+        assert.equal((await fetch(`${s.base}/api/secret`, { headers: auth(derived.authKeyB64) })).status, 200);
+
+        // 4. Tạo kho thứ 2 với hẹn giờ tự huỷ 90 giây -> quá 90 giây tự động hết hạn (404 EXPIRED)
+        const timedVault = await sealEmptyDrive();
+        const postTimed = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(timedVault.authKeyB64, {
+                'X-ZKV-Blob-Ids': 'none',
+                'X-ZKV-TTL': '90'
+            }),
+            body: timedVault.container
+        });
+        assert.equal(postTimed.status, 201);
+        assert.equal((await postTimed.json()).expiresAt, clock + 90_000);
+
+        clock += 91_000;
+        const expiredRes = await fetch(`${s.base}/api/secret`, { headers: auth(timedVault.authKeyB64) });
+        assert.equal(expiredRes.status, 404);
+        assert.equal((await expiredRes.json()).error, 'EXPIRED');
+
+        // 5. Chặn giá trị TTL không hợp lệ (< 60s hoặc âm hoặc chữ) -> 400 BAD_TTL
+        for (const badTtl of ['30', '-10', 'abc']) {
+            const r = await fetch(`${s.base}/api/secret/expiry`, {
+                method: 'PATCH',
+                headers: auth(derived.authKeyB64, { 'X-ZKV-TTL': badTtl })
+            });
+            assert.equal(r.status, 400);
+            assert.equal((await r.json()).error, 'BAD_TTL');
+        }
+    } finally {
+        await s.close();
+    }
+});
+
+test('Chia sẻ riêng lẻ 1 tệp Read-Only (0x06): cách ly quyền, Zero-Knowledge, thu hồi & hết hạn độc lập', async () => {
+    let clock = Date.now();
+    const s = await startServer({ now: () => clock });
+    try {
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+
+        const sharedPlain = new TextEncoder().encode('Nội dung hợp đồng được chia sẻ chỉ đọc');
+        const secretPlain = new TextEncoder().encode('Tệp bí mật khác tuyệt đối không được lộ');
+        const splitShared = await zk.splitAndEncryptBytes(sharedPlain, { chunkSize: 1024 });
+        const splitSecret = await zk.splitAndEncryptBytes(secretPlain, { chunkSize: 1024 });
+
+        for (const sp of [splitShared, splitSecret]) {
+            const r = await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64),
+                body: sp.parts[0]
+            });
+            assert.equal(r.status, 201);
+        }
+
+        const nodes = [
+            {
+                id: 'n_shared', type: 'file', parentId: 'root', name: 'hop-dong-chia-se.txt',
+                mime: 'text/plain', size: splitShared.size, blobId: splitShared.cipher.blobId,
+                fileKey: splitShared.cipher.fileKey, noncePrefix: splitShared.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            },
+            {
+                id: 'n_private', type: 'file', parentId: 'root', name: 'bi-mat-khac.txt',
+                mime: 'text/plain', size: splitSecret.size, blobId: splitSecret.cipher.blobId,
+                fileKey: splitSecret.cipher.fileKey, noncePrefix: splitSecret.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }
+        ];
+
+        const drive = await zk.encryptDriveManifest({ nodes }, rootKey);
+        const postVault = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(drive.authKeyB64, { 'X-ZKV-Blob-Ids': drive.blobIds.join(',') }),
+            body: drive.container
+        });
+        assert.equal(postVault.status, 201);
+
+        // 1. Chủ kho tạo liên kết Read-Only chỉ cho n_shared
+        const shareKey = zk.randomKey();
+        const sealedShare = await zk.encryptShareManifest({
+            mode: 'ro',
+            nodeId: 'n_shared',
+            name: 'hop-dong-chia-se.txt',
+            mime: 'text/plain',
+            size: splitShared.size,
+            blobId: splitShared.cipher.blobId,
+            fileKey: splitShared.cipher.fileKey,
+            noncePrefix: splitShared.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: 1
+        }, shareKey);
+
+        const createShareRes = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(owner.authKeyB64, {
+                'X-ZKV-Share-Id': sealedShare.shareId,
+                'X-ZKV-Blob-Id': splitShared.cipher.blobId,
+                'X-ZKV-Share-Mode': 'ro',
+                'X-ZKV-TTL': '0'
+            }),
+            body: sealedShare.container
+        });
+        assert.equal(createShareRes.status, 201);
+
+        // Zero-Knowledge: MinIO shares/<shareId>.zks không chứa tên tệp rõ
+        const storedShareBuf = s.s3.objects.get(`shares/${sealedShare.shareId}.zks`);
+        assert.ok(storedShareBuf);
+        assert.equal(storedShareBuf.toString('latin1').includes('hop-dong-chia-se.txt'), false);
+
+        // 2. Người nhận chỉ cầm shareKey -> mở GET /api/share & GET /api/share/chunk?index=0
+        const recipient = await zk.deriveShareKeys(sealedShare.shareKeyB64);
+        const getShareRes = await fetch(`${s.base}/api/share`, {
+            headers: auth(recipient.authKeyB64)
+        });
+        assert.equal(getShareRes.status, 200);
+        assert.equal(getShareRes.headers.get('x-zkv-share-mode'), 'ro');
+        assert.equal(getShareRes.headers.get('x-zkv-share-expires'), '0');
+
+        const shareMeta = await zk.decryptShareManifest(
+            new Uint8Array(await getShareRes.arrayBuffer()),
+            sealedShare.shareKeyB64
+        );
+        assert.equal(shareMeta.name, 'hop-dong-chia-se.txt');
+
+        const chunkRes = await fetch(`${s.base}/api/share/chunk?index=0`, {
+            headers: auth(recipient.authKeyB64)
+        });
+        assert.equal(chunkRes.status, 200);
+        const decoded = await zk.decryptAndJoinChunks([new Uint8Array(await chunkRes.arrayBuffer())], shareMeta);
+        assert.deepEqual(decoded, sharedPlain);
+
+        // 3. Cách ly quyền nghiêm ngặt: shareAuthKey KHÔNG thể đọc/xoá kho gốc hay đọc tệp khác hay tự thu hồi
+        assert.equal((await fetch(`${s.base}/api/secret`, { headers: auth(recipient.authKeyB64) })).status, 404);
+        assert.equal((await fetch(`${s.base}/api/secret`, { method: 'DELETE', headers: auth(recipient.authKeyB64) })).status, 404);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${splitSecret.cipher.blobId}&index=0`, {
+                headers: auth(recipient.authKeyB64)
+            })).status,
+            404
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/share?shareId=${sealedShare.shareId}`, {
+                method: 'DELETE',
+                headers: auth(recipient.authKeyB64)
+            })).status,
+            404
+        );
+
+        // 4. Chủ kho liệt kê và thu hồi liên kết -> người nhận bị chặn 404, tệp gốc vẫn còn nguyên
+        const listRes = await fetch(`${s.base}/api/shares?blobId=${splitShared.cipher.blobId}`, {
+            headers: auth(owner.authKeyB64)
+        });
+        assert.equal(listRes.status, 200);
+        assert.equal((await listRes.json()).shares.length, 1);
+
+        const revokeRes = await fetch(`${s.base}/api/share?shareId=${sealedShare.shareId}`, {
+            method: 'DELETE',
+            headers: auth(owner.authKeyB64)
+        });
+        assert.equal(revokeRes.status, 200);
+        assert.equal(s.s3.objects.has(`shares/${sealedShare.shareId}.zks`), false);
+        assert.equal((await fetch(`${s.base}/api/share`, { headers: auth(recipient.authKeyB64) })).status, 404);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${splitShared.cipher.blobId}&index=0`, {
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+
+        // 5. Liên kết có hẹn giờ tự huỷ độc lập (120s) -> quá hạn báo 404 EXPIRED, kho gốc vẫn sống
+        const shareKey2 = zk.randomKey();
+        const sealedShare2 = await zk.encryptShareManifest({
+            mode: 'ro',
+            name: 'hop-dong-chia-se.txt',
+            mime: 'text/plain',
+            size: splitShared.size,
+            blobId: splitShared.cipher.blobId,
+            fileKey: splitShared.cipher.fileKey,
+            noncePrefix: splitShared.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: 1
+        }, shareKey2);
+        const createTimed = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(owner.authKeyB64, {
+                'X-ZKV-Share-Id': sealedShare2.shareId,
+                'X-ZKV-Blob-Id': splitShared.cipher.blobId,
+                'X-ZKV-TTL': '120'
+            }),
+            body: sealedShare2.container
+        });
+        assert.equal(createTimed.status, 201);
+
+        clock += 121_000;
+        const recipient2 = await zk.deriveShareKeys(sealedShare2.shareKeyB64);
+        const expRes = await fetch(`${s.base}/api/share`, { headers: auth(recipient2.authKeyB64) });
+        assert.equal(expRes.status, 404);
+        assert.equal((await expRes.json()).error, 'EXPIRED');
+        assert.equal((await fetch(`${s.base}/api/secret`, { headers: auth(owner.authKeyB64) })).status, 200);
+    } finally {
+        await s.close();
+    }
+});
+
 test('bảo mật file tĩnh, CSP chặt và phục vụ thư viện dùng chung từ src/', async () => {
     const s = await startServer();
     try {
@@ -387,7 +671,12 @@ test('bảo mật file tĩnh, CSP chặt và phục vụ thư viện dùng chung
 
         const home = await fetch(s.base + '/');
         assert.equal(home.status, 200);
-        assert.match(home.headers.get('content-security-policy'), /default-src 'self'/);
+        const csp = home.headers.get('content-security-policy');
+        assert.match(csp, /default-src 'self'/);
+        assert.match(csp, /img-src 'self' data: blob:/);
+        assert.match(csp, /frame-src 'self' blob:/);
+        assert.match(csp, /style-src 'self'/);
+        assert.match(csp, /script-src 'self'/);
         assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
 
         for (const p of ['/crypto.js', '/keycode.js', '/app.js', '/style.css']) {

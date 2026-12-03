@@ -308,3 +308,61 @@ test('validateDriveNodes chặn chu trình thư mục (cycle), parent sai và t�
         (e) => e.code === 'BAD_NODE_NAME'
     );
 });
+
+/* ---------------- 4. Chia sẻ tệp riêng lẻ (Share Manifest 0x06) ---------------- */
+
+test('deriveShareKeys tách miền hoàn toàn với deriveKeys của kho gốc', async () => {
+    const rawKey = zk.randomKey();
+    const vaultDerived = await zk.deriveKeys(rawKey);
+    const shareDerived = await zk.deriveShareKeys(rawKey);
+
+    assert.notEqual(shareDerived.shareId, vaultDerived.id);
+    assert.notEqual(shareDerived.authKeyB64, vaultDerived.authKeyB64);
+    assert.match(shareDerived.shareId, /^[0-9a-f]{32}$/);
+    assert.equal(shareDerived.shareKeyB64.length, 43);
+
+    const fromB64 = await zk.deriveShareKeys(shareDerived.shareKeyB64);
+    assert.equal(fromB64.shareId, shareDerived.shareId);
+    assert.equal(fromB64.authKeyB64, shareDerived.authKeyB64);
+});
+
+test('encryptShareManifest / decryptShareManifest trọn vòng (0x06), không lộ metadata & chống sửa bit', async () => {
+    const shareKey = zk.randomKey();
+    const split = await zk.splitAndEncryptBytes(new TextEncoder().encode('Báo cáo tài chính Q4'), { chunkSize: 1024 });
+
+    const sealed = await zk.encryptShareManifest({
+        mode: 'ro',
+        nodeId: 'n_fin',
+        name: 'bao-cao-tai-chinh.pdf',
+        mime: 'application/pdf',
+        size: split.size,
+        blobId: split.cipher.blobId,
+        fileKey: split.cipher.fileKey,
+        noncePrefix: split.cipher.noncePrefix,
+        chunkSize: 1024,
+        totalChunks: split.totalChunks
+    }, shareKey);
+
+    assert.equal(sealed.container[0], zk.VERSION_SHARE);
+    const rawStr = Buffer.from(sealed.container).toString('latin1');
+    assert.equal(rawStr.includes('bao-cao-tai-chinh.pdf'), false);
+    assert.equal(rawStr.includes(split.cipher.fileKey), false);
+
+    const out = await zk.decryptShareManifest(sealed.container, sealed.shareKeyB64);
+    assert.equal(out.mode, 'ro');
+    assert.equal(out.name, 'bao-cao-tai-chinh.pdf');
+    assert.equal(out.blobId, split.cipher.blobId);
+    assert.equal(out.fileKey, split.cipher.fileKey);
+
+    await assert.rejects(
+        () => zk.decryptShareManifest(sealed.container, zk.randomKey()),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+
+    const tampered = new Uint8Array(sealed.container);
+    tampered[20] ^= 0x01;
+    await assert.rejects(
+        () => zk.decryptShareManifest(tampered, shareKey),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+});

@@ -16,7 +16,33 @@
     const ROOT_ID = ZKCrypto.DRIVE_ROOT_ID || 'root';
     let maxFileBytes = 2 * 1024 * 1024 * 1024;  // 2 GB / tệp
     let maxVaultBytes = 5 * 1024 * 1024 * 1024; // 5 GB / kho
+    let minTtlSeconds = 60;                     // tối thiểu 1 phút khi hẹn giờ tự huỷ
+    let maxTtlSeconds = 3650 * 86400;           // tối đa 10 năm khi hẹn giờ tự huỷ
     const MAX_EDITABLE_TEXT_BYTES = 2 * 1024 * 1024; // Cho phép mở xem/sửa trực tiếp tệp text ≤ 2 MB
+    const MAX_PREVIEW_IMAGE_BYTES = 25 * 1024 * 1024; // Xem trước ảnh ≤ 25 MB trong RAM
+    const MAX_PREVIEW_PDF_BYTES = 50 * 1024 * 1024;   // Xem trước PDF ≤ 50 MB trong RAM
+    const PREVIEW_IMAGE_MIMES = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/webp',
+        'image/gif',
+        'image/avif',
+        'image/bmp',
+        'image/x-icon',
+        'image/vnd.microsoft.icon',
+        'image/svg+xml'
+    ]);
+    const PREVIEW_IMAGE_EXT_RE = /^(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/;
+    const PREVIEW_ZOOM_MODES = ['50', '75', 'fit', '100', '150', '200'];
+    const PREVIEW_DEFAULT_ZOOM_INDEX = 2; // 'fit'
+    const PREVIEW_ZOOM_LABELS = {
+        fit: 'Vừa khung',
+        '50': '50%',
+        '75': '75%',
+        '100': '100%',
+        '150': '150%',
+        '200': '200%'
+    };
     const UPLOAD_CONCURRENCY = 3;
     const DOWNLOAD_CONCURRENCY = 4;
     const MAX_CHUNK_RETRIES = 3;
@@ -64,11 +90,163 @@
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+    function readTtlPickerSeconds(selectEl, valueEl, unitEl) {
+        if (!selectEl) return { ok: true, ttlSeconds: 0 };
+        if (selectEl.value !== 'custom') {
+            const preset = Number(selectEl.value);
+            if (!Number.isSafeInteger(preset) || preset < 0) {
+                return { ok: false, message: 'Thời gian tự huỷ không hợp lệ.' };
+            }
+            return { ok: true, ttlSeconds: preset };
+        }
+
+        const rawVal = String(valueEl ? valueEl.value : '').trim();
+        if (!/^\d+$/.test(rawVal)) {
+            return { ok: false, message: 'Vui lòng nhập số nguyên dương cho thời gian tự huỷ.' };
+        }
+        const amount = Number(rawVal);
+        const unit = Number(unitEl ? unitEl.value : '3600');
+        if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(unit) || unit <= 0) {
+            return { ok: false, message: 'Thời gian tự huỷ phải lớn hơn 0.' };
+        }
+        const ttlSeconds = amount * unit;
+        if (ttlSeconds < minTtlSeconds) {
+            return { ok: false, message: 'Thời gian tự huỷ tối thiểu là ' + Math.ceil(minTtlSeconds / 60) + ' phút.' };
+        }
+        if (ttlSeconds > maxTtlSeconds) {
+            return { ok: false, message: 'Thời gian tự huỷ tối đa là ' + Math.round(maxTtlSeconds / 86400) + ' ngày.' };
+        }
+        return { ok: true, ttlSeconds };
+    }
+
+    function formatTtlDuration(ttlSeconds) {
+        if (!ttlSeconds || ttlSeconds <= 0) return 'Không tự huỷ';
+        if (ttlSeconds % 86400 === 0) return 'tự huỷ sau ' + (ttlSeconds / 86400) + ' ngày';
+        if (ttlSeconds % 3600 === 0) return 'tự huỷ sau ' + (ttlSeconds / 3600) + ' giờ';
+        return 'tự huỷ sau ' + Math.max(1, Math.round(ttlSeconds / 60)) + ' phút';
+    }
+
+    function formatExpiryDisplay(expiresAt) {
+        if (!expiresAt || expiresAt <= 0) {
+            return {
+                text: 'Không tự huỷ',
+                title: 'Kho lưu trữ lâu dài — không tự huỷ theo thời gian',
+                timed: false
+            };
+        }
+        const remainMs = Math.max(0, expiresAt - Date.now());
+        let text;
+        if (remainMs < 60_000) {
+            text = 'Tự huỷ sau < 1 phút';
+        } else if (remainMs < 3_600_000) {
+            text = 'Tự huỷ sau ~' + Math.ceil(remainMs / 60_000) + ' phút';
+        } else if (remainMs < 48 * 3_600_000) {
+            text = 'Tự huỷ sau ~' + Math.ceil(remainMs / 3_600_000) + ' giờ';
+        } else {
+            text = 'Tự huỷ sau ~' + Math.ceil(remainMs / 86_400_000) + ' ngày';
+        }
+        return {
+            text,
+            title: 'Tự huỷ vào lúc ' + new Date(expiresAt).toLocaleString('vi-VN'),
+            timed: true
+        };
+    }
+
+    function syncCustomTtlVisibility(selectEl, customEl) {
+        if (!selectEl || !customEl) return;
+        customEl.hidden = selectEl.value !== 'custom';
+    }
+
+    function getFileExtension(name) {
+        const s = String(name || '');
+        const dot = s.lastIndexOf('.');
+        return dot > 0 ? s.slice(dot + 1).toLowerCase() : '';
+    }
+
     function isEditableTextFile(item) {
         if (!item || item.type !== 'file' || item.size > MAX_EDITABLE_TEXT_BYTES) return false;
         const m = String(item.mime || '').toLowerCase();
-        const ext = String(item.name || '').split('.').pop().toLowerCase();
+        const ext = getFileExtension(item.name);
         return m.startsWith('text/') || /^(txt|md|json|csv|log|yml|yaml|xml|ini)$/.test(ext);
+    }
+
+    function isPdfFileMeta(item) {
+        if (!item || item.type !== 'file') return false;
+        const m = String(item.mime || '').toLowerCase().split(';')[0].trim();
+        const ext = getFileExtension(item.name);
+        return m === 'application/pdf' || ext === 'pdf';
+    }
+
+    function isImageFileMeta(item) {
+        if (!item || item.type !== 'file') return false;
+        const m = String(item.mime || '').toLowerCase().split(';')[0].trim();
+        const ext = getFileExtension(item.name);
+        return PREVIEW_IMAGE_MIMES.has(m) || PREVIEW_IMAGE_EXT_RE.test(ext);
+    }
+
+    function getPreviewKind(item) {
+        if (!item || item.type !== 'file') return null;
+        if (isPdfFileMeta(item)) {
+            return item.size <= MAX_PREVIEW_PDF_BYTES ? 'pdf' : null;
+        }
+        if (isImageFileMeta(item)) {
+            return item.size <= MAX_PREVIEW_IMAGE_BYTES ? 'image' : null;
+        }
+        return null;
+    }
+
+    function matchBytesAt(buf, offset, sig) {
+        if (buf.length < offset + sig.length) return false;
+        for (let i = 0; i < sig.length; i++) {
+            if (buf[offset + i] !== sig[i]) return false;
+        }
+        return true;
+    }
+
+    function verifyDecryptedPreviewMime(headerBytes, expectedKind, declaredMime, fileName) {
+        if (!(headerBytes instanceof Uint8Array) || headerBytes.length === 0) return null;
+
+        if (expectedKind === 'pdf') {
+            // Chuẩn PDF cho phép tiền tố ngắn trước "%PDF-" trong 1024 byte đầu
+            const pdfSig = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+            const maxStart = Math.min(headerBytes.length - pdfSig.length, 1020);
+            for (let i = 0; i <= maxStart; i++) {
+                if (matchBytesAt(headerBytes, i, pdfSig)) return 'application/pdf';
+            }
+            return null;
+        }
+
+        if (expectedKind === 'image') {
+            if (matchBytesAt(headerBytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
+            if (matchBytesAt(headerBytes, 0, [0xff, 0xd8, 0xff])) return 'image/jpeg';
+            if (matchBytesAt(headerBytes, 0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) ||
+                matchBytesAt(headerBytes, 0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) return 'image/gif';
+            if (matchBytesAt(headerBytes, 0, [0x52, 0x49, 0x46, 0x46]) &&
+                matchBytesAt(headerBytes, 8, [0x57, 0x45, 0x42, 0x50])) return 'image/webp';
+            if (matchBytesAt(headerBytes, 0, [0x42, 0x4d])) return 'image/bmp';
+            if (matchBytesAt(headerBytes, 0, [0x00, 0x00, 0x01, 0x00])) return 'image/x-icon';
+            if (matchBytesAt(headerBytes, 4, [0x66, 0x74, 0x79, 0x70])) {
+                const brand = String.fromCharCode(
+                    headerBytes[8] || 0, headerBytes[9] || 0, headerBytes[10] || 0, headerBytes[11] || 0
+                );
+                if (brand === 'avif' || brand === 'avis' || brand === 'mif1') return 'image/avif';
+            }
+
+            // SVG chỉ được phép render trong <img> (trình duyệt chặn script/network), kiểm tra thẻ <svg
+            const m = String(declaredMime || '').toLowerCase().split(';')[0].trim();
+            if (m === 'image/svg+xml' || getFileExtension(fileName) === 'svg') {
+                const textHead = new TextDecoder('utf-8', { fatal: false })
+                    .decode(headerBytes)
+                    .replace(/^\uFEFF/, '')
+                    .trimStart();
+                if (/^(?:<\?xml[\s\S]*?)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(textHead)) {
+                    return 'image/svg+xml';
+                }
+            }
+            return null;
+        }
+
+        return null;
     }
 
     function createSvgIcon(kind, size) {
@@ -101,6 +279,11 @@
             add('polyline', { points: '14 2 14 8 20 8' });
             add('line', { x1: '8', y1: '13', x2: '16', y2: '13' });
             add('line', { x1: '8', y1: '17', x2: '13', y2: '17' });
+        } else if (kind === 'pdf') {
+            add('path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' });
+            add('polyline', { points: '14 2 14 8 20 8' });
+            add('path', { d: 'M9 17v-5h2a2 2 0 0 1 0 4H9' });
+            add('path', { d: 'M15 12v5' });
         } else if (kind === 'image') {
             add('rect', { x: '3', y: '3', width: '18', height: '18', rx: '2' });
             add('circle', { cx: '8.5', cy: '8.5', r: '1.5' });
@@ -115,8 +298,8 @@
     function fileVisualKind(item) {
         if (item.type === 'folder') return { icon: 'folder', badge: 'is-folder' };
         if (isEditableTextFile(item)) return { icon: 'note', badge: 'is-note' };
-        const m = String(item.mime || '').toLowerCase();
-        if (m.startsWith('image/')) return { icon: 'image', badge: 'is-file' };
+        if (isPdfFileMeta(item)) return { icon: 'pdf', badge: 'is-pdf' };
+        if (isImageFileMeta(item)) return { icon: 'image', badge: 'is-image' };
         return { icon: 'file', badge: 'is-file' };
     }
 
@@ -384,7 +567,7 @@
         };
     }
 
-    async function downloadChunkedFileToBlob(fileMeta, authKeyB64, onProgress) {
+    async function downloadChunkedFileToBlob(fileMeta, authKeyB64, onProgress, chunkUrlBuilder) {
         const cipher = await ZKCrypto.createFileCipher(fileMeta);
         const totalChunks = fileMeta.totalChunks;
         const partBlobs = new Array(totalChunks);
@@ -397,7 +580,9 @@
 
             for (let idx = batchStart; idx < batchEnd; idx++) {
                 tasks.push((async (index) => {
-                    const url = '/api/secret/chunk?blobId=' + encodeURIComponent(fileMeta.blobId) + '&index=' + index;
+                    const url = chunkUrlBuilder
+                        ? chunkUrlBuilder(index)
+                        : '/api/secret/chunk?blobId=' + encodeURIComponent(fileMeta.blobId) + '&index=' + index;
                     const res = await fetch(url, {
                         headers: { 'Authorization': 'Bearer ' + authKeyB64 }
                     });
@@ -446,8 +631,59 @@
     let driveNodes = [];
     let driveFolderId = ROOT_ID;
     let driveSearchQuery = '';
+    let visiblePreviewableItems = []; // danh sách ảnh/PDF trong view hiện tại để chuyển tiếp ←/→
     let pendingAction = null;     // { mode: 'mkdir'|'rename'|'move', targetId?: string }
     let editingNoteNodeId = null; // null khi tạo tệp .txt mới, hoặc id của node tệp đang sửa
+
+    let previewRequestSeq = 0;
+    let activePreviewUrl = null;
+    let activePreviewBlob = null;
+    let activePreviewItem = null;
+    let activePreviewKind = null;
+    let previewZoomIndex = 0;
+    let previewRotation = 0;
+
+    let shareModalItem = null;
+    let lastCreatedShareId = '';
+    let shareViewSeq = 0;
+    let shareViewAuthKeyB64 = '';
+    let shareViewMeta = null;
+    let shareViewBlob = null;
+    let shareViewBlobUrl = null;
+    let shareViewTextContent = '';
+    let shareViewImgZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+    let shareViewImgRotation = 0;
+
+    function revokePreviewResources() {
+        const img = $('previewImg');
+        if (img) {
+            img.onload = null;
+            img.onerror = null;
+            img.removeAttribute('src');
+        }
+        const frame = $('previewPdfFrame');
+        if (frame && frame.getAttribute('src')) {
+            frame.src = 'about:blank';
+            frame.removeAttribute('src');
+        }
+        if (activePreviewUrl) {
+            URL.revokeObjectURL(activePreviewUrl);
+            activePreviewUrl = null;
+        }
+        activePreviewBlob = null;
+    }
+
+    function closeFilePreview() {
+        previewRequestSeq++;
+        revokePreviewResources();
+        activePreviewItem = null;
+        activePreviewKind = null;
+        previewZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+        previewRotation = 0;
+        const modal = $('previewModal');
+        if (modal) modal.hidden = true;
+        document.body.classList.remove('modal-open');
+    }
 
     function closeInlineDriveAction() {
         pendingAction = null;
@@ -463,9 +699,27 @@
         $('noteContentInput').value = '';
     }
 
+    function closeExpiryPanel() {
+        if ($('expiryConfigPanel')) $('expiryConfigPanel').hidden = true;
+    }
+
+    function closeShareModal() {
+        shareModalItem = null;
+        lastCreatedShareId = '';
+        if ($('shareModal')) $('shareModal').hidden = true;
+        if ($('shareResultBox')) $('shareResultBox').hidden = true;
+        if ($('shareModalMsg')) $('shareModalMsg').hidden = true;
+        if ($('previewModal') && $('previewModal').hidden) {
+            document.body.classList.remove('modal-open');
+        }
+    }
+
     function clearActiveVaultUI() {
         closeInlineDriveAction();
         closeNoteEditor();
+        closeExpiryPanel();
+        closeShareModal();
+        closeFilePreview();
         $('driveWorkspace').hidden = true;
         $('accessPanel').hidden = false;
         $('keyBox').hidden = true;
@@ -481,6 +735,7 @@
         activeManifestVersion = 1;
         activeExpiresAt = 0;
         driveNodes = [];
+        visiblePreviewableItems = [];
         driveFolderId = ROOT_ID;
         driveSearchQuery = '';
         lastKey = '';
@@ -515,6 +770,11 @@
 
     async function createNewVault(initialFileList) {
         if (busy) return;
+        const ttlChoice = readTtlPickerSeconds($('createTtlSelect'), $('createTtlValue'), $('createTtlUnit'));
+        if (!ttlChoice.ok) {
+            return setMsg('err', esc(ttlChoice.message));
+        }
+
         const files = Array.from(initialFileList || []);
 
         let totalInitBytes = 0;
@@ -531,7 +791,7 @@
         busy = true;
         $('createVaultBtn').disabled = true;
         setProgress(files.length > 0 ? 0 : null);
-        setMsg('info', '<span class="spinner"></span>Đang sinh Master Key 256-bit và khởi tạo kho…');
+        setMsg('info', '<span class="spinner"></span>Đang khởi tạo kho…');
 
         try {
             const rootKey = ZKCrypto.randomKey();
@@ -578,7 +838,8 @@
                 headers: {
                     'Authorization': 'Bearer ' + sealed.authKeyB64,
                     'Content-Type': 'application/octet-stream',
-                    'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none'
+                    'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none',
+                    'X-ZKV-TTL': String(ttlChoice.ttlSeconds)
                 },
                 body: sealed.container
             });
@@ -595,8 +856,7 @@
 
             setMsg(
                 'ok',
-                'Đã khởi tạo kho mới thành công (' + formatBytes(info.size) + ' trên MinIO S3). ' +
-                'Hãy copy và lưu giữ key bên dưới!'
+                'Đã khởi tạo kho mới (' + formatTtlDuration(ttlChoice.ttlSeconds) + '). Hãy copy và lưu giữ key ở thanh trên!'
             );
         } catch (err) {
             setMsg('err', esc(err.message));
@@ -608,6 +868,10 @@
     }
 
     $('createVaultBtn').addEventListener('click', () => createNewVault([]));
+    $('createTtlSelect').addEventListener('change', () => {
+        syncCustomTtlVisibility($('createTtlSelect'), $('createTtlCustom'));
+        if ($('createTtlSelect').value === 'custom') $('createTtlValue').focus();
+    });
     $('quickUploadIn').addEventListener('change', () => {
         if ($('quickUploadIn').files && $('quickUploadIn').files.length > 0) {
             createNewVault($('quickUploadIn').files);
@@ -625,8 +889,10 @@
 
         closeInlineDriveAction();
         closeNoteEditor();
+        closeExpiryPanel();
+        closeFilePreview();
         setProgress(null);
-        setMsg('info', '<span class="spinner"></span>Đang tải bản đồ kho từ server…');
+        setMsg('info', '<span class="spinner"></span>Đang mở kho…');
 
         try {
             const rootKey = ZKKeycode.decode(rawKey);
@@ -732,7 +998,7 @@
         if (busy) return;
         $('keyIn').value = '';
         clearActiveVaultUI();
-        setMsg('info', 'Đã đóng kho và xoá khoá khỏi bộ nhớ tạm của trình duyệt.');
+        setMsg('info', 'Đã đóng kho.');
     });
 
     /* ------------------------------------------------------------------ */
@@ -748,12 +1014,11 @@
             folders.length + ' thư mục · ' + files.length + ' tệp · ' +
             formatBytes(totalSize) + ' · v' + activeManifestVersion;
 
-        if (activeExpiresAt > 0) {
-            const daysLeft = Math.max(0, Math.ceil((activeExpiresAt - Date.now()) / 86400000));
-            $('driveExpiry').textContent = 'Tự huỷ sau ~' + daysLeft + ' ngày không sửa';
-        } else {
-            $('driveExpiry').textContent = '';
-        }
+        const expiryInfo = formatExpiryDisplay(activeExpiresAt);
+        const expiryEl = $('driveExpiry');
+        expiryEl.textContent = expiryInfo.text;
+        expiryEl.title = expiryInfo.title;
+        expiryEl.classList.toggle('is-timed', expiryInfo.timed);
 
         if (driveFolderId !== ROOT_ID && !driveNodes.some((n) => n.id === driveFolderId && n.type === 'folder')) {
             driveFolderId = ROOT_ID;
@@ -765,6 +1030,8 @@
             driveSearchQuery = '';
             closeInlineDriveAction();
             closeNoteEditor();
+            closeExpiryPanel();
+            closeFilePreview();
             renderDriveWorkspace();
         };
 
@@ -778,6 +1045,7 @@
         const visibleItems = q
             ? sortDriveItems(driveNodes.filter((n) => n.name.toLowerCase().includes(q)))
             : sortDriveItems(driveNodes.filter((n) => (n.parentId || ROOT_ID) === driveFolderId));
+        visiblePreviewableItems = visibleItems.filter((n) => getPreviewKind(n) !== null);
 
         if (visibleItems.length === 0) {
             const empty = document.createElement('div');
@@ -798,6 +1066,7 @@
             main.className = 'drive-main';
 
             const visual = fileVisualKind(item);
+            const previewKind = item.type === 'file' ? getPreviewKind(item) : null;
             const icon = document.createElement('span');
             icon.className = 'drive-icon ' + visual.badge;
             icon.appendChild(createSvgIcon(visual.icon, 17));
@@ -813,6 +1082,8 @@
                 nameBtn.addEventListener('click', () => navigateToFolder(item.id));
             } else if (isEditableTextFile(item)) {
                 nameBtn.addEventListener('click', () => openTextFileInEditor(item));
+            } else if (previewKind) {
+                nameBtn.addEventListener('click', () => openFilePreview(item));
             } else {
                 nameBtn.addEventListener('click', () => downloadFileItem(item));
             }
@@ -857,6 +1128,13 @@
                     viewBtn.textContent = 'Xem / Sửa';
                     viewBtn.addEventListener('click', () => openTextFileInEditor(item));
                     actions.appendChild(viewBtn);
+                } else if (previewKind) {
+                    const previewBtn = document.createElement('button');
+                    previewBtn.type = 'button';
+                    previewBtn.className = 'ghost btn-xs preview-item-btn';
+                    previewBtn.textContent = 'Xem';
+                    previewBtn.addEventListener('click', () => openFilePreview(item));
+                    actions.appendChild(previewBtn);
                 }
 
                 const dlBtn = document.createElement('button');
@@ -865,6 +1143,13 @@
                 dlBtn.textContent = 'Tải';
                 dlBtn.addEventListener('click', () => downloadFileItem(item));
                 actions.appendChild(dlBtn);
+
+                const shareBtn = document.createElement('button');
+                shareBtn.type = 'button';
+                shareBtn.className = 'row-text-btn share-item-btn';
+                shareBtn.textContent = 'Chia sẻ';
+                shareBtn.addEventListener('click', () => openShareModal(item));
+                actions.appendChild(shareBtn);
             }
 
             const renBtn = document.createElement('button');
@@ -898,7 +1183,7 @@
     async function commitDriveNodes(nextNodes, okMessage) {
         if (busy || !activeRootKey) return false;
         busy = true;
-        setMsg('info', '<span class="spinner"></span>Đang đồng bộ bản đồ kho mã hoá lên server…');
+        setMsg('info', '<span class="spinner"></span>Đang lưu thay đổi…');
 
         try {
             const sealed = await ZKCrypto.encryptDriveManifest({ nodes: nextNodes }, activeRootKey);
@@ -920,7 +1205,7 @@
 
             const info = await res.json();
             activeManifestVersion = info.version || (activeManifestVersion + 1);
-            activeExpiresAt = info.expiresAt || activeExpiresAt;
+            activeExpiresAt = typeof info.expiresAt === 'number' ? info.expiresAt : activeExpiresAt;
             driveNodes = nextNodes;
             renderDriveWorkspace();
             setMsg('ok', okMessage || 'Đã cập nhật kho lưu trữ (key giữ nguyên).');
@@ -964,11 +1249,260 @@
         }
     }
 
+    /* ---------------- Trình xem trước an toàn (Ảnh & PDF) ngay trong Drive ---------------- */
+
+    function applyPreviewImageTransform() {
+        const img = $('previewImg');
+        if (!img) return;
+        const mode = PREVIEW_ZOOM_MODES[previewZoomIndex] || 'fit';
+        img.className = 'preview-image preview-zoom-' + mode + ' preview-rot-' + previewRotation;
+        $('previewZoomResetBtn').textContent = PREVIEW_ZOOM_LABELS[mode] || 'Vừa khung';
+        $('previewZoomOutBtn').disabled = previewZoomIndex <= 0;
+        $('previewZoomInBtn').disabled = previewZoomIndex >= PREVIEW_ZOOM_MODES.length - 1;
+    }
+
+    function updatePreviewPeerControls() {
+        const nav = $('previewNavGroup');
+        if (!nav || !activePreviewItem) return;
+        const idx = visiblePreviewableItems.findIndex((n) => n.id === activePreviewItem.id);
+        if (idx === -1 || visiblePreviewableItems.length <= 1) {
+            nav.hidden = true;
+            return;
+        }
+        nav.hidden = false;
+        $('previewCounter').textContent = (idx + 1) + ' / ' + visiblePreviewableItems.length;
+        $('previewPrevBtn').disabled = idx <= 0;
+        $('previewNextBtn').disabled = idx >= visiblePreviewableItems.length - 1;
+    }
+
+    function navigatePreviewPeer(delta) {
+        if (!activePreviewItem) return;
+        const idx = visiblePreviewableItems.findIndex((n) => n.id === activePreviewItem.id);
+        if (idx === -1) return;
+        const nextIdx = idx + delta;
+        if (nextIdx < 0 || nextIdx >= visiblePreviewableItems.length) return;
+        openFilePreview(visiblePreviewableItems[nextIdx]);
+    }
+
+    function showPreviewErrorState(message, allowFallbackDownload) {
+        $('previewLoading').hidden = true;
+        $('previewImageViewport').hidden = true;
+        $('previewPdfFrame').hidden = true;
+        $('previewImageControls').hidden = true;
+        $('previewErrorText').textContent = message;
+        $('previewFallbackDownloadBtn').hidden = !allowFallbackDownload;
+        $('previewError').hidden = false;
+    }
+
+    async function openFilePreview(item) {
+        if (!activeAuthKeyB64 || busy) return;
+        const kind = getPreviewKind(item);
+        if (!kind) {
+            return downloadFileItem(item);
+        }
+
+        const reqId = ++previewRequestSeq;
+        revokePreviewResources();
+
+        activePreviewItem = item;
+        activePreviewKind = kind;
+        previewZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+        previewRotation = 0;
+
+        // Cập nhật tiêu đề & biểu tượng trong header modal
+        const visual = fileVisualKind(item);
+        const badgeEl = $('previewIconBadge');
+        badgeEl.className = 'drive-icon ' + visual.badge;
+        badgeEl.textContent = '';
+        badgeEl.appendChild(createSvgIcon(visual.icon, 17));
+
+        const chunksLabel = item.totalChunks > 1 ? ' · ' + item.totalChunks + ' khối' : '';
+        const baseMetaText = (item.mime || 'application/octet-stream') + ' · ' + formatBytes(item.size) + chunksLabel;
+        $('previewTitle').textContent = item.name;
+        $('previewMeta').textContent = baseMetaText;
+
+        $('previewDownloadBtn').disabled = true;
+        $('previewImageControls').hidden = true;
+        $('previewImageViewport').hidden = true;
+        $('previewPdfFrame').hidden = true;
+        $('previewError').hidden = true;
+        $('previewFallbackDownloadBtn').hidden = true;
+
+        $('previewLoadingText').textContent = 'Đang tải & giải mã "' + item.name + '" trên trình duyệt…';
+        $('previewProgress').hidden = item.totalChunks <= 1;
+        $('previewProgress').value = 0;
+        $('previewLoading').hidden = false;
+
+        $('previewShortcuts').textContent = kind === 'image'
+            ? 'Esc đóng · ← → chuyển tệp · + - phóng to · R xoay'
+            : 'Esc đóng · ← → chuyển tệp';
+
+        updatePreviewPeerControls();
+
+        $('previewModal').hidden = false;
+        document.body.classList.add('modal-open');
+        $('previewCloseBtn').focus();
+
+        try {
+            const rawBlob = await downloadChunkedFileToBlob(
+                item,
+                activeAuthKeyB64,
+                (done, total, bytesDone, bytesTotal) => {
+                    if (reqId !== previewRequestSeq) return;
+                    const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                    $('previewProgress').hidden = false;
+                    $('previewProgress').value = Math.max(0, Math.min(100, pct));
+                    $('previewLoadingText').textContent =
+                        'Đang giải mã khối ' + done + '/' + total + ' (' + pct + '% · ' +
+                        formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…';
+                }
+            );
+
+            if (reqId !== previewRequestSeq || !activeAuthKeyB64) return;
+
+            // Kiểm chứng chữ ký nhị phân (Magic Bytes) sau khi giải mã AES-GCM để chống giả mạo MIME/HTML
+            const headBytes = new Uint8Array(await rawBlob.slice(0, 1024).arrayBuffer());
+            if (reqId !== previewRequestSeq || !activeAuthKeyB64) return;
+
+            const verifiedMime = verifyDecryptedPreviewMime(headBytes, kind, item.mime, item.name);
+            activePreviewBlob = rawBlob;
+            $('previewDownloadBtn').disabled = false;
+
+            if (!verifiedMime) {
+                const kindLabel = kind === 'pdf' ? 'PDF (%PDF-)' : 'ảnh hợp lệ';
+                showPreviewErrorState(
+                    'Nội dung sau giải mã không khớp chữ ký định dạng ' + kindLabel +
+                    '. Đã chặn hiển thị trực tiếp để đảm bảo an toàn — bạn vẫn có thể tải tệp về máy nếu tin tưởng.',
+                    true
+                );
+                return;
+            }
+
+            const safeBlob = new Blob([rawBlob], { type: verifiedMime });
+            activePreviewBlob = safeBlob;
+            const url = URL.createObjectURL(safeBlob);
+            activePreviewUrl = url;
+
+            if (kind === 'image') {
+                const img = $('previewImg');
+                applyPreviewImageTransform();
+                img.alt = item.name;
+                img.onload = () => {
+                    if (reqId !== previewRequestSeq) return;
+                    $('previewLoading').hidden = true;
+                    $('previewImageViewport').hidden = false;
+                    $('previewImageControls').hidden = false;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        $('previewMeta').textContent =
+                            verifiedMime + ' · ' + img.naturalWidth + ' × ' + img.naturalHeight + ' px · ' +
+                            formatBytes(item.size) + chunksLabel;
+                    }
+                };
+                img.onerror = () => {
+                    if (reqId !== previewRequestSeq) return;
+                    showPreviewErrorState(
+                        'Trình duyệt không thể dựng hình cho tệp ảnh này — bạn vẫn có thể tải tệp về máy.',
+                        true
+                    );
+                };
+                img.src = url;
+                return;
+            }
+
+            // PDF: nạp vào iframe bằng Blob URL đã ép kiểu application/pdf
+            $('previewMeta').textContent = verifiedMime + ' · ' + formatBytes(item.size) + chunksLabel;
+            $('previewLoading').hidden = true;
+            const frame = $('previewPdfFrame');
+            frame.hidden = false;
+            frame.src = url;
+        } catch (err) {
+            if (reqId !== previewRequestSeq) return;
+            showPreviewErrorState(err.message || 'Không thể tải hoặc giải mã tệp để xem trước.', false);
+        }
+    }
+
+    $('previewCloseBtn').addEventListener('click', closeFilePreview);
+    $('previewBackdrop').addEventListener('click', closeFilePreview);
+    $('previewPrevBtn').addEventListener('click', () => navigatePreviewPeer(-1));
+    $('previewNextBtn').addEventListener('click', () => navigatePreviewPeer(1));
+
+    $('previewZoomOutBtn').addEventListener('click', () => {
+        if (previewZoomIndex > 0) {
+            previewZoomIndex--;
+            applyPreviewImageTransform();
+        }
+    });
+    $('previewZoomInBtn').addEventListener('click', () => {
+        if (previewZoomIndex < PREVIEW_ZOOM_MODES.length - 1) {
+            previewZoomIndex++;
+            applyPreviewImageTransform();
+        }
+    });
+    $('previewZoomResetBtn').addEventListener('click', () => {
+        previewZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+        previewRotation = 0;
+        applyPreviewImageTransform();
+    });
+    $('previewRotateBtn').addEventListener('click', () => {
+        previewRotation = (previewRotation + 90) % 360;
+        applyPreviewImageTransform();
+    });
+
+    function downloadActivePreviewBlob() {
+        if (!activePreviewBlob || !activePreviewItem) return;
+        triggerBrowserDownload(activePreviewBlob, activePreviewItem.name);
+        setMsg('ok', 'Đã lưu tệp đã giải mã "' + esc(activePreviewItem.name) + '" về máy.');
+    }
+
+    $('previewDownloadBtn').addEventListener('click', downloadActivePreviewBlob);
+    $('previewFallbackDownloadBtn').addEventListener('click', downloadActivePreviewBlob);
+
+    document.addEventListener('keydown', (e) => {
+        const modal = $('previewModal');
+        if (!modal || modal.hidden) return;
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            closeFilePreview();
+        } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            navigatePreviewPeer(-1);
+        } else if (e.key === 'ArrowRight') {
+            e.preventDefault();
+            navigatePreviewPeer(1);
+        } else if (activePreviewKind === 'image' && !$('previewImageViewport').hidden) {
+            if (e.key === '+' || e.key === '=') {
+                e.preventDefault();
+                if (previewZoomIndex < PREVIEW_ZOOM_MODES.length - 1) {
+                    previewZoomIndex++;
+                    applyPreviewImageTransform();
+                }
+            } else if (e.key === '-' || e.key === '_') {
+                e.preventDefault();
+                if (previewZoomIndex > 0) {
+                    previewZoomIndex--;
+                    applyPreviewImageTransform();
+                }
+            } else if (e.key === '0') {
+                e.preventDefault();
+                previewZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+                previewRotation = 0;
+                applyPreviewImageTransform();
+            } else if (e.key === 'r' || e.key === 'R') {
+                e.preventDefault();
+                previewRotation = (previewRotation + 90) % 360;
+                applyPreviewImageTransform();
+            }
+        }
+    });
+
+    window.addEventListener('pagehide', revokePreviewResources);
+
     /* ---------------- Tạo / Xem / Sửa tệp văn bản (.txt) ngay trong Drive ---------------- */
 
     $('driveNewNoteBtn').addEventListener('click', () => {
         if (!activeRootKey || busy) return;
         closeInlineDriveAction();
+        closeExpiryPanel();
         editingNoteNodeId = null;
         $('noteEditorTitle').textContent = 'Tạo tệp văn bản mới trong "' +
             getBreadcrumbChain(driveNodes, driveFolderId).slice(-1)[0].name + '"';
@@ -981,6 +1515,7 @@
     async function openTextFileInEditor(item) {
         if (!activeRootKey || busy) return;
         closeInlineDriveAction();
+        closeExpiryPanel();
         busy = true;
         setMsg('info', '<span class="spinner"></span>Đang giải mã tệp văn bản "' + esc(item.name) + '"…');
 
@@ -1099,6 +1634,7 @@
     $('driveNewFolderBtn').addEventListener('click', () => {
         if (!activeRootKey || busy) return;
         closeNoteEditor();
+        closeExpiryPanel();
         pendingAction = { mode: 'mkdir' };
         $('driveActionLabel').textContent = 'Thư mục mới:';
         $('driveActionInput').value = '';
@@ -1113,6 +1649,7 @@
     function openRenameAction(item) {
         if (!activeRootKey || busy) return;
         closeNoteEditor();
+        closeExpiryPanel();
         pendingAction = { mode: 'rename', targetId: item.id };
         $('driveActionLabel').textContent = 'Đổi tên:';
         $('driveActionInput').value = item.name;
@@ -1127,6 +1664,7 @@
     function openMoveAction(item) {
         if (!activeRootKey || busy) return;
         closeNoteEditor();
+        closeExpiryPanel();
         pendingAction = { mode: 'move', targetId: item.id };
         $('driveActionLabel').textContent = 'Chuyển "' + item.name + '" tới:';
         $('driveActionInput').hidden = true;
@@ -1236,11 +1774,13 @@
         if (!activeRootKey || busy) return;
         closeInlineDriveAction();
         closeNoteEditor();
+        closeExpiryPanel();
+        closeFilePreview();
         const removeIds = ZKCrypto.collectSubtreeIds(driveNodes, item.id);
         const nextNodes = driveNodes.filter((n) => !removeIds.has(n.id));
         const label = item.type === 'folder'
-            ? 'Đã xoá thư mục "' + esc(item.name) + '" (' + removeIds.size + ' mục) và dọn sạch khối trên MinIO.'
-            : 'Đã xoá tệp "' + esc(item.name) + '" khỏi kho.';
+            ? 'Đã xoá thư mục "' + esc(item.name) + '" (' + removeIds.size + ' mục).'
+            : 'Đã xoá tệp "' + esc(item.name) + '".';
         await commitDriveNodes(nextNodes, label);
     }
 
@@ -1315,7 +1855,7 @@
             }
 
             busy = false;
-            await commitDriveNodes(workingNodes, 'Đã mã hoá và tải lên ' + files.length + ' tệp vào kho.');
+            await commitDriveNodes(workingNodes, 'Đã tải lên ' + files.length + ' tệp.');
         } catch (err) {
             setMsg('err', esc(err.message));
         } finally {
@@ -1349,11 +1889,100 @@
         }
     });
 
+    /* ---------------- Cấu hình thời gian tự huỷ cho kho đang mở ---------------- */
+
+    $('vaultTtlSelect').addEventListener('change', () => {
+        syncCustomTtlVisibility($('vaultTtlSelect'), $('vaultTtlCustom'));
+        if ($('vaultTtlSelect').value === 'custom') $('vaultTtlValue').focus();
+    });
+
+    $('editExpiryBtn').addEventListener('click', () => {
+        if (!activeAuthKeyB64 || busy) return;
+        closeInlineDriveAction();
+        closeNoteEditor();
+
+        const sel = $('vaultTtlSelect');
+        if (!activeExpiresAt || activeExpiresAt <= 0) {
+            sel.value = '0';
+        } else {
+            const remainSec = Math.max(60, Math.round((activeExpiresAt - Date.now()) / 1000));
+            const presets = [3600, 86400, 604800, 2592000];
+            const nearPreset = presets.find((p) => Math.abs(p - remainSec) <= Math.max(120, p * 0.05));
+            if (nearPreset) {
+                sel.value = String(nearPreset);
+            } else {
+                sel.value = 'custom';
+                if (remainSec >= 86400 && remainSec % 86400 < 3600) {
+                    $('vaultTtlUnit').value = '86400';
+                    $('vaultTtlValue').value = String(Math.max(1, Math.round(remainSec / 86400)));
+                } else if (remainSec >= 3600) {
+                    $('vaultTtlUnit').value = '3600';
+                    $('vaultTtlValue').value = String(Math.max(1, Math.round(remainSec / 3600)));
+                } else {
+                    $('vaultTtlUnit').value = '60';
+                    $('vaultTtlValue').value = String(Math.max(1, Math.round(remainSec / 60)));
+                }
+            }
+        }
+        syncCustomTtlVisibility(sel, $('vaultTtlCustom'));
+        $('expiryConfigPanel').hidden = false;
+        sel.focus();
+    });
+
+    $('expiryCancelBtn').addEventListener('click', closeExpiryPanel);
+
+    async function saveVaultExpiryConfig() {
+        if (!activeAuthKeyB64 || busy) return;
+        const ttlChoice = readTtlPickerSeconds($('vaultTtlSelect'), $('vaultTtlValue'), $('vaultTtlUnit'));
+        if (!ttlChoice.ok) {
+            return setMsg('err', esc(ttlChoice.message));
+        }
+
+        busy = true;
+        $('expirySaveBtn').disabled = true;
+        setMsg('info', '<span class="spinner"></span>Đang cập nhật cấu hình tự huỷ kho…');
+
+        try {
+            const res = await fetch('/api/secret/expiry', {
+                method: 'PATCH',
+                headers: {
+                    'Authorization': 'Bearer ' + activeAuthKeyB64,
+                    'X-ZKV-TTL': String(ttlChoice.ttlSeconds)
+                }
+            });
+            if (!res.ok) {
+                const info = await res.json().catch(() => ({}));
+                throw new Error(info.message || ('Cập nhật thời gian tự huỷ thất bại (HTTP ' + res.status + ').'));
+            }
+            const info = await res.json();
+            activeExpiresAt = typeof info.expiresAt === 'number' ? info.expiresAt : 0;
+            closeExpiryPanel();
+            renderDriveWorkspace();
+            setMsg(
+                'ok',
+                ttlChoice.ttlSeconds === 0
+                    ? 'Đã tắt chế độ tự huỷ — kho này sẽ không tự động bị xoá.'
+                    : 'Đã cập nhật hẹn giờ: kho sẽ ' + formatTtlDuration(ttlChoice.ttlSeconds) + '.'
+            );
+        } catch (err) {
+            setMsg('err', esc(err.message));
+        } finally {
+            busy = false;
+            $('expirySaveBtn').disabled = false;
+        }
+    }
+
+    $('expirySaveBtn').addEventListener('click', saveVaultExpiryConfig);
+    $('vaultTtlValue').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') saveVaultExpiryConfig();
+        if (e.key === 'Escape') closeExpiryPanel();
+    });
+
     $('delVaultBtn').addEventListener('click', async () => {
         if (busy || !activeAuthKeyB64) return;
         busy = true;
         $('delVaultBtn').disabled = true;
-        setMsg('info', '<span class="spinner"></span>Đang xoá toàn bộ kho và các khối dữ liệu khỏi server &amp; MinIO…');
+        setMsg('info', '<span class="spinner"></span>Đang xoá toàn bộ kho…');
 
         try {
             const res = await fetch('/api/secret', {
@@ -1366,7 +1995,7 @@
             }
             $('keyIn').value = '';
             clearActiveVaultUI();
-            setMsg('ok', 'Đã xoá vĩnh viễn toàn bộ kho khỏi server và MinIO. Key này không còn mở được nữa.');
+            setMsg('ok', 'Đã xoá vĩnh viễn toàn bộ kho.');
         } catch (err) {
             setMsg('err', esc(err.message));
         } finally {
@@ -1376,12 +2005,587 @@
     });
 
     /* ------------------------------------------------------------------ */
+    /* Chia sẻ tệp riêng lẻ — Hộp thoại chủ kho (Read-Only Share Modal)    */
+    /* ------------------------------------------------------------------ */
+
+    function setShareModalMsg(text) {
+        const el = $('shareModalMsg');
+        if (!el) return;
+        if (!text) {
+            el.hidden = true;
+            el.textContent = '';
+            return;
+        }
+        el.hidden = false;
+        el.textContent = text;
+    }
+
+    async function copyPlainText(text) {
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            ta.remove();
+        }
+    }
+
+    async function refreshFileShareList(blobId) {
+        const listEl = $('shareActiveList');
+        const countEl = $('shareListCount');
+        if (!listEl || !activeAuthKeyB64) return;
+
+        listEl.textContent = '';
+        const loading = document.createElement('div');
+        loading.className = 'share-active-empty';
+        loading.textContent = 'Đang tải danh sách liên kết…';
+        listEl.appendChild(loading);
+        if (countEl) countEl.textContent = '';
+
+        try {
+            const res = await fetch('/api/shares?blobId=' + encodeURIComponent(blobId), {
+                headers: { 'Authorization': 'Bearer ' + activeAuthKeyB64 }
+            });
+            if (!res.ok) {
+                const info = await res.json().catch(() => ({}));
+                throw new Error(info.message || 'Không tải được danh sách chia sẻ.');
+            }
+            const info = await res.json();
+            const shares = Array.isArray(info.shares) ? info.shares : [];
+
+            // Kiểm tra modal vẫn đang mở cho đúng tệp này
+            if (!shareModalItem || shareModalItem.blobId !== blobId) return;
+
+            listEl.textContent = '';
+            if (countEl) countEl.textContent = shares.length > 0 ? (shares.length + ' liên kết') : '';
+
+            if (shares.length === 0) {
+                const empty = document.createElement('div');
+                empty.className = 'share-active-empty';
+                empty.textContent = 'Chưa có liên kết chia sẻ nào cho tệp này.';
+                listEl.appendChild(empty);
+                return;
+            }
+
+            for (const sh of shares) {
+                const row = document.createElement('div');
+                row.className = 'share-active-row';
+                row.dataset.shareId = sh.shareId;
+
+                const left = document.createElement('div');
+                left.className = 'share-active-info';
+
+                const modePill = document.createElement('span');
+                modePill.className = 'share-mode-pill';
+                modePill.textContent = sh.mode === 'rw' ? 'Cho phép sửa' : 'Chỉ đọc';
+
+                const idCode = document.createElement('code');
+                idCode.className = 'share-id-code';
+                idCode.textContent = '#' + sh.shareId.slice(0, 10) + '…';
+
+                const meta = document.createElement('span');
+                meta.className = 'share-active-meta';
+                const expInfo = formatExpiryDisplay(sh.expiresAt);
+                meta.textContent = expInfo.text;
+                meta.title = expInfo.title;
+
+                left.appendChild(modePill);
+                left.appendChild(idCode);
+                left.appendChild(meta);
+
+                const revokeBtn = document.createElement('button');
+                revokeBtn.type = 'button';
+                revokeBtn.className = 'row-text-btn danger revoke-share-btn';
+                revokeBtn.textContent = 'Thu hồi';
+                revokeBtn.addEventListener('click', () => revokeShareById(sh.shareId, blobId));
+
+                row.appendChild(left);
+                row.appendChild(revokeBtn);
+                listEl.appendChild(row);
+            }
+        } catch (err) {
+            listEl.textContent = '';
+            const empty = document.createElement('div');
+            empty.className = 'share-active-empty';
+            empty.textContent = err.message || 'Lỗi khi tải danh sách liên kết.';
+            listEl.appendChild(empty);
+        }
+    }
+
+    function openShareModal(item) {
+        if (!activeAuthKeyB64 || busy || !item || item.type !== 'file') return;
+        closeInlineDriveAction();
+        closeNoteEditor();
+        closeExpiryPanel();
+
+        shareModalItem = item;
+        lastCreatedShareId = '';
+
+        const visual = fileVisualKind(item);
+        const badgeEl = $('shareModalIconBadge');
+        badgeEl.className = 'drive-icon ' + visual.badge;
+        badgeEl.textContent = '';
+        badgeEl.appendChild(createSvgIcon(visual.icon, 17));
+
+        const chunksLabel = item.totalChunks > 1 ? ' · ' + item.totalChunks + ' khối' : '';
+        $('shareModalTitle').textContent = 'Chia sẻ "' + item.name + '"';
+        $('shareModalMeta').textContent = (item.mime || 'application/octet-stream') + ' · ' + formatBytes(item.size) + chunksLabel;
+
+        $('shareTtlSelect').value = '0';
+        syncCustomTtlVisibility($('shareTtlSelect'), $('shareTtlCustom'));
+        $('shareResultBox').hidden = true;
+        $('shareLinkOutput').value = '';
+        setShareModalMsg('');
+
+        $('shareModal').hidden = false;
+        document.body.classList.add('modal-open');
+        refreshFileShareList(item.blobId);
+    }
+
+    async function createReadOnlyShareLink() {
+        if (!shareModalItem || !activeAuthKeyB64 || busy) return;
+        setShareModalMsg('');
+
+        const ttlChoice = readTtlPickerSeconds($('shareTtlSelect'), $('shareTtlValue'), $('shareTtlUnit'));
+        if (!ttlChoice.ok) {
+            return setShareModalMsg(ttlChoice.message);
+        }
+
+        const item = shareModalItem;
+        const btn = $('createShareLinkBtn');
+        btn.disabled = true;
+        btn.textContent = 'Đang tạo liên kết…';
+
+        try {
+            const shareKey = ZKCrypto.randomKey();
+            const sealed = await ZKCrypto.encryptShareManifest({
+                mode: 'ro',
+                nodeId: item.id,
+                name: item.name,
+                mime: item.mime,
+                size: item.size,
+                blobId: item.blobId,
+                fileKey: item.fileKey,
+                noncePrefix: item.noncePrefix,
+                chunkSize: item.chunkSize,
+                totalChunks: item.totalChunks,
+                updatedAt: Date.now()
+            }, shareKey);
+
+            const res = await fetch('/api/share', {
+                method: 'POST',
+                headers: {
+                    'Authorization': 'Bearer ' + activeAuthKeyB64,
+                    'Content-Type': 'application/octet-stream',
+                    'X-ZKV-Share-Id': sealed.shareId,
+                    'X-ZKV-Blob-Id': item.blobId,
+                    'X-ZKV-Share-Mode': 'ro',
+                    'X-ZKV-TTL': String(ttlChoice.ttlSeconds)
+                },
+                body: sealed.container
+            });
+
+            if (!res.ok) {
+                const info = await res.json().catch(() => ({}));
+                throw new Error(info.message || ('Không tạo được liên kết chia sẻ (HTTP ' + res.status + ').'));
+            }
+
+            const shareUrl = window.location.origin + '/#s=' + sealed.shareKeyB64;
+            lastCreatedShareId = sealed.shareId;
+            $('shareLinkOutput').value = shareUrl;
+            $('openShareLinkBtn').href = shareUrl;
+            $('shareResultBox').hidden = false;
+            $('copyShareLinkBtn').textContent = 'Copy link';
+            await refreshFileShareList(item.blobId);
+        } catch (err) {
+            setShareModalMsg(err.message || 'Tạo liên kết chia sẻ thất bại.');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = 'Tạo liên kết chỉ đọc';
+        }
+    }
+
+    async function revokeShareById(shareId, blobId) {
+        if (!activeAuthKeyB64) return;
+        setShareModalMsg('');
+        try {
+            const res = await fetch('/api/share?shareId=' + encodeURIComponent(shareId), {
+                method: 'DELETE',
+                headers: { 'Authorization': 'Bearer ' + activeAuthKeyB64 }
+            });
+            if (!res.ok) {
+                const info = await res.json().catch(() => ({}));
+                throw new Error(info.message || ('Thu hồi liên kết thất bại (HTTP ' + res.status + ').'));
+            }
+            if (shareId === lastCreatedShareId) {
+                lastCreatedShareId = '';
+                $('shareResultBox').hidden = true;
+                $('shareLinkOutput').value = '';
+            }
+            await refreshFileShareList(blobId);
+        } catch (err) {
+            setShareModalMsg(err.message || 'Thu hồi liên kết thất bại.');
+        }
+    }
+
+    $('shareTtlSelect').addEventListener('change', () => {
+        syncCustomTtlVisibility($('shareTtlSelect'), $('shareTtlCustom'));
+        if ($('shareTtlSelect').value === 'custom') $('shareTtlValue').focus();
+    });
+    $('createShareLinkBtn').addEventListener('click', createReadOnlyShareLink);
+    $('shareModalCloseBtn').addEventListener('click', closeShareModal);
+    $('shareModalBackdrop').addEventListener('click', closeShareModal);
+    $('copyShareLinkBtn').addEventListener('click', async () => {
+        const link = $('shareLinkOutput').value;
+        if (!link) return;
+        await copyPlainText(link);
+        $('copyShareLinkBtn').textContent = 'Đã copy';
+        setTimeout(() => { $('copyShareLinkBtn').textContent = 'Copy link'; }, 1600);
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && $('shareModal') && !$('shareModal').hidden) {
+            e.preventDefault();
+            closeShareModal();
+        }
+    });
+
+    /* ------------------------------------------------------------------ */
+    /* Trang xem tệp chia sẻ cho người nhận (#s=<43-char-Base64URL>)       */
+    /* ------------------------------------------------------------------ */
+
+    function parseShareKeyFromHash() {
+        const m = /^#s=(.+)$/.exec(window.location.hash || '');
+        return m ? decodeURIComponent(m[1]).trim() : null;
+    }
+
+    function revokeShareViewResources() {
+        const img = $('shareViewImg');
+        if (img) {
+            img.onload = null;
+            img.onerror = null;
+            img.removeAttribute('src');
+        }
+        const frame = $('shareViewPdfFrame');
+        if (frame && frame.getAttribute('src')) {
+            frame.src = 'about:blank';
+            frame.removeAttribute('src');
+        }
+        if (shareViewBlobUrl) {
+            URL.revokeObjectURL(shareViewBlobUrl);
+            shareViewBlobUrl = null;
+        }
+        shareViewBlob = null;
+        shareViewTextContent = '';
+    }
+
+    function closeSharedView() {
+        shareViewSeq++;
+        revokeShareViewResources();
+        shareViewAuthKeyB64 = '';
+        shareViewMeta = null;
+        shareViewImgZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+        shareViewImgRotation = 0;
+        if ($('shareStage')) $('shareStage').hidden = true;
+    }
+
+    function applyShareImgTransform() {
+        const img = $('shareViewImg');
+        if (!img) return;
+        const mode = PREVIEW_ZOOM_MODES[shareViewImgZoomIndex] || 'fit';
+        img.className = 'preview-image preview-zoom-' + mode + ' preview-rot-' + shareViewImgRotation;
+        $('shareImgZoomResetBtn').textContent = PREVIEW_ZOOM_LABELS[mode] || 'Vừa khung';
+        $('shareImgZoomOutBtn').disabled = shareViewImgZoomIndex <= 0;
+        $('shareImgZoomInBtn').disabled = shareViewImgZoomIndex >= PREVIEW_ZOOM_MODES.length - 1;
+    }
+
+    function showShareViewError(message) {
+        $('shareViewLoading').hidden = true;
+        $('shareViewTextWrap').hidden = true;
+        $('shareViewImageWrap').hidden = true;
+        $('shareViewPdfFrame').hidden = true;
+        $('shareViewBinaryWrap').hidden = true;
+        $('shareViewImgControls').hidden = true;
+        $('shareViewCopyTextBtn').hidden = true;
+        $('shareViewErrorText').textContent = message;
+        $('shareViewError').hidden = false;
+    }
+
+    async function fetchDecryptedShareBlob(onProgress) {
+        if (shareViewBlob) return shareViewBlob;
+        if (!shareViewMeta || !shareViewAuthKeyB64) {
+            throw new Error('Không có thông tin tệp chia sẻ.');
+        }
+        return downloadChunkedFileToBlob(
+            shareViewMeta,
+            shareViewAuthKeyB64,
+            onProgress,
+            (index) => '/api/share/chunk?index=' + index
+        );
+    }
+
+    async function downloadActiveShareFile() {
+        if (!shareViewMeta || !shareViewAuthKeyB64) return;
+        if (shareViewBlob) {
+            triggerBrowserDownload(shareViewBlob, shareViewMeta.name);
+            return;
+        }
+
+        const btn = $('shareViewDownloadBtn');
+        const binBtn = $('shareViewBinaryDownloadBtn');
+        btn.disabled = true;
+        if (binBtn) binBtn.disabled = true;
+        $('shareViewBinaryWrap').hidden = true;
+        $('shareViewError').hidden = true;
+        $('shareViewLoadingText').textContent = 'Đang tải & giải mã "' + shareViewMeta.name + '"…';
+        $('shareViewProgress').hidden = false;
+        $('shareViewProgress').value = 0;
+        $('shareViewLoading').hidden = false;
+
+        try {
+            const blob = await fetchDecryptedShareBlob((done, total, bytesDone, bytesTotal) => {
+                const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                $('shareViewProgress').value = Math.max(0, Math.min(100, pct));
+                $('shareViewLoadingText').textContent =
+                    'Đang giải mã khối ' + done + '/' + total + ' (' + pct + '% · ' +
+                    formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…';
+            });
+            shareViewBlob = blob;
+            triggerBrowserDownload(blob, shareViewMeta.name);
+            $('shareViewLoading').hidden = true;
+            $('shareViewBinaryDesc').textContent = 'Đã giải mã và xác thực toàn vẹn "' + shareViewMeta.name + '" (' + shareViewMeta.totalChunks + ' khối).';
+            $('shareViewBinaryWrap').hidden = false;
+        } catch (err) {
+            showShareViewError(err.message || 'Không thể tải hoặc giải mã tệp chia sẻ.');
+        } finally {
+            btn.disabled = false;
+            if (binBtn) binBtn.disabled = false;
+        }
+    }
+
+    async function openSharedLinkFromHash(shareKeyB64) {
+        const reqId = ++shareViewSeq;
+        clearActiveVaultUI();
+        revokeShareViewResources();
+
+        $('accessPanel').hidden = true;
+        $('driveWorkspace').hidden = true;
+        $('shareStage').hidden = false;
+
+        $('shareViewTitle').textContent = 'Đang mở liên kết chia sẻ…';
+        $('shareViewMeta').textContent = '';
+        $('shareViewExpiryNote').textContent = '';
+        $('shareViewModeBadge').textContent = 'Chỉ đọc';
+        $('shareViewDownloadBtn').disabled = true;
+        $('shareViewCopyTextBtn').hidden = true;
+        $('shareViewImgControls').hidden = true;
+        $('shareViewTextWrap').hidden = true;
+        $('shareViewImageWrap').hidden = true;
+        $('shareViewPdfFrame').hidden = true;
+        $('shareViewBinaryWrap').hidden = true;
+        $('shareViewError').hidden = true;
+        $('shareViewProgress').hidden = true;
+        $('shareViewLoadingText').textContent = 'Đang tải & giải mã thông tin tệp được chia sẻ…';
+        $('shareViewLoading').hidden = false;
+
+        try {
+            const derived = await ZKCrypto.deriveShareKeys(shareKeyB64);
+            const res = await fetch('/api/share', {
+                headers: { 'Authorization': 'Bearer ' + derived.authKeyB64 }
+            });
+            if (reqId !== shareViewSeq) return;
+
+            if (!res.ok) {
+                const info = await res.json().catch(() => ({}));
+                throw new Error(info.message || 'Liên kết chia sẻ không tồn tại, đã hết hạn hoặc bị thu hồi.');
+            }
+
+            const modeHeader = (res.headers.get('X-ZKV-Share-Mode') || 'ro').toLowerCase();
+            const expHeader = Number(res.headers.get('X-ZKV-Share-Expires') || '0');
+            const container = new Uint8Array(await res.arrayBuffer());
+            if (reqId !== shareViewSeq) return;
+
+            const meta = await ZKCrypto.decryptShareManifest(container, shareKeyB64);
+            if (reqId !== shareViewSeq) return;
+
+            shareViewAuthKeyB64 = derived.authKeyB64;
+            shareViewMeta = { ...meta, type: 'file' };
+
+            const visual = fileVisualKind(shareViewMeta);
+            const badgeEl = $('shareViewIconBadge');
+            badgeEl.className = 'drive-icon ' + visual.badge;
+            badgeEl.textContent = '';
+            badgeEl.appendChild(createSvgIcon(visual.icon, 17));
+
+            const chunksLabel = meta.totalChunks > 1 ? ' · ' + meta.totalChunks + ' khối' : '';
+            $('shareViewTitle').textContent = meta.name;
+            $('shareViewMeta').textContent = (meta.mime || 'application/octet-stream') + ' · ' + formatBytes(meta.size) + chunksLabel;
+            $('shareViewModeBadge').textContent = modeHeader === 'rw' ? 'Cho phép sửa' : 'Chỉ đọc';
+            const expInfo = formatExpiryDisplay(expHeader);
+            $('shareViewExpiryNote').textContent = expInfo.text;
+            $('shareViewExpiryNote').title = expInfo.title;
+            $('shareViewDownloadBtn').disabled = false;
+
+            const previewKind = getPreviewKind(shareViewMeta);
+            const isText = isEditableTextFile(shareViewMeta);
+
+            // Tệp nhị phân hoặc quá lớn -> không tự động tải toàn bộ, để người nhận chủ động bấm Tải
+            if (!isText && !previewKind) {
+                $('shareViewLoading').hidden = true;
+                $('shareViewBinaryDesc').textContent =
+                    'Tệp "' + meta.name + '" (' + formatBytes(meta.size) + chunksLabel +
+                    ') sẵn sàng giải mã trực tiếp trên trình duyệt của bạn.';
+                $('shareViewBinaryWrap').hidden = false;
+                return;
+            }
+
+            // Văn bản / Ảnh / PDF -> giải mã ngay và hiển thị xem trước an toàn
+            $('shareViewLoadingText').textContent = 'Đang giải mã nội dung "' + meta.name + '"…';
+            $('shareViewProgress').hidden = meta.totalChunks <= 1;
+            $('shareViewProgress').value = 0;
+
+            const rawBlob = await fetchDecryptedShareBlob((done, total, bytesDone, bytesTotal) => {
+                if (reqId !== shareViewSeq) return;
+                const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                $('shareViewProgress').hidden = false;
+                $('shareViewProgress').value = Math.max(0, Math.min(100, pct));
+                $('shareViewLoadingText').textContent =
+                    'Đang giải mã khối ' + done + '/' + total + ' (' + pct + '% · ' +
+                    formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…';
+            });
+            if (reqId !== shareViewSeq) return;
+
+            shareViewBlob = rawBlob;
+
+            if (isText) {
+                const text = await rawBlob.text();
+                if (reqId !== shareViewSeq) return;
+                shareViewTextContent = text;
+                $('shareViewText').textContent = text;
+                $('shareViewLoading').hidden = true;
+                $('shareViewTextWrap').hidden = false;
+                $('shareViewCopyTextBtn').hidden = false;
+                return;
+            }
+
+            const headBytes = new Uint8Array(await rawBlob.slice(0, 1024).arrayBuffer());
+            if (reqId !== shareViewSeq) return;
+
+            const verifiedMime = verifyDecryptedPreviewMime(headBytes, previewKind, meta.mime, meta.name);
+            if (!verifiedMime) {
+                const kindLabel = previewKind === 'pdf' ? 'PDF (%PDF-)' : 'ảnh hợp lệ';
+                showShareViewError(
+                    'Nội dung sau giải mã không khớp chữ ký định dạng ' + kindLabel +
+                    '. Đã chặn hiển thị trực tiếp để đảm bảo an toàn — bạn vẫn có thể bấm Tải tệp về máy.'
+                );
+                return;
+            }
+
+            const safeBlob = new Blob([rawBlob], { type: verifiedMime });
+            shareViewBlob = safeBlob;
+            const url = URL.createObjectURL(safeBlob);
+            shareViewBlobUrl = url;
+
+            if (previewKind === 'image') {
+                shareViewImgZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+                shareViewImgRotation = 0;
+                applyShareImgTransform();
+                const img = $('shareViewImg');
+                img.alt = meta.name;
+                img.onload = () => {
+                    if (reqId !== shareViewSeq) return;
+                    $('shareViewLoading').hidden = true;
+                    $('shareViewImageWrap').hidden = false;
+                    $('shareViewImgControls').hidden = false;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        $('shareViewMeta').textContent =
+                            verifiedMime + ' · ' + img.naturalWidth + ' × ' + img.naturalHeight + ' px · ' +
+                            formatBytes(meta.size) + chunksLabel;
+                    }
+                };
+                img.onerror = () => {
+                    if (reqId !== shareViewSeq) return;
+                    showShareViewError('Trình duyệt không thể hiển thị ảnh này — hãy bấm Tải tệp về máy.');
+                };
+                img.src = url;
+                return;
+            }
+
+            // PDF
+            $('shareViewMeta').textContent = verifiedMime + ' · ' + formatBytes(meta.size) + chunksLabel;
+            $('shareViewLoading').hidden = true;
+            const frame = $('shareViewPdfFrame');
+            frame.hidden = false;
+            frame.src = url;
+        } catch (err) {
+            if (reqId !== shareViewSeq) return;
+            $('shareViewTitle').textContent = 'Không thể mở liên kết chia sẻ';
+            showShareViewError(err.message || 'Liên kết chia sẻ không hợp lệ hoặc đã hết hạn.');
+        }
+    }
+
+    $('shareViewDownloadBtn').addEventListener('click', downloadActiveShareFile);
+    $('shareViewBinaryDownloadBtn').addEventListener('click', downloadActiveShareFile);
+    $('shareViewCopyTextBtn').addEventListener('click', async () => {
+        if (!shareViewTextContent) return;
+        await copyPlainText(shareViewTextContent);
+        $('shareViewCopyTextBtn').textContent = 'Đã copy';
+        setTimeout(() => { $('shareViewCopyTextBtn').textContent = 'Copy nội dung'; }, 1600);
+    });
+    $('shareImgZoomOutBtn').addEventListener('click', () => {
+        if (shareViewImgZoomIndex > 0) {
+            shareViewImgZoomIndex--;
+            applyShareImgTransform();
+        }
+    });
+    $('shareImgZoomInBtn').addEventListener('click', () => {
+        if (shareViewImgZoomIndex < PREVIEW_ZOOM_MODES.length - 1) {
+            shareViewImgZoomIndex++;
+            applyShareImgTransform();
+        }
+    });
+    $('shareImgZoomResetBtn').addEventListener('click', () => {
+        shareViewImgZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
+        shareViewImgRotation = 0;
+        applyShareImgTransform();
+    });
+    $('shareImgRotateBtn').addEventListener('click', () => {
+        shareViewImgRotation = (shareViewImgRotation + 90) % 360;
+        applyShareImgTransform();
+    });
+    $('shareGoHomeBtn').addEventListener('click', () => {
+        closeSharedView();
+        history.replaceState(null, '', '/');
+        $('accessPanel').hidden = false;
+    });
+
+    window.addEventListener('hashchange', () => {
+        const shareKey = parseShareKeyFromHash();
+        if (shareKey) {
+            openSharedLinkFromHash(shareKey);
+        } else if ($('shareStage') && !$('shareStage').hidden) {
+            closeSharedView();
+            $('accessPanel').hidden = false;
+        }
+    });
+
+    window.addEventListener('pagehide', revokeShareViewResources);
+
+    /* ------------------------------------------------------------------ */
     /* Khởi động                                                           */
     /* ------------------------------------------------------------------ */
 
     if (!window.ZKCrypto || !window.ZKKeycode) {
         setMsg('err', 'Không tải được thư viện mã hoá. Hãy mở qua http://localhost.');
     } else {
+        const initialShareKey = parseShareKeyFromHash();
+        if (initialShareKey) {
+            openSharedLinkFromHash(initialShareKey);
+        }
+
         fetch('/api/health')
             .then((r) => (r.ok ? r.json() : null))
             .then((info) => {
@@ -1391,6 +2595,12 @@
                 }
                 if (Number.isFinite(info.maxVaultBytes) && info.maxVaultBytes > 0) {
                     maxVaultBytes = info.maxVaultBytes;
+                }
+                if (Number.isFinite(info.minTtlSeconds) && info.minTtlSeconds > 0) {
+                    minTtlSeconds = info.minTtlSeconds;
+                }
+                if (Number.isFinite(info.maxTtlSeconds) && info.maxTtlSeconds > 0) {
+                    maxTtlSeconds = info.maxTtlSeconds;
                 }
             })
             .catch(() => {});

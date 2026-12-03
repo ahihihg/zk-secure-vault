@@ -35,7 +35,27 @@
                 <div class="access-shell">
                     <div class="access-pane">
                         <h2>Khởi tạo kho mới</h2>
-                        <p class="pane-desc">Sinh khoá gốc 256-bit trực tiếp trong trình duyệt để bắt đầu tạo thư mục và lưu tệp mã hoá.</p>
+                        <div class="ttl-picker">
+                            <label class="field-label" for="createTtlSelect">Thời gian tự huỷ kho</label>
+                            <div class="ttl-controls">
+                                <select id="createTtlSelect" class="select-input ttl-select">
+                                    <option value="0" selected>Không tự huỷ</option>
+                                    <option value="3600">Sau 1 giờ</option>
+                                    <option value="86400">Sau 24 giờ</option>
+                                    <option value="604800">Sau 7 ngày</option>
+                                    <option value="2592000">Sau 30 ngày</option>
+                                    <option value="custom">Tuỳ chỉnh…</option>
+                                </select>
+                                <div class="ttl-custom" id="createTtlCustom" hidden>
+                                    <input type="number" id="createTtlValue" class="text-input ttl-num-input" min="1" max="3650" value="12" aria-label="Số lượng thời gian tự huỷ">
+                                    <select id="createTtlUnit" class="select-input ttl-unit-select" aria-label="Đơn vị thời gian tự huỷ">
+                                        <option value="60">phút</option>
+                                        <option value="3600" selected>giờ</option>
+                                        <option value="86400">ngày</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
                         <div class="pane-actions">
                             <button class="btn btn-primary" id="createVaultBtn" type="button">
                                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -61,7 +81,7 @@
                         <label class="field-label" for="keyIn">Chìa khoá kho (ZKV1)</label>
                         <input type="text" id="keyIn" class="key-input" spellcheck="false" autocomplete="off"
                             autocapitalize="off" autocorrect="off" placeholder="Dán key ZKV1-… để mở kho tự động">
-                        <p class="hint">Phân biệt chữ hoa và chữ thường. Dán nguyên văn để giải mã cây thư mục ngay trên máy bạn.</p>
+                        <p class="hint">Phân biệt chữ hoa và chữ thường.</p>
                     </div>
                 </div>
 
@@ -71,10 +91,6 @@
                         <progress class="progress" id="mainProgress" value="0" max="100" hidden></progress>
                     </div>
                 </div>
-
-                <footer class="landing-footer">
-                    HKDF-SHA256 + AES-256-GCM STREAM AEAD chạy trong trình duyệt · cây thư mục và tên tệp mã hoá kín · MinIO S3 chỉ lưu khối phẳng 4 MB
-                </footer>
             </div>
         </section>
 
@@ -148,7 +164,10 @@
                 <div class="rail-footer">
                     <div class="rail-meta">
                         <div class="drive-stats" id="driveStats">0 thư mục · 0 tệp · 0 byte · v1</div>
-                        <div class="expiry-badge" id="driveExpiry"></div>
+                        <div class="expiry-row">
+                            <div class="expiry-badge" id="driveExpiry">Không tự huỷ</div>
+                            <button class="btn-key-quiet expiry-edit-btn" id="editExpiryBtn" type="button" title="Cấu hình thời gian tự huỷ của kho">Cấu hình</button>
+                        </div>
                     </div>
                     <button class="rail-danger-btn" id="delVaultBtn" type="button">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -215,6 +234,29 @@
                         <button class="btn btn-ghost btn-sm" id="driveActionCancel" type="button">Huỷ</button>
                     </div>
 
+                    <!-- Thanh cấu hình thời gian tự huỷ kho -->
+                    <div class="inline-action expiry-panel" id="expiryConfigPanel" hidden>
+                        <span class="inline-label">Tự huỷ kho:</span>
+                        <select id="vaultTtlSelect" class="select-input ttl-select" aria-label="Chọn thời gian tự huỷ kho">
+                            <option value="0">Không tự huỷ</option>
+                            <option value="3600">Sau 1 giờ</option>
+                            <option value="86400">Sau 24 giờ</option>
+                            <option value="604800">Sau 7 ngày</option>
+                            <option value="2592000">Sau 30 ngày</option>
+                            <option value="custom">Tuỳ chỉnh…</option>
+                        </select>
+                        <div class="ttl-custom" id="vaultTtlCustom" hidden>
+                            <input type="number" id="vaultTtlValue" class="text-input ttl-num-input" min="1" max="3650" value="12" aria-label="Số lượng thời gian tự huỷ">
+                            <select id="vaultTtlUnit" class="select-input ttl-unit-select" aria-label="Đơn vị thời gian tự huỷ">
+                                <option value="60">phút</option>
+                                <option value="3600" selected>giờ</option>
+                                <option value="86400">ngày</option>
+                            </select>
+                        </div>
+                        <button class="btn btn-primary btn-sm" id="expirySaveBtn" type="button">Lưu cấu hình</button>
+                        <button class="btn btn-ghost btn-sm" id="expiryCancelBtn" type="button">Huỷ</button>
+                    </div>
+
                     <!-- Trình tạo / xem / sửa tệp văn bản (.txt) ngay trong kho -->
                     <div class="note-editor" id="noteEditorPanel" hidden>
                         <div class="note-editor-head">
@@ -225,9 +267,9 @@
                         <textarea id="noteContentInput" rows="7" spellcheck="false"
                             placeholder="Nhập nội dung tệp văn bản tại đây…"></textarea>
                         <div class="row">
-                            <span class="hint" id="noteEditorHint">Tệp sẽ được mã hoá bằng khoá riêng và lưu vào thư mục hiện tại.</span>
+                            <span class="hint" id="noteEditorHint"></span>
                             <button class="btn btn-ghost btn-sm" id="noteCancelBtn" type="button">Đóng</button>
-                            <button class="btn btn-primary btn-sm" id="noteSaveBtn" type="button">Mã hoá &amp; lưu tệp</button>
+                            <button class="btn btn-primary btn-sm" id="noteSaveBtn" type="button">Lưu tệp</button>
                         </div>
                     </div>
 
@@ -242,12 +284,271 @@
                     </div>
 
                     <footer class="workspace-footer">
-                        <span>Kéo thả tệp trực tiếp vào danh sách để mã hoá và tải lên</span>
-                        <span>AES-256-GCM STREAM AEAD · MinIO S3 4 MB</span>
+                        <span>Kéo thả tệp vào danh sách để tải lên</span>
                     </footer>
                 </main>
             </div>
         </section>
+
+        <!-- ================= MÀN HÌNH XEM TỆP CHIA SẺ (#s=...) ================= -->
+        <section class="share-stage" id="shareStage" hidden>
+            <div class="share-wrap">
+                <header class="share-topbar">
+                    <div class="brand-inline">
+                        <svg class="brand-glyph" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="4" y="11" width="16" height="10" rx="2"/>
+                            <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+                        </svg>
+                        <span class="rail-title">ZK-Vault</span>
+                        <span class="share-mode-pill" id="shareViewModeBadge">Chỉ đọc</span>
+                    </div>
+                    <div class="topbar-controls">
+                        <button class="btn-icon-quiet theme-toggle-btn" id="themeToggleShare" type="button" title="Chuyển chế độ Sáng / Tối" aria-label="Chuyển chế độ Sáng hoặc Tối">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                            </svg>
+                        </button>
+                        <button class="btn btn-ghost btn-sm" id="shareGoHomeBtn" type="button">Về trang chủ</button>
+                    </div>
+                </header>
+
+                <div class="share-card">
+                    <div class="share-card-head">
+                        <div class="preview-file-info">
+                            <span class="drive-icon is-file" id="shareViewIconBadge" aria-hidden="true"></span>
+                            <div class="preview-title-wrap">
+                                <h2 class="preview-title" id="shareViewTitle">Đang mở liên kết chia sẻ…</h2>
+                                <div class="preview-meta" id="shareViewMeta"></div>
+                            </div>
+                        </div>
+                        <div class="share-card-actions">
+                            <div class="preview-image-controls" id="shareViewImgControls" hidden>
+                                <button class="btn-icon-quiet" id="shareImgZoomOutBtn" type="button" title="Thu nhỏ" aria-label="Thu nhỏ">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/>
+                                    </svg>
+                                </button>
+                                <button class="btn-key-quiet preview-zoom-label" id="shareImgZoomResetBtn" type="button">Vừa khung</button>
+                                <button class="btn-icon-quiet" id="shareImgZoomInBtn" type="button" title="Phóng to" aria-label="Phóng to">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/>
+                                    </svg>
+                                </button>
+                                <button class="btn-icon-quiet" id="shareImgRotateBtn" type="button" title="Xoay 90°" aria-label="Xoay ảnh 90 độ">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                                    </svg>
+                                </button>
+                            </div>
+                            <button class="btn btn-ghost btn-sm" id="shareViewCopyTextBtn" type="button" hidden>Copy nội dung</button>
+                            <button class="btn btn-primary btn-sm" id="shareViewDownloadBtn" type="button" disabled>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                    <polyline points="7 10 12 15 17 10"/>
+                                    <line x1="12" y1="15" x2="12" y2="3"/>
+                                </svg>
+                                Tải tệp về máy
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="share-card-body" id="shareViewBody">
+                        <div class="preview-loading" id="shareViewLoading" hidden>
+                            <span class="spinner preview-spinner"></span>
+                            <p class="preview-loading-text" id="shareViewLoadingText">Đang tải tệp được chia sẻ…</p>
+                            <progress class="progress preview-progress" id="shareViewProgress" value="0" max="100" hidden></progress>
+                        </div>
+
+                        <div class="preview-error" id="shareViewError" hidden>
+                            <p class="preview-error-text" id="shareViewErrorText"></p>
+                        </div>
+
+                        <div class="share-text-wrap" id="shareViewTextWrap" hidden>
+                            <pre class="share-text-view" id="shareViewText"></pre>
+                        </div>
+
+                        <div class="preview-image-viewport share-image-viewport" id="shareViewImageWrap" hidden>
+                            <img class="preview-image preview-zoom-fit preview-rot-0" id="shareViewImg" alt="">
+                        </div>
+
+                        <iframe class="preview-pdf-frame share-pdf-frame" id="shareViewPdfFrame" title="Xem trước PDF được chia sẻ" hidden></iframe>
+
+                        <div class="share-binary-wrap" id="shareViewBinaryWrap" hidden>
+                            <p class="share-binary-desc" id="shareViewBinaryDesc">Bấm nút bên dưới để tải tệp về máy.</p>
+                            <button class="btn btn-primary" id="shareViewBinaryDownloadBtn" type="button">Tải tệp về máy</button>
+                        </div>
+                    </div>
+
+                    <footer class="preview-footer">
+                        <span class="preview-shortcuts" id="shareViewExpiryNote"></span>
+                    </footer>
+                </div>
+            </div>
+        </section>
+
+        <!-- ================= HỘP THOẠI TẠO & QUẢN LÝ CHIA SẺ TỆP ================= -->
+        <div class="preview-modal" id="shareModal" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" hidden>
+            <div class="preview-backdrop" id="shareModalBackdrop"></div>
+            <div class="share-dialog">
+                <header class="preview-header">
+                    <div class="preview-file-info">
+                        <span class="drive-icon is-file" id="shareModalIconBadge" aria-hidden="true"></span>
+                        <div class="preview-title-wrap">
+                            <h2 class="preview-title" id="shareModalTitle">Chia sẻ tệp</h2>
+                            <div class="preview-meta" id="shareModalMeta"></div>
+                        </div>
+                    </div>
+                    <button class="btn-icon-quiet preview-close-btn" id="shareModalCloseBtn" type="button" title="Đóng (Esc)" aria-label="Đóng hộp thoại chia sẻ">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18"/>
+                            <line x1="6" y1="6" x2="18" y2="18"/>
+                        </svg>
+                    </button>
+                </header>
+
+                <div class="share-dialog-body">
+                    <div class="share-section">
+                        <div class="share-create-row">
+                            <div class="ttl-controls">
+                                <label class="inline-label" for="shareTtlSelect">Hạn liên kết:</label>
+                                <select id="shareTtlSelect" class="select-input ttl-select">
+                                    <option value="0" selected>Không tự huỷ</option>
+                                    <option value="3600">Sau 1 giờ</option>
+                                    <option value="86400">Sau 24 giờ</option>
+                                    <option value="604800">Sau 7 ngày</option>
+                                    <option value="2592000">Sau 30 ngày</option>
+                                    <option value="custom">Tuỳ chỉnh…</option>
+                                </select>
+                                <div class="ttl-custom" id="shareTtlCustom" hidden>
+                                    <input type="number" id="shareTtlValue" class="text-input ttl-num-input" min="1" max="3650" value="12" aria-label="Số lượng thời gian liên kết">
+                                    <select id="shareTtlUnit" class="select-input ttl-unit-select" aria-label="Đơn vị thời gian liên kết">
+                                        <option value="60">phút</option>
+                                        <option value="3600" selected>giờ</option>
+                                        <option value="86400">ngày</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <button class="btn btn-primary btn-sm" id="createShareLinkBtn" type="button">Tạo liên kết chỉ đọc</button>
+                        </div>
+
+                        <p class="msg err" id="shareModalMsg" hidden></p>
+
+                        <div class="share-result-box" id="shareResultBox" hidden>
+                            <label class="field-label" for="shareLinkOutput">Liên kết chia sẻ:</label>
+                            <div class="share-link-row">
+                                <input type="text" id="shareLinkOutput" class="key-input share-link-input" readonly>
+                                <button class="btn btn-primary btn-sm" id="copyShareLinkBtn" type="button">Copy link</button>
+                                <a class="btn btn-ghost btn-sm" id="openShareLinkBtn" href="#" target="_blank" rel="noopener noreferrer">Mở thử</a>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="share-section share-list-section">
+                        <div class="share-list-head">
+                            <span class="inline-label">Liên kết đang hoạt động của tệp này</span>
+                            <span class="hint" id="shareListCount"></span>
+                        </div>
+                        <div class="share-active-list" id="shareActiveList"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ================= TRÌNH XEM TRƯỚC AN TOÀN (ẢNH & PDF) ================= -->
+        <div class="preview-modal" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewTitle" hidden>
+            <div class="preview-backdrop" id="previewBackdrop"></div>
+            <div class="preview-dialog">
+                <header class="preview-header">
+                    <div class="preview-file-info">
+                        <span class="drive-icon is-file" id="previewIconBadge" aria-hidden="true"></span>
+                        <div class="preview-title-wrap">
+                            <h2 class="preview-title" id="previewTitle">Xem trước</h2>
+                            <div class="preview-meta" id="previewMeta"></div>
+                        </div>
+                    </div>
+
+                    <div class="preview-toolbar">
+                        <div class="preview-nav-group" id="previewNavGroup" hidden>
+                            <button class="btn-icon-quiet" id="previewPrevBtn" type="button" title="Tệp trước (←)" aria-label="Tệp trước">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="15 18 9 12 15 6"/>
+                                </svg>
+                            </button>
+                            <span class="preview-counter" id="previewCounter">1 / 1</span>
+                            <button class="btn-icon-quiet" id="previewNextBtn" type="button" title="Tệp tiếp theo (→)" aria-label="Tệp tiếp theo">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="9 18 15 12 9 6"/>
+                                </svg>
+                            </button>
+                        </div>
+
+                        <div class="preview-image-controls" id="previewImageControls" hidden>
+                            <button class="btn-icon-quiet" id="previewZoomOutBtn" type="button" title="Thu nhỏ (-)" aria-label="Thu nhỏ">
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <circle cx="11" cy="11" r="8"/>
+                                    <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                                    <line x1="8" y1="11" x2="14" y2="11"/>
+                                </svg>
+                            </button>
+                            <button class="btn-key-quiet preview-zoom-label" id="previewZoomResetBtn" type="button" title="Đặt lại vừa khung (0)">Vừa khung</button>
+                            <button class="btn-icon-quiet" id="previewZoomInBtn" type="button" title="Phóng to (+)" aria-label="Phóng to">
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <circle cx="11" cy="11" r="8"/>
+                                    <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                                    <line x1="11" y1="8" x2="11" y2="14"/>
+                                    <line x1="8" y1="11" x2="14" y2="11"/>
+                                </svg>
+                            </button>
+                            <button class="btn-icon-quiet" id="previewRotateBtn" type="button" title="Xoay 90° (R)" aria-label="Xoay ảnh 90 độ">
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="23 4 23 10 17 10"/>
+                                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                                </svg>
+                            </button>
+                        </div>
+
+                        <button class="btn btn-primary btn-sm" id="previewDownloadBtn" type="button" disabled>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                <polyline points="7 10 12 15 17 10"/>
+                                <line x1="12" y1="15" x2="12" y2="3"/>
+                            </svg>
+                            Tải về
+                        </button>
+
+                        <button class="btn-icon-quiet preview-close-btn" id="previewCloseBtn" type="button" title="Đóng xem trước (Esc)" aria-label="Đóng xem trước">
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <line x1="18" y1="6" x2="6" y2="18"/>
+                                <line x1="6" y1="6" x2="18" y2="18"/>
+                            </svg>
+                        </button>
+                    </div>
+                </header>
+
+                <div class="preview-stage" id="previewStage">
+                    <div class="preview-loading" id="previewLoading" hidden>
+                        <span class="spinner preview-spinner"></span>
+                        <p class="preview-loading-text" id="previewLoadingText">Đang tải tệp…</p>
+                        <progress class="progress preview-progress" id="previewProgress" value="0" max="100" hidden></progress>
+                    </div>
+
+                    <div class="preview-error" id="previewError" hidden>
+                        <p class="preview-error-text" id="previewErrorText"></p>
+                        <button class="btn btn-ghost btn-sm" id="previewFallbackDownloadBtn" type="button" hidden>Vẫn tải tệp gốc về máy</button>
+                    </div>
+
+                    <div class="preview-image-viewport" id="previewImageViewport" hidden>
+                        <img class="preview-image preview-zoom-fit preview-rot-0" id="previewImg" alt="">
+                    </div>
+
+                    <iframe class="preview-pdf-frame" id="previewPdfFrame" title="Trình xem trước PDF an toàn" hidden></iframe>
+                </div>
+
+                <footer class="preview-footer">
+                    <span class="preview-shortcuts" id="previewShortcuts">Esc đóng · ← → chuyển tệp</span>
+                </footer>
+            </div>
+        </div>
 
     </div>
 

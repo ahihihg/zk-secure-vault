@@ -10,13 +10,19 @@
  * bản đồ kho đã mã hoá `<id>.zkv` (0x05) và các khối nhị phân phẳng `<id>/<blobId>/<i>.part` (0x04).
  *
  * API
- *   POST   /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids   body: Drive Manifest (0x05)
- *   GET    /api/secret         Bearer <authKey>                    trả <id>.zkv + X-ZKV-Version
- *   PUT    /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids + X-ZKV-If-Version
+ *   POST   /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids [+ X-ZKV-TTL]   body: Drive Manifest (0x05)
+ *   GET    /api/secret         Bearer <authKey>                                  trả <id>.zkv + X-ZKV-Version + X-ZKV-Expires
+ *   PUT    /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids + X-ZKV-If-Version [+ X-ZKV-TTL]
+ *   PATCH  /api/secret/expiry  Bearer <authKey> + X-ZKV-TTL (hoặc JSON { ttlSeconds })
  *   DELETE /api/secret         Bearer <authKey>
- *   PUT    /api/secret/chunk   Bearer <authKey> ?blobId=<32hex>&index=<n>  body: gói .part (0x04)
+ *   PUT    /api/secret/chunk   Bearer <authKey> ?blobId=<32hex>&index=<n>        body: gói .part (0x04)
  *   GET    /api/secret/chunk   Bearer <authKey> ?blobId=<32hex>&index=<n>
  *   GET    /api/secret/chunks  Bearer <authKey> ?blobId=<32hex>
+ *   POST   /api/share          Bearer <vaultAuthKey> + X-ZKV-Share-Id + X-ZKV-Blob-Id [+ X-ZKV-TTL]  body: gói 0x06
+ *   GET    /api/shares         Bearer <vaultAuthKey> [?blobId=<32hex>]
+ *   DELETE /api/share          Bearer <vaultAuthKey> ?shareId=<32hex>
+ *   GET    /api/share          Bearer <shareAuthKey>                             trả shares/<shareId>.zks
+ *   GET    /api/share/chunk    Bearer <shareAuthKey> ?index=<n>                  trả khối .part chỉ-đọc của tệp
  *   GET    /api/health
  */
 'use strict';
@@ -39,7 +45,10 @@ const DEFAULTS = {
     maxVaultBytes: Number(process.env.MAX_VAULT_MB || 5120) * 1024 * 1024, // 5 GB mặc định / toàn bộ kho
     maxFilesPerVault: 2000,                                         // tối đa 2.000 tệp trong cùng 1 kho
     maxChunks: 10000,                                               // tối đa 10.000 khối / tệp
-    ttlSeconds: 7 * 24 * 3600,                                      // 7 ngày
+    ttlSeconds: 0,                                                  // 0 = mặc định không tự huỷ (người dùng tự cấu hình)
+    orphanChunkTtlSeconds: 24 * 3600,                               // 24 giờ cho khối tải dở chưa gắn vào bản đồ kho
+    minTtlSeconds: 60,                                              // tối thiểu 1 phút khi bật hẹn giờ tự huỷ
+    maxTtlSeconds: 3650 * 86400,                                    // tối đa 10 năm khi bật hẹn giờ tự huỷ
     rateWindowMs: 60 * 1000,
     rateMaxPost: 30,
     rateMaxGet: 120,
@@ -52,7 +61,8 @@ const SECURITY_HEADERS = {
         "default-src 'self'",
         "script-src 'self'",
         "style-src 'self'",
-        "img-src 'self' data:",
+        "img-src 'self' data: blob:",
+        "frame-src 'self' blob:",
         "connect-src 'self'",
         "object-src 'none'",
         "base-uri 'none'",
@@ -74,11 +84,15 @@ const MIME = {
     '.woff2': 'font/woff2'
 };
 
-const MIN_CONTAINER_BYTES = 1 + 12 + 16; // version (0x05) + IV (12B) + GCM tag (16B)
+const MIN_CONTAINER_BYTES = 1 + 12 + 16; // version (0x05/0x06) + IV (12B) + GCM tag (16B)
 const MIN_CHUNK_PART_BYTES = 1 + 16;     // version (0x04) + GCM tag (16B)
+const MAX_SHARE_MANIFEST_BYTES = 64 * 1024;
+const MAX_SHARES_PER_VAULT = 200;
 const VERSION_CHUNK_PART = 0x04;
 const VERSION_DRIVE = 0x05;
+const VERSION_SHARE = 0x06;
 const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+const ALLOWED_SHARE_MODES = new Set(['ro']);
 
 /* ------------------------------------------------------------------ */
 
@@ -86,6 +100,9 @@ function createServer(options = {}) {
     const cfg = { ...DEFAULTS, ...options };
     if (options.maxVaultBytes == null && cfg.maxVaultBytes < cfg.maxTotalBytes) {
         cfg.maxVaultBytes = cfg.maxTotalBytes;
+    }
+    if (options.orphanChunkTtlSeconds == null && typeof options.ttlSeconds === 'number' && options.ttlSeconds > 0) {
+        cfg.orphanChunkTtlSeconds = options.ttlSeconds;
     }
     const dataDir = cfg.dataDir || path.join(__dirname, '..', 'data');
     const publicDir = cfg.publicDir || path.join(__dirname, '..', 'public');
@@ -127,15 +144,48 @@ function createServer(options = {}) {
             PRIMARY KEY (secret_id, blob_id, chunk_index)
         );
         CREATE INDEX IF NOT EXISTS idx_secret_chunks_expires ON secret_chunks(expires_at);
+
+        CREATE TABLE IF NOT EXISTS shares (
+            share_id    TEXT PRIMARY KEY,
+            secret_id   TEXT NOT NULL,
+            blob_id     TEXT NOT NULL,
+            mode        TEXT NOT NULL DEFAULT 'ro',
+            version     INTEGER NOT NULL DEFAULT 1,
+            created_at  INTEGER NOT NULL,
+            updated_at  INTEGER NOT NULL,
+            expires_at  INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_shares_secret ON shares(secret_id);
+        CREATE INDEX IF NOT EXISTS idx_shares_expires ON shares(expires_at);
     `);
+
+    // Tự động migrate bảng secrets từ bản cũ (khi còn cột body BLOB NOT NULL trong SQLite)
+    const secretCols = db.prepare('PRAGMA table_info(secrets)').all();
+    if (secretCols.some((c) => c.name === 'body')) {
+        db.exec(`
+            BEGIN;
+            CREATE TABLE secrets_new (
+                id          TEXT PRIMARY KEY,
+                created_at  INTEGER NOT NULL,
+                expires_at  INTEGER NOT NULL
+            );
+            INSERT INTO secrets_new (id, created_at, expires_at)
+            SELECT id, created_at, expires_at FROM secrets;
+            DROP TABLE secrets;
+            ALTER TABLE secrets_new RENAME TO secrets;
+            CREATE INDEX IF NOT EXISTS idx_secrets_expires ON secrets(expires_at);
+            COMMIT;
+        `);
+    }
 
     const qGet = db.prepare('SELECT expires_at FROM secrets WHERE id = ?');
     const qPut = db.prepare(`
         INSERT INTO secrets (id, created_at, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET expires_at = excluded.expires_at
     `);
+    const qUpdateSecretExpiry = db.prepare('UPDATE secrets SET expires_at = ? WHERE id = ?');
     const qDel = db.prepare('DELETE FROM secrets WHERE id = ?');
-    const qExpired = db.prepare('SELECT id FROM secrets WHERE expires_at <= ?');
+    const qExpired = db.prepare('SELECT id FROM secrets WHERE expires_at > 0 AND expires_at <= ?');
 
     const qGetVaultMeta = db.prepare('SELECT manifest_version, updated_at FROM vault_meta WHERE secret_id = ?');
     const qSetVaultMeta = db.prepare(`
@@ -166,14 +216,17 @@ function createServer(options = {}) {
         'SELECT COALESCE(SUM(size), 0) AS total FROM secret_chunks WHERE secret_id = ? AND NOT (blob_id = ? AND chunk_index = ?)'
     );
     const qListBlobChunks = db.prepare(
-        'SELECT chunk_index, size FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND expires_at > ? ORDER BY chunk_index ASC'
+        'SELECT chunk_index, size FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND (expires_at = 0 OR expires_at > ?) ORDER BY chunk_index ASC'
     );
     const qCheckBlobContinuity = db.prepare(`
         SELECT COUNT(*) AS cnt, MIN(chunk_index) AS min_idx, MAX(chunk_index) AS max_idx, COALESCE(SUM(size), 0) AS total
-        FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND expires_at > ?
+        FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND (expires_at = 0 OR expires_at > ?)
     `);
     const qRefreshBlobExpiry = db.prepare(
         'UPDATE secret_chunks SET expires_at = ? WHERE secret_id = ? AND blob_id = ?'
+    );
+    const qUpdateAllChunksExpiry = db.prepare(
+        'UPDATE secret_chunks SET expires_at = ? WHERE secret_id = ?'
     );
     const qAllChunksOfSecret = db.prepare(
         'SELECT blob_id, chunk_index FROM secret_chunks WHERE secret_id = ?'
@@ -182,10 +235,32 @@ function createServer(options = {}) {
         'DELETE FROM secret_chunks WHERE secret_id = ?'
     );
     const qExpiredChunks = db.prepare(
-        'SELECT secret_id, blob_id, chunk_index FROM secret_chunks WHERE expires_at <= ?'
+        'SELECT secret_id, blob_id, chunk_index FROM secret_chunks WHERE expires_at > 0 AND expires_at <= ?'
+    );
+
+    const qGetShare = db.prepare(
+        'SELECT share_id, secret_id, blob_id, mode, version, created_at, updated_at, expires_at FROM shares WHERE share_id = ?'
+    );
+    const qInsertShare = db.prepare(`
+        INSERT INTO shares (share_id, secret_id, blob_id, mode, version, created_at, updated_at, expires_at)
+        VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+    `);
+    const qListSharesBySecret = db.prepare(
+        'SELECT share_id, blob_id, mode, version, created_at, updated_at, expires_at FROM shares WHERE secret_id = ? ORDER BY created_at DESC'
+    );
+    const qCountSharesBySecret = db.prepare(
+        'SELECT COUNT(*) AS cnt FROM shares WHERE secret_id = ?'
+    );
+    const qDelShare = db.prepare('DELETE FROM shares WHERE share_id = ?');
+    const qDelShareOwned = db.prepare('DELETE FROM shares WHERE share_id = ? AND secret_id = ?');
+    const qSharesOfSecret = db.prepare('SELECT share_id, blob_id FROM shares WHERE secret_id = ?');
+    const qDelAllSharesOfSecret = db.prepare('DELETE FROM shares WHERE secret_id = ?');
+    const qExpiredShares = db.prepare(
+        'SELECT share_id FROM shares WHERE expires_at > 0 AND expires_at <= ?'
     );
 
     const chunkObjectKey = (secretId, blobId, index) => `${secretId}/${blobId}/${index}.part`;
+    const shareObjectKey = (shareId) => `shares/${shareId}.zks`;
 
     async function purgeAllChunksForSecret(secretId) {
         const rows = qAllChunksOfSecret.all(secretId);
@@ -196,20 +271,40 @@ function createServer(options = {}) {
         );
     }
 
+    async function purgeAllSharesForSecret(secretId) {
+        const rows = qSharesOfSecret.all(secretId);
+        if (rows.length === 0) return;
+        qDelAllSharesOfSecret.run(secretId);
+        await Promise.allSettled(
+            rows.map((r) => s3.deleteObject(shareObjectKey(r.share_id)))
+        );
+    }
+
+    async function purgeSharesForRemovedBlobs(secretId, keepSet) {
+        const shareRows = qSharesOfSecret.all(secretId);
+        const stale = shareRows.filter((s) => !keepSet.has(s.blob_id));
+        if (stale.length === 0) return;
+        for (const s of stale) qDelShare.run(s.share_id);
+        await Promise.allSettled(stale.map((s) => s3.deleteObject(shareObjectKey(s.share_id))));
+    }
+
     /**
      * Giữ lại và gia hạn TTL cho các khối thuộc tập `keepBlobIds`;
-     * xoá sạch khỏi SQLite + MinIO mọi khối của các tệp đã bị gỡ khỏi kho.
+     * xoá sạch khỏi SQLite + MinIO mọi khối và share của các tệp đã bị gỡ khỏi kho.
      */
     async function syncAndPurgeVaultBlobs(secretId, keepBlobIds, expiresAt) {
         const keepSet = new Set(keepBlobIds);
         if (keepSet.size === 0) {
             await purgeAllChunksForSecret(secretId);
+            await purgeAllSharesForSecret(secretId);
             return;
         }
 
         for (const blobId of keepSet) {
             qRefreshBlobExpiry.run(expiresAt, secretId, blobId);
         }
+
+        await purgeSharesForRemovedBlobs(secretId, keepSet);
 
         const allRows = qAllChunksOfSecret.all(secretId);
         const toDelete = allRows.filter((r) => !keepSet.has(r.blob_id));
@@ -238,11 +333,56 @@ function createServer(options = {}) {
 
     const fail = (res, status, error, message) => json(res, status, { error, message });
 
+    const isExpiredAt = (expiresAt, current) => expiresAt > 0 && expiresAt <= current;
+
+    function parseTtlSeconds(raw) {
+        if (raw === undefined || raw === null || String(raw).trim() === '') {
+            return { ok: false, error: 'BAD_TTL', message: 'Thiếu giá trị thời gian tự huỷ (X-ZKV-TTL).' };
+        }
+        const str = String(raw).trim();
+        if (!/^\d+$/.test(str)) {
+            return { ok: false, error: 'BAD_TTL', message: 'Thời gian tự huỷ (giây) phải là số nguyên không âm (0 = không tự huỷ).' };
+        }
+        const ttlSeconds = Number(str);
+        if (!Number.isSafeInteger(ttlSeconds)) {
+            return { ok: false, error: 'BAD_TTL', message: 'Thời gian tự huỷ không hợp lệ.' };
+        }
+        if (ttlSeconds === 0) return { ok: true, ttlSeconds: 0 };
+        if (ttlSeconds < cfg.minTtlSeconds) {
+            return {
+                ok: false,
+                error: 'BAD_TTL',
+                message: 'Thời gian tự huỷ tối thiểu là ' + cfg.minTtlSeconds + ' giây (hoặc đặt 0 để không tự huỷ).'
+            };
+        }
+        if (ttlSeconds > cfg.maxTtlSeconds) {
+            return {
+                ok: false,
+                error: 'BAD_TTL',
+                message: 'Thời gian tự huỷ vượt giới hạn tối đa ' + Math.round(cfg.maxTtlSeconds / 86400) + ' ngày.'
+            };
+        }
+        return { ok: true, ttlSeconds };
+    }
+
+    const computeExpiresAt = (ttlSeconds, baseTime) => (ttlSeconds === 0 ? 0 : baseTime + ttlSeconds * 1000);
+
     function idFromAuthKey(token) {
         const auth = Buffer.from(token, 'base64url');
         if (auth.length !== 32) return null;
         return crypto.createHash('sha256')
             .update('zkv1/id')
+            .update(auth)
+            .digest()
+            .subarray(0, 16)
+            .toString('hex');
+    }
+
+    function shareIdFromAuthKey(token) {
+        const auth = Buffer.from(token, 'base64url');
+        if (auth.length !== 32) return null;
+        return crypto.createHash('sha256')
+            .update('zkv1/share/id')
             .update(auth)
             .digest()
             .subarray(0, 16)
@@ -302,6 +442,19 @@ function createServer(options = {}) {
                     s3.deleteObject(chunkObjectKey(row.id, ch.blob_id, ch.chunk_index)).catch(() => {});
                 }
             }
+            const shareRows = qSharesOfSecret.all(row.id);
+            if (shareRows.length > 0) {
+                qDelAllSharesOfSecret.run(row.id);
+                for (const sh of shareRows) {
+                    s3.deleteObject(shareObjectKey(sh.share_id)).catch(() => {});
+                }
+            }
+        }
+
+        const expiredShares = qExpiredShares.all(current);
+        for (const sh of expiredShares) {
+            qDelShare.run(sh.share_id);
+            s3.deleteObject(shareObjectKey(sh.share_id)).catch(() => {});
         }
 
         const orphanChunks = qExpiredChunks.all(current);
@@ -470,8 +623,15 @@ function createServer(options = {}) {
             return fail(res, check.status || 400, check.code, check.message);
         }
 
+        let ttlSeconds = cfg.ttlSeconds;
+        if (req.headers['x-zkv-ttl'] !== undefined) {
+            const parsedTtl = parseTtlSeconds(req.headers['x-zkv-ttl']);
+            if (!parsedTtl.ok) return fail(res, 400, parsedTtl.error, parsedTtl.message);
+            ttlSeconds = parsedTtl.ttlSeconds;
+        }
+
         const createdAt = now();
-        const expiresAt = createdAt + cfg.ttlSeconds * 1000;
+        const expiresAt = computeExpiresAt(ttlSeconds, createdAt);
 
         await s3.putObject(id + '.zkv', body);
         qPut.run(id, createdAt, expiresAt);
@@ -487,6 +647,7 @@ function createServer(options = {}) {
             chunkBytes: check.totalChunkBytes,
             fileCount: check.blobIds.length,
             expiresAt,
+            ttlSeconds,
             storage: 'minio-s3'
         });
     }
@@ -505,11 +666,12 @@ function createServer(options = {}) {
         if (!row) {
             return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này (hoặc đã hết hạn).');
         }
-        if (row.expires_at <= now()) {
+        if (isExpiredAt(row.expires_at, now())) {
             qDel.run(id);
             qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
+            await purgeAllSharesForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -550,11 +712,12 @@ function createServer(options = {}) {
         if (!row) {
             return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này (hoặc đã hết hạn).');
         }
-        if (row.expires_at <= now()) {
+        if (isExpiredAt(row.expires_at, now())) {
             qDel.run(id);
             qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
+            await purgeAllSharesForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -586,7 +749,12 @@ function createServer(options = {}) {
         }
 
         const updatedAt = now();
-        const expiresAt = updatedAt + cfg.ttlSeconds * 1000;
+        let expiresAt = row.expires_at;
+        if (req.headers['x-zkv-ttl'] !== undefined) {
+            const parsedTtl = parseTtlSeconds(req.headers['x-zkv-ttl']);
+            if (!parsedTtl.ok) return fail(res, 400, parsedTtl.error, parsedTtl.message);
+            expiresAt = computeExpiresAt(parsedTtl.ttlSeconds, updatedAt);
+        }
         const nextVersion = currentVersion + 1;
 
         await s3.putObject(id + '.zkv', body);
@@ -607,6 +775,62 @@ function createServer(options = {}) {
         });
     }
 
+    async function handlePatchExpiry(req, res) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const token = tokenFrom(req);
+        if (!token) return fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization.');
+        const id = idFromAuthKey(token);
+        if (!id) return fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
+
+        const row = qGet.get(id);
+        if (!row) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này (hoặc đã hết hạn).');
+        }
+        if (isExpiredAt(row.expires_at, now())) {
+            qDel.run(id);
+            qDelVaultMeta.run(id);
+            await s3.deleteObject(id + '.zkv').catch(() => {});
+            await purgeAllChunksForSecret(id);
+            await purgeAllSharesForSecret(id);
+            return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
+        }
+
+        let rawTtl = req.headers['x-zkv-ttl'];
+        if (rawTtl === undefined) {
+            let body;
+            try {
+                body = await readBody(req, 4096);
+            } catch (err) {
+                return sendPayloadTooLarge(req, res, err.message);
+            }
+            if (body.length > 0) {
+                try {
+                    const parsed = JSON.parse(body.toString('utf8'));
+                    rawTtl = parsed && parsed.ttlSeconds !== undefined ? String(parsed.ttlSeconds) : undefined;
+                } catch {
+                    return fail(res, 400, 'BAD_TTL', 'Nội dung JSON cấu hình thời gian tự huỷ không hợp lệ.');
+                }
+            }
+        }
+
+        const parsedTtl = parseTtlSeconds(rawTtl);
+        if (!parsedTtl.ok) return fail(res, 400, parsedTtl.error, parsedTtl.message);
+
+        const expiresAt = computeExpiresAt(parsedTtl.ttlSeconds, now());
+        qUpdateSecretExpiry.run(expiresAt, id);
+        qUpdateAllChunksExpiry.run(expiresAt, id);
+
+        return json(res, 200, {
+            ok: true,
+            id,
+            expiresAt,
+            ttlSeconds: parsedTtl.ttlSeconds
+        });
+    }
+
     async function handleDelete(req, res) {
         if (limited(clientIp(req), 'post')) {
             return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
@@ -621,16 +845,18 @@ function createServer(options = {}) {
         if (!row) {
             return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này (hoặc đã hết hạn).');
         }
-        if (row.expires_at <= now()) {
+        if (isExpiredAt(row.expires_at, now())) {
             qDel.run(id);
             qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
+            await purgeAllSharesForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
         await s3.deleteObject(id + '.zkv');
         await purgeAllChunksForSecret(id);
+        await purgeAllSharesForSecret(id);
         qDelVaultMeta.run(id);
         qDel.run(id);
         return json(res, 200, { ok: true, id });
@@ -704,7 +930,7 @@ function createServer(options = {}) {
         }
 
         const createdAt = now();
-        const expiresAt = createdAt + cfg.ttlSeconds * 1000;
+        const expiresAt = createdAt + cfg.orphanChunkTtlSeconds * 1000;
 
         await s3.putObject(chunkObjectKey(id, parsed.blobId, parsed.index), body);
         qPutChunk.run(id, parsed.blobId, parsed.index, body.length, createdAt, expiresAt);
@@ -737,16 +963,17 @@ function createServer(options = {}) {
         if (!secretRow) {
             return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này.');
         }
-        if (secretRow.expires_at <= current) {
+        if (isExpiredAt(secretRow.expires_at, current)) {
             qDel.run(id);
             qDelVaultMeta.run(id);
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
+            await purgeAllSharesForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
         const chunkRow = qGetChunk.get(id, parsed.blobId, parsed.index);
-        if (!chunkRow || chunkRow.expires_at <= current) {
+        if (!chunkRow || isExpiredAt(chunkRow.expires_at, current)) {
             return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy khối dữ liệu #' + parsed.index + '.');
         }
 
@@ -793,6 +1020,279 @@ function createServer(options = {}) {
             uploadedIndices,
             totalBytes
         });
+    }
+
+    /* ---------------- API Chia sẻ tệp riêng lẻ (/api/share & /api/shares) ---------------- */
+
+    async function handleCreateShare(req, res) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const token = tokenFrom(req);
+        if (!token) return fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization.');
+        const secretId = idFromAuthKey(token);
+        if (!secretId) return fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
+
+        const current = now();
+        const secretRow = qGet.get(secretId);
+        if (!secretRow) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này.');
+        }
+        if (isExpiredAt(secretRow.expires_at, current)) {
+            qDel.run(secretId);
+            qDelVaultMeta.run(secretId);
+            await s3.deleteObject(secretId + '.zkv').catch(() => {});
+            await purgeAllChunksForSecret(secretId);
+            await purgeAllSharesForSecret(secretId);
+            return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
+        }
+
+        const shareId = String(req.headers['x-zkv-share-id'] || '').trim();
+        if (!BLOB_ID_RE.test(shareId)) {
+            return fail(res, 400, 'BAD_SHARE_ID', 'Header X-ZKV-Share-Id phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        const blobId = String(req.headers['x-zkv-blob-id'] || '').trim();
+        if (!BLOB_ID_RE.test(blobId)) {
+            return fail(res, 400, 'BAD_BLOB_ID', 'Header X-ZKV-Blob-Id phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        const mode = String(req.headers['x-zkv-share-mode'] || 'ro').trim().toLowerCase();
+        if (!ALLOWED_SHARE_MODES.has(mode)) {
+            return fail(res, 400, 'BAD_SHARE_MODE', 'Chế độ chia sẻ chưa hỗ trợ: "' + mode + '" (hiện hỗ trợ: ro).');
+        }
+
+        let ttlSeconds = 0;
+        if (req.headers['x-zkv-ttl'] !== undefined) {
+            const parsedTtl = parseTtlSeconds(req.headers['x-zkv-ttl']);
+            if (!parsedTtl.ok) return fail(res, 400, parsedTtl.error, parsedTtl.message);
+            ttlSeconds = parsedTtl.ttlSeconds;
+        }
+
+        let body;
+        try {
+            body = await readBody(req, MAX_SHARE_MANIFEST_BYTES);
+        } catch (err) {
+            return sendPayloadTooLarge(req, res, err.message);
+        }
+
+        if (body.length < MIN_CONTAINER_BYTES || body[0] !== VERSION_SHARE) {
+            return fail(res, 400, 'BAD_SHARE_CONTAINER', 'Gói Share Manifest không hợp lệ (cần byte đầu 0x06 và thẻ GCM).');
+        }
+
+        const chunkStats = qCheckBlobContinuity.get(secretId, blobId, current);
+        if (!chunkStats || chunkStats.cnt === 0 || chunkStats.min_idx !== 0 || chunkStats.max_idx !== chunkStats.cnt - 1) {
+            return fail(res, 400, 'INCOMPLETE_CHUNKS', 'Tệp cần chia sẻ không tồn tại hoặc chưa đủ khối dữ liệu trong kho.');
+        }
+
+        if (qGetShare.get(shareId)) {
+            return fail(res, 409, 'SHARE_EXISTS', 'Mã liên kết chia sẻ này đã tồn tại.');
+        }
+
+        const activeCount = qCountSharesBySecret.get(secretId).cnt;
+        if (activeCount >= MAX_SHARES_PER_VAULT) {
+            return fail(res, 400, 'TOO_MANY_SHARES', 'Kho đã đạt giới hạn tối đa ' + MAX_SHARES_PER_VAULT + ' liên kết chia sẻ.');
+        }
+
+        const expiresAt = computeExpiresAt(ttlSeconds, current);
+        await s3.putObject(shareObjectKey(shareId), body);
+        qInsertShare.run(shareId, secretId, blobId, mode, current, current, expiresAt);
+
+        return json(res, 201, {
+            ok: true,
+            shareId,
+            blobId,
+            mode,
+            version: 1,
+            createdAt: current,
+            expiresAt,
+            ttlSeconds
+        });
+    }
+
+    async function handleListShares(req, res, urlObj) {
+        if (limited(clientIp(req), 'get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const token = tokenFrom(req);
+        if (!token) return fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization.');
+        const secretId = idFromAuthKey(token);
+        if (!secretId) return fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
+
+        const current = now();
+        const secretRow = qGet.get(secretId);
+        if (!secretRow || isExpiredAt(secretRow.expires_at, current)) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này.');
+        }
+
+        const filterBlobId = (urlObj.searchParams.get('blobId') || '').trim();
+        if (filterBlobId && !BLOB_ID_RE.test(filterBlobId)) {
+            return fail(res, 400, 'BAD_BLOB_ID', 'Tham số blobId không hợp lệ.');
+        }
+
+        const rows = qListSharesBySecret.all(secretId);
+        const active = [];
+        for (const r of rows) {
+            if (isExpiredAt(r.expires_at, current)) {
+                qDelShare.run(r.share_id);
+                s3.deleteObject(shareObjectKey(r.share_id)).catch(() => {});
+                continue;
+            }
+            if (filterBlobId && r.blob_id !== filterBlobId) continue;
+            active.push({
+                shareId: r.share_id,
+                blobId: r.blob_id,
+                mode: r.mode,
+                version: r.version,
+                createdAt: r.created_at,
+                updatedAt: r.updated_at,
+                expiresAt: r.expires_at
+            });
+        }
+
+        return json(res, 200, { ok: true, shares: active });
+    }
+
+    async function handleDeleteShare(req, res, urlObj) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const token = tokenFrom(req);
+        if (!token) return fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization.');
+        const secretId = idFromAuthKey(token);
+        if (!secretId) return fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
+
+        const shareId = (urlObj.searchParams.get('shareId') || '').trim();
+        if (!BLOB_ID_RE.test(shareId)) {
+            return fail(res, 400, 'BAD_SHARE_ID', 'Tham số shareId phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        const resDel = qDelShareOwned.run(shareId, secretId);
+        if (!resDel || resDel.changes === 0) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy liên kết chia sẻ này trong kho của bạn.');
+        }
+        await s3.deleteObject(shareObjectKey(shareId)).catch(() => {});
+        return json(res, 200, { ok: true, shareId });
+    }
+
+    async function resolveActiveShareForRecipient(req, res) {
+        const token = tokenFrom(req);
+        if (!token) {
+            fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization của liên kết chia sẻ.');
+            return null;
+        }
+        const shareId = shareIdFromAuthKey(token);
+        if (!shareId) {
+            fail(res, 401, 'UNAUTHORIZED', 'shareAuthKey không hợp lệ.');
+            return null;
+        }
+
+        const current = now();
+        const shareRow = qGetShare.get(shareId);
+        if (!shareRow) {
+            fail(res, 404, 'NOT_FOUND', 'Liên kết chia sẻ không tồn tại hoặc đã bị thu hồi.');
+            return null;
+        }
+        if (isExpiredAt(shareRow.expires_at, current)) {
+            qDelShare.run(shareId);
+            await s3.deleteObject(shareObjectKey(shareId)).catch(() => {});
+            fail(res, 404, 'EXPIRED', 'Liên kết chia sẻ đã hết hạn.');
+            return null;
+        }
+
+        const secretRow = qGet.get(shareRow.secret_id);
+        if (!secretRow || isExpiredAt(secretRow.expires_at, current)) {
+            qDelShare.run(shareId);
+            await s3.deleteObject(shareObjectKey(shareId)).catch(() => {});
+            fail(res, 404, 'EXPIRED', 'Kho chứa tệp được chia sẻ không còn tồn tại hoặc đã hết hạn.');
+            return null;
+        }
+
+        let effectiveExpiresAt = 0;
+        if (shareRow.expires_at > 0 && secretRow.expires_at > 0) {
+            effectiveExpiresAt = Math.min(shareRow.expires_at, secretRow.expires_at);
+        } else {
+            effectiveExpiresAt = shareRow.expires_at || secretRow.expires_at || 0;
+        }
+
+        return { shareRow, effectiveExpiresAt, current };
+    }
+
+    async function handleGetShare(req, res) {
+        if (limited(clientIp(req), 'get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveShareForRecipient(req, res);
+        if (!resolved) return undefined;
+        const { shareRow, effectiveExpiresAt, current } = resolved;
+
+        const chunkStats = qCheckBlobContinuity.get(shareRow.secret_id, shareRow.blob_id, current);
+        if (!chunkStats || chunkStats.cnt === 0 || chunkStats.min_idx !== 0 || chunkStats.max_idx !== chunkStats.cnt - 1) {
+            qDelShare.run(shareRow.share_id);
+            await s3.deleteObject(shareObjectKey(shareRow.share_id)).catch(() => {});
+            return fail(res, 404, 'NOT_FOUND', 'Tệp được chia sẻ không còn tồn tại trong kho.');
+        }
+
+        const body = await s3.getObject(shareObjectKey(shareRow.share_id));
+        if (!body) {
+            qDelShare.run(shareRow.share_id);
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy gói thông tin chia sẻ trên MinIO.');
+        }
+
+        res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': body.length,
+            'Cache-Control': 'no-store',
+            'X-ZKV-Share-Mode': shareRow.mode,
+            'X-ZKV-Share-Version': String(shareRow.version),
+            'X-ZKV-Share-Expires': String(effectiveExpiresAt)
+        });
+        res.end(body);
+        return undefined;
+    }
+
+    async function handleGetShareChunk(req, res, urlObj) {
+        if (limited(clientIp(req), 'chunk_get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu tải khối. Thử lại sau giây lát.');
+        }
+
+        const rawIdx = (urlObj.searchParams.get('index') || '').trim();
+        if (!/^\d+$/.test(rawIdx)) {
+            return fail(res, 400, 'BAD_CHUNK_INDEX', 'Tham số index phải là số nguyên không âm.');
+        }
+        const index = Number(rawIdx);
+        if (!Number.isSafeInteger(index) || index < 0 || index >= cfg.maxChunks) {
+            return fail(res, 400, 'BAD_CHUNK_INDEX', 'Chỉ số khối vượt ngoài phạm vi cho phép.');
+        }
+
+        const resolved = await resolveActiveShareForRecipient(req, res);
+        if (!resolved) return undefined;
+        const { shareRow, current } = resolved;
+
+        // Chỉ cấp đúng khối của (shareRow.secret_id, shareRow.blob_id) — tuyệt đối không cho đọc tệp khác
+        const chunkRow = qGetChunk.get(shareRow.secret_id, shareRow.blob_id, index);
+        if (!chunkRow || isExpiredAt(chunkRow.expires_at, current)) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy khối dữ liệu #' + index + '.');
+        }
+
+        const body = await s3.getObject(chunkObjectKey(shareRow.secret_id, shareRow.blob_id, index));
+        if (!body) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy khối dữ liệu trên MinIO.');
+        }
+
+        res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': body.length,
+            'Cache-Control': 'no-store'
+        });
+        res.end(body);
+        return undefined;
     }
 
     /* ---------------- file tĩnh ---------------- */
@@ -848,6 +1348,9 @@ function createServer(options = {}) {
                     maxFileBytes: cfg.maxTotalBytes,
                     maxVaultBytes: cfg.maxVaultBytes,
                     maxChunkBytes: cfg.maxChunkBytes,
+                    defaultTtlSeconds: cfg.ttlSeconds,
+                    minTtlSeconds: cfg.minTtlSeconds,
+                    maxTtlSeconds: cfg.maxTtlSeconds,
                     time: now()
                 });
             }
@@ -859,6 +1362,11 @@ function createServer(options = {}) {
                 res.setHeader('Allow', 'GET, POST, PUT, DELETE');
                 return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
             }
+            if (pathname === '/api/secret/expiry') {
+                if (req.method === 'PATCH') return await handlePatchExpiry(req, res);
+                res.setHeader('Allow', 'PATCH');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
             if (pathname === '/api/secret/chunk') {
                 if (req.method === 'PUT') return await handlePutChunk(req, res, urlObj);
                 if (req.method === 'GET') return await handleGetChunk(req, res, urlObj);
@@ -867,6 +1375,23 @@ function createServer(options = {}) {
             }
             if (pathname === '/api/secret/chunks') {
                 if (req.method === 'GET') return await handleListChunks(req, res, urlObj);
+                res.setHeader('Allow', 'GET');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/share') {
+                if (req.method === 'POST') return await handleCreateShare(req, res);
+                if (req.method === 'GET') return await handleGetShare(req, res);
+                if (req.method === 'DELETE') return await handleDeleteShare(req, res, urlObj);
+                res.setHeader('Allow', 'GET, POST, DELETE');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/shares') {
+                if (req.method === 'GET') return await handleListShares(req, res, urlObj);
+                res.setHeader('Allow', 'GET');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/share/chunk') {
+                if (req.method === 'GET') return await handleGetShareChunk(req, res, urlObj);
                 res.setHeader('Allow', 'GET');
                 return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
             }
@@ -962,7 +1487,9 @@ if (require.main === module) {
             console.log('ZK-Vault Drive chạy tại http://' + cfg.host + ':' + cfg.port);
             console.log('  hạn mức kho: ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB / kho (tệp tối đa ' +
                 Math.round(cfg.maxTotalBytes / (1024 * 1024)) + ' MB, chia khối 4 MB)');
-            console.log('  TTL        : ' + Math.round(cfg.ttlSeconds / 86400) + ' ngày');
+            console.log('  tự huỷ     : ' + (cfg.ttlSeconds === 0
+                ? 'mặc định không tự huỷ (người dùng tự cấu hình)'
+                : Math.round(cfg.ttlSeconds / 86400) + ' ngày'));
             console.log('  metadata   : SQLite (' + path.join(dataDir, 'vault.db') + ')');
             console.log('  bản mã     : MinIO S3 (' + s3Client.cfg.endpoint + ' / bucket: ' + s3Client.cfg.bucket + ')');
         });

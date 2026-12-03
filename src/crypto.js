@@ -44,6 +44,7 @@
 
     const VERSION_CHUNK_PART = 0x04; // gói nhị phân của từng khối tệp ≤ 4 MB (.part)
     const VERSION_DRIVE = 0x05;      // gói nhị phân của Bản đồ Kho (Drive Manifest <id>.zkv)
+    const VERSION_SHARE = 0x06;      // gói nhị phân của Bản đồ Chia sẻ tệp (Share Manifest shares/<shareId>.zks)
     const DRIVE_ROOT_ID = 'root';
 
     const KEY_BYTES = 32;            // AES-256 (256 bit)
@@ -58,7 +59,11 @@
     const HKDF_INFO_ENC = 'zkv1/enc';
     const HKDF_INFO_AUTH = 'zkv1/auth';
     const ID_DOMAIN = 'zkv1/id';
+    const HKDF_INFO_SHARE_ENC = 'zkv1/share/enc';
+    const HKDF_INFO_SHARE_AUTH = 'zkv1/share/auth';
+    const SHARE_ID_DOMAIN = 'zkv1/share/id';
     const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+    const SHARE_MODES = new Set(['ro', 'rw']);
 
     class VaultError extends Error {
         constructor(message, code) {
@@ -702,9 +707,196 @@
         };
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Chia sẻ tệp riêng lẻ Zero-Knowledge (Share Manifest: VERSION_SHARE) */
+    /* ------------------------------------------------------------------ */
+
+    function normalizeShareKeyBytes(shareKey) {
+        const keyBytes = typeof shareKey === 'string'
+            ? base64UrlToBytes(shareKey)
+            : toBytes(shareKey, 'shareKey');
+        if (keyBytes.length !== KEY_BYTES) {
+            throw new VaultError('shareKey phải dài đúng ' + KEY_BYTES + ' byte.', 'BAD_KEY');
+        }
+        return keyBytes;
+    }
+
+    /**
+     * Dẫn xuất khoá riêng biệt cho liên kết chia sẻ (tách miền hoàn toàn với kho gốc):
+     *   shareKey (32B, chỉ nằm trong URL #s=...) -> { encKey, authKey, authKeyB64, shareId, shareKeyB64 }
+     */
+    async function deriveShareKeys(shareKey) {
+        const c = subtle();
+        const keyBytes = normalizeShareKeyBytes(shareKey);
+
+        const hkdfKey = await c.subtle.importKey('raw', keyBytes, 'HKDF', false, ['deriveBits']);
+        const derive = (info) => c.subtle.deriveBits(
+            {
+                name: 'HKDF',
+                hash: 'SHA-256',
+                salt: new Uint8Array(0),
+                info: new TextEncoder().encode(info)
+            },
+            hkdfKey,
+            KEY_BYTES * 8
+        );
+
+        const [encBits, authBits] = await Promise.all([
+            derive(HKDF_INFO_SHARE_ENC),
+            derive(HKDF_INFO_SHARE_AUTH)
+        ]);
+
+        const authKey = new Uint8Array(authBits);
+        const encKey = await c.subtle.importKey(
+            'raw',
+            new Uint8Array(encBits),
+            { name: 'AES-GCM' },
+            false,
+            ['encrypt', 'decrypt']
+        );
+
+        const digest = await c.subtle.digest(
+            'SHA-256',
+            concatBytes([new TextEncoder().encode(SHARE_ID_DOMAIN), authKey])
+        );
+        const shareId = toHex(new Uint8Array(digest).slice(0, 16));
+
+        return {
+            encKey,
+            authKey,
+            authKeyB64: bytesToBase64Url(authKey),
+            shareId,
+            shareKeyB64: bytesToBase64Url(keyBytes)
+        };
+    }
+
+    async function validateSharePayload(raw) {
+        if (!raw || typeof raw !== 'object') {
+            throw new VaultError('Dữ liệu Share Manifest không hợp lệ.', 'BAD_SHARE');
+        }
+        const mode = raw.mode == null ? 'ro' : String(raw.mode);
+        if (!SHARE_MODES.has(mode)) {
+            throw new VaultError('Chế độ chia sẻ không hợp lệ: ' + mode + '.', 'BAD_SHARE_MODE');
+        }
+
+        const name = sanitizeNodeName(raw.name);
+        const size = Number(raw.size);
+        const chunkSize = raw.chunkSize == null ? DEFAULT_CHUNK_BYTES : Number(raw.chunkSize);
+        const expectedChunks = countChunksForSize(size, chunkSize);
+        const totalChunks = Number(raw.totalChunks);
+        if (totalChunks !== expectedChunks) {
+            throw new VaultError('totalChunks trong Share Manifest không khớp với kích thước tệp.', 'BAD_SHARE');
+        }
+
+        await createFileCipher({
+            fileKey: raw.fileKey,
+            blobId: raw.blobId,
+            noncePrefix: raw.noncePrefix,
+            chunkSize
+        });
+
+        return {
+            schema: 1,
+            mode,
+            nodeId: raw.nodeId ? String(raw.nodeId).trim().slice(0, 64) : '',
+            name,
+            mime: String(raw.mime || 'application/octet-stream'),
+            size,
+            blobId: String(raw.blobId),
+            fileKey: String(raw.fileKey),
+            noncePrefix: String(raw.noncePrefix),
+            chunkSize,
+            totalChunks,
+            updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now()
+        };
+    }
+
+    /**
+     * Mã hoá gói Share Manifest (`0x06`) lưu tại `shares/<shareId>.zks`.
+     */
+    async function encryptShareManifest(sharePayload, shareKey) {
+        const clean = await validateSharePayload(sharePayload);
+        const c = subtle();
+        const derived = await deriveShareKeys(shareKey);
+        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
+        const plaintext = new TextEncoder().encode(JSON.stringify(clean));
+
+        const sealed = new Uint8Array(await c.subtle.encrypt(
+            {
+                name: 'AES-GCM',
+                iv,
+                additionalData: Uint8Array.of(VERSION_SHARE),
+                tagLength: TAG_BYTES * 8
+            },
+            derived.encKey,
+            plaintext
+        ));
+
+        const container = new Uint8Array(HEADER_BYTES + sealed.length);
+        container[0] = VERSION_SHARE;
+        container.set(iv, 1);
+        container.set(sealed, HEADER_BYTES);
+
+        return {
+            container,
+            shareId: derived.shareId,
+            authKeyB64: derived.authKeyB64,
+            shareKeyB64: derived.shareKeyB64,
+            blobId: clean.blobId,
+            mode: clean.mode
+        };
+    }
+
+    /**
+     * Giải mã gói Share Manifest (`0x06`) tại máy người nhận bằng shareKey trong URL fragment.
+     */
+    async function decryptShareManifest(container, shareKey) {
+        const raw = toBytes(container, 'Dữ liệu chia sẻ');
+        if (raw.length < MIN_CONTAINER_BYTES) {
+            throw new VaultError('Gói dữ liệu chia sẻ quá ngắn.', 'BAD_CONTAINER');
+        }
+        if (raw[0] !== VERSION_SHARE) {
+            throw new VaultError(
+                'Phiên bản gói chia sẻ không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
+                'BAD_VERSION'
+            );
+        }
+
+        const c = subtle();
+        const derived = await deriveShareKeys(shareKey);
+        const iv = raw.slice(1, HEADER_BYTES);
+        const sealed = raw.slice(HEADER_BYTES);
+
+        let plainBuf;
+        try {
+            plainBuf = await c.subtle.decrypt(
+                {
+                    name: 'AES-GCM',
+                    iv,
+                    additionalData: Uint8Array.of(VERSION_SHARE),
+                    tagLength: TAG_BYTES * 8
+                },
+                derived.encKey,
+                sealed
+            );
+        } catch {
+            throw new VaultError('Liên kết chia sẻ sai khoá hoặc dữ liệu đã bị thay đổi.', 'AUTH_FAILED');
+        }
+
+        let parsed;
+        try {
+            parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+        } catch {
+            throw new VaultError('Share Manifest JSON sau giải mã không hợp lệ.', 'BAD_CONTAINER');
+        }
+
+        return validateSharePayload(parsed);
+    }
+
     return {
         VERSION_CHUNK_PART,
         VERSION_DRIVE,
+        VERSION_SHARE,
         DRIVE_ROOT_ID,
         KEY_BYTES,
         IV_BYTES,
@@ -720,12 +912,15 @@
         collectSubtreeIds,
         validateDriveNodes,
         deriveKeys,
+        deriveShareKeys,
         createFileCipher,
         countChunksForSize,
         encryptChunk,
         decryptChunk,
         encryptDriveManifest,
         decryptDriveManifest,
+        encryptShareManifest,
+        decryptShareManifest,
         splitAndEncryptBytes,
         decryptAndJoinChunks,
         bytesToBase64Url,

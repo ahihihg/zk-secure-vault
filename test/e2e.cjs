@@ -142,15 +142,38 @@ function createMemoryS3() {
         const tab1 = await openTab(origin + '/');
         tabs.push(tab1.ws);
         const cdp = tab1.cdp;
+        await cdp.eval(`(function(){
+            window.__cspViolations = [];
+            document.addEventListener('securitypolicyviolation', (e) => {
+                window.__cspViolations.push(e.violatedDirective + ' -> ' + e.blockedURI);
+            });
+        })()`);
 
         check(await cdp.eval('!!window.ZKCrypto && !!window.ZKKeycode'), 'trang nạp được thư viện mã hoá');
         check((await cdp.eval(`getComputedStyle(document.getElementById('keyIn')).textTransform`)) === 'none',
             'ô nhập key không bị CSS đổi hoa/thường');
 
-        // 1. Tạo kho mới chỉ bằng 1 click
+        // 1. Kiểm tra mặc định Không tự huỷ và tạo kho mới chỉ bằng 1 click
+        check((await cdp.eval(`document.getElementById('createTtlSelect').value`)) === '0',
+            'mặc định thời gian tự huỷ khi tạo kho là Không tự huỷ (0)');
         await cdp.eval(`document.getElementById('createVaultBtn').click()`);
         check(await cdp.waitFor(`!document.getElementById('driveWorkspace').hidden && !document.getElementById('keyBox').hidden`),
             'bấm Tạo kho mới mở ngay không gian Drive và hiện key');
+        check((await cdp.eval(`document.getElementById('driveExpiry').textContent`)) === 'Không tự huỷ',
+            'kho mới tạo hiển thị đúng trạng thái Không tự huỷ');
+
+        // Đổi cấu hình tự huỷ của kho sang tuỳ chỉnh 2 giờ
+        await cdp.eval(`(function(){
+            document.getElementById('editExpiryBtn').click();
+            const sel = document.getElementById('vaultTtlSelect');
+            sel.value = 'custom';
+            sel.dispatchEvent(new Event('change'));
+            document.getElementById('vaultTtlValue').value = '2';
+            document.getElementById('vaultTtlUnit').value = '3600';
+            document.getElementById('expirySaveBtn').click();
+        })()`);
+        check(await cdp.waitFor(`document.getElementById('expiryConfigPanel').hidden && /Tự huỷ sau ~2 giờ/.test(document.getElementById('driveExpiry').textContent)`),
+            'cấu hình hẹn giờ tự huỷ tuỳ chỉnh (2 giờ) ngay trong kho thành công');
 
         const keyText = await cdp.eval(`document.getElementById('keyOut').textContent`);
         check(/^ZKV1-[A-Za-z0-9_-]{43}$/.test(keyText), 'key đúng định dạng 48 ký tự', keyText.slice(0, 22) + '…');
@@ -221,11 +244,21 @@ function createMemoryS3() {
         tabs.push(tab2.ws);
 
         await tab2.cdp.eval(`(function(){
+            window.__cspViolations = [];
+            document.addEventListener('securitypolicyviolation', (e) => {
+                window.__cspViolations.push(e.violatedDirective + ' -> ' + e.blockedURI);
+            });
             window.__downloadedBytes = -1;
+            window.__revokedUrls = [];
             const origCreate = URL.createObjectURL.bind(URL);
+            const origRevoke = URL.revokeObjectURL.bind(URL);
             URL.createObjectURL = function(blob) {
                 window.__downloadedBytes = blob.size;
                 return origCreate(blob);
+            };
+            URL.revokeObjectURL = function(url) {
+                window.__revokedUrls.push(url);
+                return origRevoke(url);
             };
             const el = document.getElementById('keyIn');
             el.value = ${JSON.stringify(keyText)};
@@ -233,6 +266,19 @@ function createMemoryS3() {
         })()`);
         check(await tab2.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
             'dán key ở máy khác là tự động giải mã mở kho');
+        check(/Tự huỷ sau ~2 giờ/.test(await tab2.cdp.eval(`document.getElementById('driveExpiry').textContent`)),
+            'mở kho trên máy khác giữ nguyên cấu hình hẹn giờ tự huỷ 2 giờ');
+
+        // Chuyển cấu hình kho về lại Không tự huỷ
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('editExpiryBtn').click();
+            const sel = document.getElementById('vaultTtlSelect');
+            sel.value = '0';
+            sel.dispatchEvent(new Event('change'));
+            document.getElementById('expirySaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('expiryConfigPanel').hidden && document.getElementById('driveExpiry').textContent === 'Không tự huỷ'`),
+            'chuyển cấu hình kho về Không tự huỷ thành công');
 
         // Tải xuống tệp 9 MB từ 3 khối
         await tab2.cdp.eval(`document.querySelector('#driveList .download-item-btn').click()`);
@@ -260,6 +306,122 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`/0 thư mục · 1 tệp · .* · v7/.test(document.getElementById('driveStats').textContent)`),
             'xoá thư mục cha tự động xoá đệ quy nhánh con và giữ nguyên tệp ở gốc (v7)');
 
+        // Kiểm thử trình xem trước an toàn (Ảnh PNG, PDF hợp lệ & chặn PDF giả mạo HTML)
+        await tab2.cdp.eval(`(async function(){
+            const canvas = document.createElement('canvas');
+            canvas.width = 48;
+            canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#0f766e';
+            ctx.fillRect(0, 0, 48, 32);
+            const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+
+            const pdfText = [
+                '%PDF-1.4',
+                '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+                '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
+                '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj',
+                'xref',
+                '0 4',
+                '0000000000 65535 f ',
+                '0000000009 00000 n ',
+                '0000000058 00000 n ',
+                '0000000115 00000 n ',
+                'trailer << /Size 4 /Root 1 0 R >>',
+                'startxref',
+                '184',
+                '%%EOF'
+            ].join('\\n');
+            const fakePdfHtml = '<!doctype html><html><body><script>window.__xssPreview = true;</script></body></html>';
+
+            const dt = new DataTransfer();
+            dt.items.add(new File([pngBlob], 'anh-mau.png', { type: 'image/png' }));
+            dt.items.add(new File([pdfText], 'tai-lieu.pdf', { type: 'application/pdf' }));
+            dt.items.add(new File([fakePdfHtml], 'gia-mao.pdf', { type: 'application/pdf' }));
+
+            const up = document.getElementById('driveUploadIn');
+            up.files = dt.files;
+            up.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab2.cdp.waitFor(`/0 thư mục · 4 tệp · .* · v8/.test(document.getElementById('driveStats').textContent)`, 15000),
+            'tải lên ảnh PNG, PDF hợp lệ và PDF giả mạo để test xem trước (v8)');
+
+        // 1. Mở xem trước ảnh PNG (anh-mau.png)
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const imgRow = rows.find((r) => r.textContent.includes('anh-mau.png'));
+            imgRow.querySelector('.preview-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('previewModal').hidden && !document.getElementById('previewImageViewport').hidden && document.getElementById('previewImg').naturalWidth === 48`),
+            'xem trước ảnh PNG giải mã cục bộ hiển thị đúng kích thước (48×32 px)');
+        check(await tab2.cdp.eval(`document.getElementById('previewImg').src.startsWith('blob:') && /48 × 32 px/.test(document.getElementById('previewMeta').textContent)`),
+            'ảnh xem trước dùng Blob URL và hiển thị metadata kích thước ảnh');
+
+        // Phóng to & xoay ảnh hoàn toàn qua CSS class (tuân thủ CSP style-src self)
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('previewZoomInBtn').click();
+            document.getElementById('previewRotateBtn').click();
+        })()`);
+        check(await tab2.cdp.eval(`document.getElementById('previewImg').classList.contains('preview-zoom-100') && document.getElementById('previewImg').classList.contains('preview-rot-90')`),
+            'phóng to và xoay ảnh hoạt động qua CSS class không dùng inline style');
+
+        // 2. Bấm mũi tên chuyển sang tệp tiếp theo (gia-mao.pdf — sắp xếp theo tên: anh-mau.png -> gia-mao.pdf -> tai-lieu.pdf)
+        await tab2.cdp.eval(`document.getElementById('previewNextBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('previewError').hidden && document.getElementById('previewPdfFrame').hidden`),
+            'chặn hiển thị PDF giả mạo HTML nhờ kiểm chứng chữ ký %PDF- sau giải mã');
+        check(await tab2.cdp.eval(`!window.__xssPreview`),
+            'không thực thi bất kỳ script nào từ tệp giả mạo PDF');
+
+        // 3. Chuyển tiếp sang PDF hợp lệ (tai-lieu.pdf)
+        await tab2.cdp.eval(`document.getElementById('previewNextBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('previewPdfFrame').hidden && document.getElementById('previewPdfFrame').src.startsWith('blob:')`),
+            'xem trước PDF hợp lệ trong iframe bằng Blob URL an toàn');
+        await sleep(350);
+
+        // 4. Đóng trình xem trước -> tự huỷ Blob URL khỏi bộ nhớ
+        const revokedBefore = await tab2.cdp.eval(`window.__revokedUrls.length`);
+        await tab2.cdp.eval(`document.getElementById('previewCloseBtn').click()`);
+        check(await tab2.cdp.eval(`document.getElementById('previewModal').hidden && window.__revokedUrls.length > ${revokedBefore}`),
+            'đóng trình xem trước tự động revoke Blob URL khỏi bộ nhớ trình duyệt');
+
+        // 5. Chia sẻ riêng lẻ 1 tệp (Read-Only Share Link) & mở trên Tab 3 hoàn toàn không có key kho
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const imgRow = rows.find((r) => r.textContent.includes('anh-mau.png'));
+            imgRow.querySelector('.share-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareModal').hidden`),
+            'mở hộp thoại Chia sẻ riêng lẻ cho tệp anh-mau.png');
+
+        await tab2.cdp.eval(`document.getElementById('createShareLinkBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareResultBox').hidden && /\\/#s=[A-Za-z0-9_-]{43}$/.test(document.getElementById('shareLinkOutput').value)`),
+            'tạo liên kết chia sẻ chỉ đọc chứa shareKey trong URL fragment (#s=...)');
+        const shareUrl = await tab2.cdp.eval(`document.getElementById('shareLinkOutput').value`);
+
+        const tab3 = await openTab(shareUrl);
+        tabs.push(tab3.ws);
+        await tab3.cdp.eval(`(function(){
+            window.__cspViolations = [];
+            document.addEventListener('securitypolicyviolation', (e) => {
+                window.__cspViolations.push(e.violatedDirective + ' -> ' + e.blockedURI);
+            });
+        })()`);
+        check(await tab3.cdp.waitFor(`!document.getElementById('shareStage').hidden && !document.getElementById('shareViewImageWrap').hidden && document.getElementById('shareViewImg').naturalWidth === 48`),
+            'người nhận mở liên kết #s=... xem được đúng ảnh anh-mau.png (48×32 px) ở chế độ Chỉ đọc');
+        check(await tab3.cdp.eval(`document.getElementById('driveWorkspace').hidden && document.getElementById('shareViewModeBadge').textContent === 'Chỉ đọc'`),
+            'trang chia sẻ cách ly hoàn toàn, không hiển thị không gian kho hay tệp khác');
+
+        // Chủ kho bấm Thu hồi liên kết trong hộp thoại chia sẻ -> Tab 3 tải lại bị chặn
+        await tab2.cdp.eval(`document.querySelector('#shareActiveList .revoke-share-btn').click()`);
+        check(await tab2.cdp.waitFor(`/Chưa có liên kết chia sẻ nào/.test(document.getElementById('shareActiveList').textContent)`),
+            'chủ kho thu hồi liên kết chia sẻ thành công');
+        await tab2.cdp.eval(`document.getElementById('shareModalCloseBtn').click()`);
+
+        const tab4 = await openTab(shareUrl);
+        tabs.push(tab4.ws);
+        check(await tab4.cdp.waitFor(`!document.getElementById('shareViewError').hidden && /thu hồi|không tồn tại/i.test(document.getElementById('shareViewErrorText').textContent)`),
+            'liên kết đã thu hồi không còn truy cập được nữa');
+
         // Xoá toàn bộ kho
         await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden`),
@@ -271,12 +433,16 @@ function createMemoryS3() {
             el.value = ${JSON.stringify(keyText)};
             el.dispatchEvent(new Event('input'));
         })()`);
-        await sleep(500);
-        check(await tab2.cdp.eval(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
+        check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
             'key của kho đã xoá không còn mở lại được nữa');
 
-        const errors = cdp.errors.concat(tab2.cdp.errors);
+        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');
+
+        const cspViolations = (await cdp.eval(`window.__cspViolations || []`))
+            .concat(await tab2.cdp.eval(`window.__cspViolations || []`))
+            .concat(await tab3.cdp.eval(`window.__cspViolations || []`));
+        check(cspViolations.length === 0, 'không có vi phạm CSP', cspViolations.join('; '));
 
         console.log(fails ? '\n' + fails + ' kiểm tra THẤT BẠI' : '\nTất cả kiểm tra đều đạt');
         process.exitCode = fails ? 1 : 0;
