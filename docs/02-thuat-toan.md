@@ -1,6 +1,6 @@
 # 02 — Thuật toán Mật mã & Cây Thư mục
 
-Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256 đến 2 định dạng gói chuẩn duy nhất của hệ thống (`0x04` và `0x05`).
+Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256 đến 3 định dạng gói nhị phân chuẩn của hệ thống (`0x04`, `0x05` và `0x06`).
 
 ## 1. Dẫn xuất khoá từ Master Key `K` (HKDF-SHA256)
 
@@ -23,7 +23,7 @@ Mọi tệp tin trong kho đều được cắt thành các lát cắt cố đ�
 
 Khi tạo tệp mới (hoặc lưu bản cập nhật của tệp `.txt`), hàm `createFileCipher()` sinh mới hoàn toàn:
 - `fileKey` (`32 byte`): khoá AES-256-GCM riêng của tệp.
-- `blobId` (`16 byte` → `32 ký tự hex`): tên thư mục phẳng trên MinIO (`<id>/<blobId>/<i>.part`).
+- `blobId` (`16 byte` → `32 ký tự hex`): tên thư mục phẳng trên S3 (`<id>/<blobId>/<i>.part`).
 - `noncePrefix` (`8 byte`): tiền tố cố định của tệp dùng ghép thành Nonce 12 byte.
 
 Với khối thứ `i` (`0 <= i < totalChunks`), đặt `isLast = (i === totalChunks - 1)`:
@@ -43,10 +43,10 @@ Với khối thứ `i` (`0 <= i < totalChunks`), đặt `isLast = (i === totalCh
 +--------+------------------------+--------------------+--------------------+
 ```
 - **Chống đảo thứ tự khối:** Đổi chỗ `0.part` và `1.part` → sai `uint32_be(i)` → thẻ GCM báo `AUTH_FAILED`.
-- **Chống cắt cụt khối cuối:** Xoá khối cuối trên MinIO → khối kế cuối có `isLast = 0x00` không thể giả làm `0x01` (đồng thời lệch `totalChunks` trong Manifest) → `AUTH_FAILED` & `TRUNCATED_STREAM`.
+- **Chống cắt cụt khối cuối:** Xoá khối cuối trên S3 → khối kế cuối có `isLast = 0x00` không thể giả làm `0x01` (đồng thời lệch `totalChunks` trong Manifest) → `AUTH_FAILED` & `TRUNCATED_STREAM`.
 - **Chống ghép tráo khối giữa hai tệp:** Lệch cả `fileKey` lẫn `blobId` → `AUTH_FAILED`.
 
-### Định dạng nhị phân lưu trên MinIO
+### Định dạng nhị phân lưu trên S3
 ```
 [0x04 (1 byte)] ‖ [Ciphertext của lát cắt (≤ 4 MB)] ‖ [GCM Tag (16 byte)]
 ```
@@ -107,3 +107,24 @@ Bản đồ toàn bộ cây thư mục của kho được lưu trong một JSON 
 1. **`sanitizeNodeName()`:** Đảm bảo tên dài `1..255` ký tự, cấm `/`, `\`, `\0`, `.`, `..`.
 2. **`validateDriveNodes()`:** Kiểm tra không trùng `id`, mọi `parentId` trỏ về `"root"` hoặc một `folder` hợp lệ, và chạy **Cycle Detection** chặn vòng lặp cha-con (`A → B → A`).
 3. **`collectSubtreeIds()`:** Duyệt DFS gom toàn bộ con/cháu của một thư mục phục vụ xoá đệ quy cả nhánh và lọc thư mục đích hợp lệ khi di chuyển.
+
+---
+
+## 4. Gói Bản đồ Chia sẻ (`VERSION_SHARE = 0x06` — Read-Only Share Manifest)
+
+Khi chủ kho chia sẻ riêng 1 tệp, trình duyệt sinh một khoá ngẫu nhiên độc lập `shareKey` (32 byte → 43 ký tự Base64URL đưa vào URL fragment `#s=<shareKey>`):
+
+```
+shareKey (32 byte ngẫu nhiên từ CSPRNG — đặt trong URL fragment #s=…, KHÔNG gửi lên server)
+ │
+ ├── HKDF-SHA256(shareKey, salt=∅, info="zkv1/share/enc",  L=32) ──► shareEncKey  (mã hoá gói 0x06)
+ ├── HKDF-SHA256(shareKey, salt=∅, info="zkv1/share/auth", L=32) ──► shareAuthKey (Bearer cho /api/share*)
+ └── SHA-256("zkv1/share/id" ‖ shareAuthKey)[0..15]              ──► shareId      (32 ký tự hex)
+```
+
+Gói `shares/<shareId>.zks` trên S3 có định dạng:
+```
+[0x06 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON tệp đơn (mode: "ro")] ‖ [GCM Tag (16 byte)]
+```
+- **Tách miền tuyệt đối (Domain Separation):** Dùng chuỗi `info` riêng (`"zkv1/share/enc"`, `"zkv1/share/auth"`, `"zkv1/share/id"`) và `AAD = [0x06]` nên `shareKey` không bao giờ dùng được cho `/api/secret` và không giải mã được `<id>.zkv` hay bất kỳ tệp nào khác trong kho.
+- **Không mã hoá lại dữ liệu gốc:** Gói `0x06` chỉ đóng gói lại `(blobId, fileKey, noncePrefix, name, mime, size, chunkSize, totalChunks)` của đúng 1 tệp; người nhận dùng `shareAuthKey` tải các khối `.part` gốc qua `GET /api/share/chunk?index=<n>` và giải mã trực tiếp tại trình duyệt.

@@ -303,15 +303,28 @@
         return { icon: 'file', badge: 'is-file' };
     }
 
-    function triggerBrowserDownload(blob, filename) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename || 'file.bin';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+    async function openDiskSaveHandle(filename) {
+        if (typeof window.showSaveFilePicker !== 'function') {
+            throw new Error(
+                'Trình duyệt hiện tại không hỗ trợ lưu trực tiếp ra đĩa (showSaveFilePicker). ' +
+                'Vui lòng dùng Chrome hoặc Edge trên HTTPS/localhost.'
+            );
+        }
+        return window.showSaveFilePicker({
+            suggestedName: filename || 'file.bin'
+        });
+    }
+
+    async function saveBlobToDisk(blob, filename) {
+        const handle = await openDiskSaveHandle(filename);
+        const writable = await handle.createWritable();
+        try {
+            await writable.write(blob);
+            await writable.close();
+        } catch (err) {
+            await writable.abort().catch(() => {});
+            throw err;
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -612,6 +625,55 @@
         }
 
         return new Blob(partBlobs, { type: fileMeta.mime || 'application/octet-stream' });
+    }
+
+    async function downloadChunkedFileToWritable(fileMeta, authKeyB64, writable, onProgress, chunkUrlBuilder) {
+        const cipher = await ZKCrypto.createFileCipher(fileMeta);
+        const totalChunks = fileMeta.totalChunks;
+        let decodedTotalBytes = 0;
+        let completed = 0;
+
+        for (let batchStart = 0; batchStart < totalChunks; batchStart += DOWNLOAD_CONCURRENCY) {
+            const batchEnd = Math.min(batchStart + DOWNLOAD_CONCURRENCY, totalChunks);
+            const batchPlain = new Array(batchEnd - batchStart);
+            const tasks = [];
+
+            for (let idx = batchStart; idx < batchEnd; idx++) {
+                tasks.push((async (index) => {
+                    const url = chunkUrlBuilder
+                        ? chunkUrlBuilder(index)
+                        : '/api/secret/chunk?blobId=' + encodeURIComponent(fileMeta.blobId) + '&index=' + index;
+                    const res = await fetch(url, {
+                        headers: { 'Authorization': 'Bearer ' + authKeyB64 }
+                    });
+                    if (!res.ok) {
+                        const info = await res.json().catch(() => ({}));
+                        throw new Error(info.message || ('Không tải được khối #' + index + ' (HTTP ' + res.status + ').'));
+                    }
+
+                    const rawPart = new Uint8Array(await res.arrayBuffer());
+                    const isLast = index === totalChunks - 1;
+                    batchPlain[index - batchStart] = await ZKCrypto.decryptChunk(rawPart, cipher, index, isLast);
+                })(idx));
+            }
+
+            await Promise.all(tasks);
+
+            for (let k = 0; k < batchPlain.length; k++) {
+                const plainChunk = batchPlain[k];
+                batchPlain[k] = null;
+                await writable.write(plainChunk);
+                decodedTotalBytes += plainChunk.byteLength;
+                completed++;
+                if (onProgress) {
+                    onProgress(completed, totalChunks, decodedTotalBytes, fileMeta.size);
+                }
+            }
+        }
+
+        if (decodedTotalBytes !== fileMeta.size) {
+            throw new Error('Kích thước tệp sau giải mã không khớp với Manifest.');
+        }
     }
 
     /* ------------------------------------------------------------------ */
@@ -1220,28 +1282,45 @@
 
     async function downloadFileItem(item) {
         if (busy || !activeAuthKeyB64) return;
+        let handle;
+        try {
+            handle = await openDiskSaveHandle(item.name);
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            setMsg('err', esc(err.message));
+            return;
+        }
+        if (busy || !activeAuthKeyB64) return;
+
         busy = true;
         setProgress(0);
-        setMsg('info', '<span class="spinner"></span>Đang tải &amp; giải mã "' + esc(item.name) + '"…');
+        setMsg('info', '<span class="spinner"></span>Đang tải, giải mã &amp; ghi ra đĩa "' + esc(item.name) + '"…');
 
+        let writable = null;
         try {
-            const blob = await downloadChunkedFileToBlob(
+            writable = await handle.createWritable();
+            await downloadChunkedFileToWritable(
                 item,
                 activeAuthKeyB64,
+                writable,
                 (done, total, bytesDone, bytesTotal) => {
                     const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
                     setProgress(pct);
                     setMsg(
                         'info',
-                        '<span class="spinner"></span>Đang tải &amp; giải mã "' + esc(item.name) + '" — khối ' +
+                        '<span class="spinner"></span>Đang giải mã &amp; ghi ra đĩa "' + esc(item.name) + '" — khối ' +
                         done + '/' + total + ' (' + pct + '% · ' +
                         formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…'
                     );
                 }
             );
-            triggerBrowserDownload(blob, item.name);
-            setMsg('ok', 'Đã giải mã và xác thực toàn vẹn "' + esc(item.name) + '" (' + item.totalChunks + ' khối).');
+            await writable.close();
+            writable = null;
+            setMsg('ok', 'Đã giải mã, xác thực toàn vẹn và ghi trực tiếp ra đĩa "' + esc(item.name) + '" (' + item.totalChunks + ' khối).');
         } catch (err) {
+            if (writable) {
+                await writable.abort().catch(() => {});
+            }
             setMsg('err', esc(err.message));
         } finally {
             busy = false;
@@ -1448,10 +1527,34 @@
         applyPreviewImageTransform();
     });
 
-    function downloadActivePreviewBlob() {
+    async function downloadActivePreviewBlob() {
         if (!activePreviewBlob || !activePreviewItem) return;
-        triggerBrowserDownload(activePreviewBlob, activePreviewItem.name);
-        setMsg('ok', 'Đã lưu tệp đã giải mã "' + esc(activePreviewItem.name) + '" về máy.');
+        const reqId = previewRequestSeq;
+        const shortcutsEl = $('previewShortcuts');
+        const prevFooter = shortcutsEl ? shortcutsEl.textContent : '';
+        try {
+            await saveBlobToDisk(activePreviewBlob, activePreviewItem.name);
+            setMsg('ok', 'Đã lưu tệp đã giải mã "' + esc(activePreviewItem.name) + '" ra đĩa.');
+            if (shortcutsEl) {
+                shortcutsEl.textContent = 'Đã lưu "' + activePreviewItem.name + '" ra đĩa.';
+                setTimeout(() => {
+                    if (previewRequestSeq === reqId && shortcutsEl) {
+                        shortcutsEl.textContent = prevFooter;
+                    }
+                }, 2500);
+            }
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            setMsg('err', esc(err.message));
+            if (shortcutsEl) {
+                shortcutsEl.textContent = 'Không thể lưu tệp: ' + err.message;
+                setTimeout(() => {
+                    if (previewRequestSeq === reqId && shortcutsEl) {
+                        shortcutsEl.textContent = prevFooter;
+                    }
+                }, 4000);
+            }
+        }
     }
 
     $('previewDownloadBtn').addEventListener('click', downloadActivePreviewBlob);
@@ -2329,36 +2432,81 @@
 
     async function downloadActiveShareFile() {
         if (!shareViewMeta || !shareViewAuthKeyB64) return;
+        const btn = $('shareViewDownloadBtn');
+        const binBtn = $('shareViewBinaryDownloadBtn');
+        if (btn && btn.disabled) return;
+
         if (shareViewBlob) {
-            triggerBrowserDownload(shareViewBlob, shareViewMeta.name);
+            const reqId = shareViewSeq;
+            const metaEl = $('shareViewMeta');
+            const prevMeta = metaEl ? metaEl.textContent : '';
+            if (btn) btn.disabled = true;
+            try {
+                await saveBlobToDisk(shareViewBlob, shareViewMeta.name);
+                if (metaEl) {
+                    metaEl.textContent = 'Đã lưu "' + shareViewMeta.name + '" ra đĩa.';
+                    setTimeout(() => {
+                        if (shareViewSeq === reqId && metaEl) metaEl.textContent = prevMeta;
+                    }, 2500);
+                }
+            } catch (err) {
+                if (err && err.name === 'AbortError') return;
+                if (metaEl) {
+                    metaEl.textContent = 'Không thể lưu tệp: ' + (err.message || 'Lỗi ghi đĩa.');
+                    setTimeout(() => {
+                        if (shareViewSeq === reqId && metaEl) metaEl.textContent = prevMeta;
+                    }, 4000);
+                }
+            } finally {
+                if (btn && shareViewSeq === reqId) btn.disabled = false;
+            }
             return;
         }
 
-        const btn = $('shareViewDownloadBtn');
-        const binBtn = $('shareViewBinaryDownloadBtn');
+        let handle;
+        try {
+            handle = await openDiskSaveHandle(shareViewMeta.name);
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            showShareViewError(err.message || 'Trình duyệt không hỗ trợ lưu trực tiếp ra đĩa.');
+            return;
+        }
+        if (!shareViewMeta || !shareViewAuthKeyB64) return;
+
         btn.disabled = true;
         if (binBtn) binBtn.disabled = true;
         $('shareViewBinaryWrap').hidden = true;
         $('shareViewError').hidden = true;
-        $('shareViewLoadingText').textContent = 'Đang tải & giải mã "' + shareViewMeta.name + '"…';
+        $('shareViewLoadingText').textContent = 'Đang giải mã & ghi ra đĩa "' + shareViewMeta.name + '"…';
         $('shareViewProgress').hidden = false;
         $('shareViewProgress').value = 0;
         $('shareViewLoading').hidden = false;
 
+        let writable = null;
         try {
-            const blob = await fetchDecryptedShareBlob((done, total, bytesDone, bytesTotal) => {
-                const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
-                $('shareViewProgress').value = Math.max(0, Math.min(100, pct));
-                $('shareViewLoadingText').textContent =
-                    'Đang giải mã khối ' + done + '/' + total + ' (' + pct + '% · ' +
-                    formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…';
-            });
-            shareViewBlob = blob;
-            triggerBrowserDownload(blob, shareViewMeta.name);
+            writable = await handle.createWritable();
+            await downloadChunkedFileToWritable(
+                shareViewMeta,
+                shareViewAuthKeyB64,
+                writable,
+                (done, total, bytesDone, bytesTotal) => {
+                    const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                    $('shareViewProgress').value = Math.max(0, Math.min(100, pct));
+                    $('shareViewLoadingText').textContent =
+                        'Đang giải mã & ghi ra đĩa khối ' + done + '/' + total + ' (' + pct + '% · ' +
+                        formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…';
+                },
+                (index) => '/api/share/chunk?index=' + index
+            );
+            await writable.close();
+            writable = null;
             $('shareViewLoading').hidden = true;
-            $('shareViewBinaryDesc').textContent = 'Đã giải mã và xác thực toàn vẹn "' + shareViewMeta.name + '" (' + shareViewMeta.totalChunks + ' khối).';
+            $('shareViewBinaryDesc').textContent = 'Đã giải mã, xác thực toàn vẹn và ghi trực tiếp ra đĩa "' + shareViewMeta.name + '" (' + shareViewMeta.totalChunks + ' khối).';
             $('shareViewBinaryWrap').hidden = false;
         } catch (err) {
+            if (writable) {
+                await writable.abort().catch(() => {});
+            }
             showShareViewError(err.message || 'Không thể tải hoặc giải mã tệp chia sẻ.');
         } finally {
             btn.disabled = false;

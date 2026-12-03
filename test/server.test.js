@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 
-const { createServer } = require('../src/server.js');
+const { createServer, ensureMinioReady } = require('../src/server.js');
 const { createS3Client } = require('../src/s3.js');
 const zk = require('../src/crypto.js');
 const keycode = require('../src/keycode.js');
@@ -798,5 +798,36 @@ test('MinIO S3 (AWS4-HMAC-SHA256): lưu, đọc và xoá phẳng cả Drive Mani
     } finally {
         await s.close();
         await new Promise((r) => mockMinio.close(r));
+    }
+});
+
+test('ensureMinioReady: không gọi Docker khi endpoint là S3/R2 từ xa hoặc khi AUTO_START_MINIO=0', async () => {
+    const remoteFakeS3 = {
+        cfg: { endpoint: 'https://demo-account.r2.cloudflarestorage.com', bucket: 'zk-vault' },
+        async ensureBucket() {
+            throw new Error('ECONNREFUSED');
+        }
+    };
+    await assert.rejects(
+        () => ensureMinioReady(remoteFakeS3),
+        (err) => /Không kết nối được S3\/MinIO/.test(err.message) && !/docker/i.test(err.message)
+    );
+
+    const prevEnv = process.env.AUTO_START_MINIO;
+    process.env.AUTO_START_MINIO = '0';
+    try {
+        const localFakeS3 = {
+            cfg: { endpoint: 'http://127.0.0.1:9000', bucket: 'zk-vault' },
+            async ensureBucket() {
+                throw new Error('ECONNREFUSED');
+            }
+        };
+        await assert.rejects(
+            () => ensureMinioReady(localFakeS3),
+            (err) => /Không kết nối được S3\/MinIO/.test(err.message) && !/docker/i.test(err.message)
+        );
+    } finally {
+        if (prevEnv === undefined) delete process.env.AUTO_START_MINIO;
+        else process.env.AUTO_START_MINIO = prevEnv;
     }
 });

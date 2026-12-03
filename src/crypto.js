@@ -12,7 +12,7 @@
  *    ├─ HKDF-SHA256(K, "zkv1/auth") → authKey (32B) → gửi trong header Authorization
  *    └─ SHA-256("zkv1/id" ‖ authKey)[0..15] → id    → định danh 32 hex trên server
  *
- * ── 2. HAI ĐỊNH DẠNG GÓI NHỊ PHÂN DUY NHẤT CỦA HỆ THỐNG ────────────────
+ * ── 2. BA ĐỊNH DẠNG GÓI NHỊ PHÂN CHUẨN CỦA HỆ THỐNG ────────────────────
  *
  *   A) Bản đồ Kho — Drive Manifest (<id>.zkv, byte đầu VERSION_DRIVE = 0x05):
  *      +---------+-----------+-----------------------------------+----------+
@@ -31,6 +31,13 @@
  *        AAD_i = 0x04 ‖ ASCII(blobId, 32B) ‖ uint32_be(i) (4B) ‖ isLast(0x00|0x01)
  *      → Đọc/ghi song song O(1), chống trùng IV, chống đảo thứ tự khối, chống
  *        cắt cụt khối cuối và chống ghép tráo khối giữa các tệp.
+ *
+ *   C) Bản đồ Chia sẻ — Share Manifest (shares/<shareId>.zks, VERSION_SHARE = 0x06):
+ *      +---------+-----------+-----------------------------------+----------+
+ *      | 0x06    | IV 12 B   | Ciphertext JSON 1 tệp (mode "ro") | tag 16 B |
+ *      +---------+-----------+-----------------------------------+----------+
+ *      Mã hoá bằng `shareEncKey` dẫn xuất tách miền từ `shareKey` trong URL
+ *      fragment `#s=...` (AAD = [0x06]), không liên hệ với kho gốc.
  */
 (function (root, factory) {
     const api = factory();

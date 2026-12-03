@@ -249,13 +249,33 @@ function createMemoryS3() {
                 window.__cspViolations.push(e.violatedDirective + ' -> ' + e.blockedURI);
             });
             window.__downloadedBytes = -1;
+            window.__savedFilename = '';
+            window.__savedWriteCalls = 0;
+            window.__savedClosed = false;
             window.__revokedUrls = [];
-            const origCreate = URL.createObjectURL.bind(URL);
-            const origRevoke = URL.revokeObjectURL.bind(URL);
-            URL.createObjectURL = function(blob) {
-                window.__downloadedBytes = blob.size;
-                return origCreate(blob);
+            window.showSaveFilePicker = async function(opts) {
+                window.__savedFilename = (opts && opts.suggestedName) || '';
+                window.__downloadedBytes = 0;
+                window.__savedWriteCalls = 0;
+                window.__savedClosed = false;
+                return {
+                    async createWritable() {
+                        return {
+                            async write(data) {
+                                window.__savedWriteCalls++;
+                                window.__downloadedBytes += data.byteLength != null ? data.byteLength : data.size;
+                            },
+                            async close() {
+                                window.__savedClosed = true;
+                            },
+                            async abort() {
+                                window.__savedClosed = false;
+                            }
+                        };
+                    }
+                };
             };
+            const origRevoke = URL.revokeObjectURL.bind(URL);
             URL.revokeObjectURL = function(url) {
                 window.__revokedUrls.push(url);
                 return origRevoke(url);
@@ -280,10 +300,12 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`document.getElementById('expiryConfigPanel').hidden && document.getElementById('driveExpiry').textContent === 'Không tự huỷ'`),
             'chuyển cấu hình kho về Không tự huỷ thành công');
 
-        // Tải xuống tệp 9 MB từ 3 khối
+        // Tải xuống tệp 9 MB từ 3 khối (ghi trực tiếp từng khối qua showSaveFilePicker)
         await tab2.cdp.eval(`document.querySelector('#driveList .download-item-btn').click()`);
-        check(await tab2.cdp.waitFor(`window.__downloadedBytes === ${9 * 1024 * 1024}`, 15000),
-            'tải xuống & giải mã ghép đủ đúng 9 MB từ 3 khối');
+        check(await tab2.cdp.waitFor(
+            `window.__savedClosed === true && window.__savedWriteCalls === 3 && window.__downloadedBytes === ${9 * 1024 * 1024} && window.__savedFilename === 'du-lieu-lon-9mb.bin'`,
+            15000
+        ), 'tải xuống & ghi trực tiếp 3 khối (9 MB) ra đĩa qua showSaveFilePicker');
 
         // Tìm kiếm "ke-hoach" từ thư mục gốc
         await tab2.cdp.eval(`(function(){
@@ -405,11 +427,40 @@ function createMemoryS3() {
             document.addEventListener('securitypolicyviolation', (e) => {
                 window.__cspViolations.push(e.violatedDirective + ' -> ' + e.blockedURI);
             });
+            window.__shareSavedBytes = 0;
+            window.__shareSavedFilename = '';
+            window.__shareSavedClosed = false;
+            window.showSaveFilePicker = async function(opts) {
+                window.__shareSavedFilename = (opts && opts.suggestedName) || '';
+                window.__shareSavedBytes = 0;
+                window.__shareSavedClosed = false;
+                return {
+                    async createWritable() {
+                        return {
+                            async write(data) {
+                                window.__shareSavedBytes += data.byteLength != null ? data.byteLength : data.size;
+                            },
+                            async close() {
+                                window.__shareSavedClosed = true;
+                            },
+                            async abort() {
+                                window.__shareSavedClosed = false;
+                            }
+                        };
+                    }
+                };
+            };
         })()`);
         check(await tab3.cdp.waitFor(`!document.getElementById('shareStage').hidden && !document.getElementById('shareViewImageWrap').hidden && document.getElementById('shareViewImg').naturalWidth === 48`),
             'người nhận mở liên kết #s=... xem được đúng ảnh anh-mau.png (48×32 px) ở chế độ Chỉ đọc');
         check(await tab3.cdp.eval(`document.getElementById('driveWorkspace').hidden && document.getElementById('shareViewModeBadge').textContent === 'Chỉ đọc'`),
             'trang chia sẻ cách ly hoàn toàn, không hiển thị không gian kho hay tệp khác');
+
+        await tab3.cdp.eval(`document.getElementById('shareViewDownloadBtn').click()`);
+        check(await tab3.cdp.waitFor(
+            `window.__shareSavedClosed === true && window.__shareSavedBytes > 0 && window.__shareSavedFilename === 'anh-mau.png'`,
+            10000
+        ), 'người nhận tải tệp chia sẻ anh-mau.png ra đĩa qua showSaveFilePicker');
 
         // Chủ kho bấm Thu hồi liên kết trong hộp thoại chia sẻ -> Tab 3 tải lại bị chặn
         await tab2.cdp.eval(`document.querySelector('#shareActiveList .revoke-share-btn').click()`);

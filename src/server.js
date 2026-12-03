@@ -1,13 +1,14 @@
 /*!
  * server.js — Backend lưu trữ Zero-Knowledge Drive theo mô hình Hybrid:
- *   - SQLite (data/vault.db) : chỉ lưu metadata vòng đời, phiên bản & chỉ số khối
- *                              (secrets, vault_meta, secret_chunks)
- *   - MinIO S3 (bucket)      : lưu phẳng 100% bản mã (<id>.zkv và <id>/<blobId>/<i>.part)
+ *   - SQLite (data/vault.db) : chỉ lưu metadata vòng đời, phiên bản, chỉ số khối & chia sẻ
+ *                              (secrets, vault_meta, secret_chunks, shares)
+ *   - S3 / MinIO (bucket)    : lưu phẳng 100% bản mã (<id>.zkv, <id>/<blobId>/<i>.part và shares/<shareId>.zks)
  *
- *   node src/server.js         →  tự bật MinIO (docker compose up -d) + chạy http://127.0.0.1:8787
+ *   node src/server.js         →  tự bật MinIO cục bộ (docker compose up -d) nếu cần + chạy http://127.0.0.1:8787
  *
- * Server hoàn toàn mù cấu trúc kho: chỉ biết chuỗi hex `id` (băm một chiều từ `authKey`),
- * bản đồ kho đã mã hoá `<id>.zkv` (0x05) và các khối nhị phân phẳng `<id>/<blobId>/<i>.part` (0x04).
+ * Server hoàn toàn mù cấu trúc kho: chỉ biết chuỗi hex `id` / `shareId` (băm một chiều),
+ * bản đồ kho `<id>.zkv` (0x05), khối nhị phân phẳng `<id>/<blobId>/<i>.part` (0x04)
+ * và gói chia sẻ chỉ đọc `shares/<shareId>.zks` (0x06).
  *
  * API
  *   POST   /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids [+ X-ZKV-TTL]   body: Drive Manifest (0x05)
@@ -1427,14 +1428,23 @@ function createServer(options = {}) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function isLocalS3Endpoint(endpoint) {
+    try {
+        const host = new URL(endpoint).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+        return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    } catch {
+        return false;
+    }
+}
+
 async function ensureMinioReady(s3Client) {
     try {
         await s3Client.ensureBucket();
         return;
     } catch (firstErr) {
-        if (process.env.AUTO_START_MINIO === '0') {
+        if (process.env.AUTO_START_MINIO === '0' || !isLocalS3Endpoint(s3Client.cfg.endpoint)) {
             throw new Error(
-                'Không kết nối được MinIO tại ' + s3Client.cfg.endpoint + ': ' + firstErr.message
+                'Không kết nối được S3/MinIO tại ' + s3Client.cfg.endpoint + ': ' + firstErr.message
             );
         }
     }

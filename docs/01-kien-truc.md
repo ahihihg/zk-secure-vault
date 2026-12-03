@@ -8,29 +8,34 @@
 │                                  │  HTTPS │                                         │
 │  public/index.html               │◄──────►│  src/server.js                          │
 │  public/app.js                   │        │  ├─ POST/GET/PUT/DELETE /api/secret     │
-│  src/crypto.js  ─────────────────┤        │  ├─ PUT/GET /api/secret/chunk           │
-│  src/keycode.js                  │        │  ├─ GET     /api/secret/chunks          │
-│                                  │        │  └─ GET     /api/health                 │
-│  • Giải mã cây thư mục (0x05)    │        │                                         │
-│  • Điều hướng kho con nhiều cấp  │        │  SQLite (data/vault.db — chỉ metadata): │
-│  • Tạo / xem / sửa tệp .txt      │        │   ├─ secrets (id, created_at, expires)  │
+│  src/crypto.js  ─────────────────┤        │  ├─ PATCH   /api/secret/expiry          │
+│  src/keycode.js                  │        │  ├─ PUT/GET /api/secret/chunk(s)        │
+│                                  │        │  ├─ POST/GET/DELETE /api/share(s)       │
+│  • Giải mã cây thư mục (0x05)    │        │  ├─ GET     /api/share/chunk            │
+│  • Điều hướng kho con nhiều cấp  │        │  └─ GET     /api/health                 │
+│  • Tạo / xem / sửa tệp .txt      │        │                                         │
+│  • Xem trước an toàn ảnh & PDF   │        │  SQLite (data/vault.db — chỉ metadata): │
+│  • Chia sẻ riêng 1 tệp (#s=…)    │        │   ├─ secrets (id, created_at, expires)  │
 │  • Cắt tệp 4 MB (file.slice)     │        │   ├─ vault_meta (manifest_version)      │
-│  • Đổi tên / di chuyển / tìm     │        │   └─ secret_chunks (chỉ số & kích thước)│
-│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │                                         │
-└──────────────────────────────────┘        │  MinIO S3 (src/s3.js — lưu phẳng 100%): │
-                                            │   ├─ <id>.zkv (Bản đồ cây thư mục 0x05) │
-                                            │   └─ <id>/<blobId>/<i>.part (khối 4 MB) │
+│  • Tải thẳng đĩa showSaveFile…   │        │   ├─ secret_chunks (chỉ số & kích thước)│
+│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   └─ shares (share_id, secret_id, blob) │
+└──────────────────────────────────┘        │                                         │
+                                            │  S3 / MinIO (src/s3.js — phẳng 100%):   │
+                                            │   ├─ <id>.zkv (Drive Manifest 0x05)     │
+                                            │   ├─ <id>/<blobId>/<i>.part (khối 4 MB) │
+                                            │   └─ shares/<shareId>.zks (Share 0x06)  │
                                             └─────────────────────────────────────────┘
 ```
 
 ---
 
-## Nguyên lý cốt lõi: Cây thư mục ở Client — Lưu trữ phẳng trên MinIO
+## Nguyên lý cốt lõi: Cây thư mục ở Client — Lưu trữ phẳng trên S3
 
-Hệ thống tuyệt đối **không tạo thư mục vật lý** trên server hay trên MinIO S3, mà chia toàn bộ dữ liệu của kho thành **đúng 2 loại gói nhị phân chuẩn**:
+Hệ thống tuyệt đối **không tạo thư mục vật lý** trên server hay trên S3/MinIO, mà chia toàn bộ dữ liệu thành **3 loại gói nhị phân chuẩn**:
 
-1. **Bản đồ Kho (`<id>.zkv` — byte đầu `0x05`):** Một gói JSON nhỏ (chỉ vài KB) được mã hoá bằng `encKey`, chứa danh sách mọi thư mục và tệp tin liên kết với nhau qua `parentId`, kèm khoá riêng `(fileKey, blobId, noncePrefix)` của từng tệp.
-2. **Khối dữ liệu (`<id>/<blobId>/<i>.part` — byte đầu `0x04`):** Mỗi tệp (dù là tệp `.txt` vài chục byte soạn trực tiếp trên web hay tệp video `2 GB`) đều được cắt thành các lát cắt `≤ 4 MB` và mã hoá bằng `fileKey` riêng của tệp đó, lưu phẳng ngang hàng nhau trên MinIO.
+1. **Bản đồ Kho (`<id>.zkv` — byte đầu `0x05`):** Gói JSON nhỏ (vài KB) được mã hoá bằng `encKey`, chứa danh sách mọi thư mục và tệp tin liên kết qua `parentId`, kèm khoá riêng `(fileKey, blobId, noncePrefix)` của từng tệp.
+2. **Khối dữ liệu (`<id>/<blobId>/<i>.part` — byte đầu `0x04`):** Mỗi tệp (từ tệp `.txt` vài chục byte đến tệp video `2 GB`) đều được cắt thành lát cắt `≤ 4 MB` và mã hoá bằng `fileKey` riêng của tệp đó, lưu phẳng ngang hàng nhau trên S3.
+3. **Bản đồ Chia sẻ (`shares/<shareId>.zks` — byte đầu `0x06`):** Gói nhỏ được mã hoá bằng `shareEncKey` dẫn xuất từ `shareKey` (nằm trong URL fragment `#s=...`), chỉ chứa đúng metadata + `(blobId, fileKey, noncePrefix)` của **1 tệp duy nhất** ở chế độ chỉ đọc (`ro`), hoàn toàn cách ly với `encKey` và các tệp khác trong kho.
 
 ```
 GÓC NHÌN NGƯỜI DÙNG (sau khi giải mã <id>.zkv tại trình duyệt)
@@ -41,34 +46,41 @@ GÓC NHÌN NGƯỜI DÙNG (sau khi giải mã <id>.zkv tại trình duyệt)
    │         └── 📕 hop-dong.pdf        ──► trỏ tới blob_b2 + fileKey_2
    └── 🎬 video-demo.mp4 (9 MB, 3 khối) ──► trỏ tới blob_c3 + fileKey_3
 
-GÓC NHÌN MINIO S3 & SERVER (phẳng hoàn toàn, mù cấu trúc)
+GÓC NHÌN MINIO / CLOUDFLARE R2 (phẳng hoàn toàn, mù cấu trúc)
   bucket zk-vault/
-   ├── 110ceb4b…zkv                     (Bản đồ kho đã mã hoá bằng encKey)
+   ├── 110ceb4b…zkv                     (Bản đồ kho 0x05 đã mã hoá bằng encKey)
    ├── 110ceb4b…/blob_a1/0.part         (Khối mã hoá bằng fileKey_1)
    ├── 110ceb4b…/blob_b2/0.part         (Khối mã hoá bằng fileKey_2)
-   ├── 110ceb4b…/blob_c3/0.part         (Khối 0 của video, 4 MB)
-   ├── 110ceb4b…/blob_c3/1.part         (Khối 1 của video, 4 MB)
-   └── 110ceb4b…/blob_c3/2.part         (Khối cuối của video, 1 MB)
+   ├── 110ceb4b…/blob_c3/0.part..2.part (3 khối 4 MB mã hoá bằng fileKey_3)
+   └── shares/9f8e7d6c….zks             (Gói chia sẻ chỉ đọc 0x06 cho riêng blob_b2)
 ```
 
-### 4 lợi ích trực tiếp:
+### 5 lợi ích trực tiếp:
 1. **Ẩn kín 100% cấu trúc kho:** Server không biết kho có bao nhiêu thư mục, lồng sâu mấy tầng, hay khối `.part` nào nằm trong thư mục nào.
-2. **Mở kho tức thì (< 10 ms):** Khi dán key `ZKV1-…`, trình duyệt chỉ tải mỗi `<id>.zkv` vài KB là hiện xong toàn bộ cây thư mục. Bấm xem/tải tệp nào mới tải đúng các khối `.part` của tệp đó.
-3. **Đổi tên / Di chuyển tức thì (0 ms):** Đổi tên hoặc chuyển cả một nhánh thư mục nặng hàng GB sang thư mục khác chỉ cần sửa trường `name` hoặc `parentId` trong JSON rồi mã hoá lại `<id>.zkv` — **0 byte** tệp trên MinIO phải sao chép.
-4. **Một cơ chế thống nhất cho mọi loại dữ liệu:** Kể cả tính năng **📝 Tạo / Xem / Sửa tệp `.txt`** ngay trên trình duyệt cũng lưu thành một tệp `.txt` thực thụ có `fileKey` + `blobId` riêng nằm đúng trong thư mục đang mở, loại bỏ hoàn toàn kiểu lưu văn bản 200 từ rời rạc ở các bản prototype cũ.
+2. **Mở kho tức thì (< 10 ms):** Dán key `ZKV1-…` chỉ tải mỗi `<id>.zkv` vài KB là hiện toàn bộ cây thư mục. Bấm xem hoặc tải tệp nào mới tải đúng các khối `.part` của tệp đó.
+3. **Đổi tên / Di chuyển tức thì (0 ms):** Chuyển cả nhánh thư mục hàng GB chỉ cần cập nhật `parentId` trong JSON rồi mã hoá lại `<id>.zkv` — **0 byte** dữ liệu `.part` trên S3 phải sao chép.
+4. **Chia sẻ riêng lẻ 1 tệp không lộ kho gốc:** Nhờ mỗi tệp có sẵn `(blobId, fileKey, noncePrefix)` độc lập, chia sẻ chỉ đọc không cần giải mã hay mã hoá lại tệp gốc, và thu hồi ngay khi chủ kho bấm xoá liên kết.
+5. **Tải tệp lớn không tràn RAM:** Trình duyệt dùng File System Access API (`showSaveFilePicker`) tải từng lô 4 khối, giải mã và ghi tuần tự thẳng ra ổ cứng rồi giải phóng RAM ngay lập tức.
 
 ---
 
-## Khóa phiên bản chống xung đột (Optimistic Locking — `409`)
+## Khóa phiên bản (Optimistic Locking — `409`) & Tự huỷ linh hoạt
 
-Vì 1 key `ZKV1-…` có thể được mở đồng thời trên nhiều tab hoặc nhiều máy:
-- Bảng `vault_meta` trong SQLite lưu `manifest_version` (`1, 2, 3…`).
-- Khi mở kho (`GET /api/secret`), server trả header `X-ZKV-Version`.
-- Khi lưu thay đổi (`PUT /api/secret`), trình duyệt gửi kèm `X-ZKV-If-Version`. Nếu thiết bị khác đã lưu bản mới hơn trước đó, server trả **`409 VERSION_CONFLICT`**, giữ nguyên an toàn mọi tệp mới trên MinIO và nhắc người dùng bấm **↻ Làm mới**.
+- **Optimistic Locking:** Bảng `vault_meta` lưu `manifest_version` (`1, 2, 3…`). Khi lưu (`PUT /api/secret`), trình duyệt gửi kèm `X-ZKV-If-Version`; nếu thiết bị khác đã lưu bản mới hơn, server trả `409 VERSION_CONFLICT` để chống ghi đè mất tệp.
+- **Thời gian tự huỷ (TTL):** Mặc định kho mới **không tự huỷ** (`expires_at = 0`), người dùng có thể bật hẹn giờ tự huỷ (từ 1 phút đến 10 năm) khi tạo kho hoặc thay đổi bất cứ lúc nào qua `PATCH /api/secret/expiry`. Liên kết chia sẻ `#s=...` cũng có TTL độc lập (nhưng không vượt quá hạn kho gốc).
 
 ---
 
 ## Dọn rác tự động 2 tầng (Garbage Collection)
 
-1. **Dọn rác chọn lọc ngay khi sửa/xoá (`syncAndPurgeVaultBlobs`):** Mỗi lần cập nhật kho, trình duyệt gửi danh sách `X-ZKV-Blob-Ids` còn đang sử dụng. Server đối chiếu với bảng `secret_chunks` và **xoá sạch ngay khỏi SQLite + MinIO mọi khối `.part` của những tệp vừa bị xoá** (hoặc bị ghi đè khi sửa tệp `.txt`).
-2. **Dọn khối mồ côi & hết hạn TTL (`sweepExpired`):** Chạy nền mỗi 10 phút để dọn các kho quá hạn 7 ngày không sửa đổi, đồng thời quét riêng bảng `secret_chunks` để dọn sạch các khối `.part` bị tải dở dang khi người dùng tắt tab giữa chừng.
+1. **Dọn rác chọn lọc ngay khi sửa/xoá (`syncAndPurgeVaultBlobs`):** Mỗi lần cập nhật kho, trình duyệt gửi danh sách `X-ZKV-Blob-Ids` còn đang sử dụng. Server xoá sạch khỏi SQLite + S3 mọi khối `.part` của tệp đã bị gỡ, đồng thời **tự động thu hồi mọi liên kết chia sẻ (`shares`)** trỏ tới `blobId` vừa bị xoá.
+2. **Dọn khối mồ côi & hết hạn TTL (`sweepExpired`):** Chạy nền mỗi 10 phút để dọn các kho quá hạn, liên kết chia sẻ hết hạn, và các khối `.part` mồ côi bị tải dở dang sau 24 giờ.
+
+---
+
+## Triển khai linh hoạt (Có hoặc Không cần Docker Desktop)
+
+Client `src/s3.js` dùng chuẩn ký **AWS Signature v4** nên có thể nối tới 3 loại backend S3 mà không sửa một dòng code nào:
+1. **Docker Desktop (mặc định):** `node src/server.js` tự chạy `docker compose up -d` bật MinIO cục bộ tại `127.0.0.1:9000`.
+2. **`minio.exe` đơn lẻ (Windows, không cần Docker):** Chạy `minio.exe server .\data\minio --console-address ":9001"` rồi chạy `AUTO_START_MINIO=0 node src/server.js`.
+3. **Cloudflare R2 / S3 Cloud (không cần Docker):** Cấu hình `AUTO_START_MINIO=0`, `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION=auto`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` rồi chạy `node src/server.js`.

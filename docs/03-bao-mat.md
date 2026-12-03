@@ -3,10 +3,11 @@
 ## Ba trụ cột Zero-Knowledge của hệ thống
 
 1. **Mọi dữ liệu rõ chỉ tồn tại ở trình duyệt:** Tên thư mục, cây thư mục, tên tệp, kiểu MIME và nội dung tệp đều được mã hoá trước khi rời máy người dùng.
-2. **Tách biệt khoá hai tầng (`encKey` & `fileKey`):**
-   - `encKey` bảo vệ bản đồ cây thư mục `<id>.zkv` và không bao giờ rời trình duyệt.
-   - Mỗi tệp tin có một `fileKey` 32 byte ngẫu nhiên riêng biệt bảo vệ các khối `.part` của nó.
-3. **Tra cứu một chiều:** Server chỉ nhận `authKey` qua header `Authorization` rồi băm một chiều ra `id`, không có phương tiện toán học để suy ngược lại `K` hay `encKey`.
+2. **Tách biệt khoá ba tầng (`encKey`, `fileKey` & `shareKey`):**
+   - `encKey` bảo vệ bản đồ cây thư mục `<id>.zkv` (`0x05`) và không bao giờ rời trình duyệt.
+   - Mỗi tệp tin có một `fileKey` 32 byte ngẫu nhiên riêng biệt bảo vệ các khối `.part` (`0x04`) của nó.
+   - Mỗi liên kết chia sẻ có một `shareKey` 32 byte riêng nằm trong URL fragment `#s=...` (trình duyệt không gửi phần sau `#` lên HTTP server) bảo vệ gói `shares/<shareId>.zks` (`0x06`).
+3. **Tra cứu một chiều:** Server chỉ nhận `authKey` (hoặc `shareAuthKey`) qua header `Authorization` rồi băm một chiều ra `id` / `shareId`, không có phương tiện toán học để suy ngược lại `K`, `encKey` hay `shareKey`.
 
 ---
 
@@ -14,21 +15,24 @@
 
 | Kịch bản tấn công | Kết quả | Cơ chế phòng vệ |
 |---|---|---|
-| Quản trị viên hoặc kẻ trộm lấy toàn bộ `vault.db` + bucket MinIO | Chỉ thấy các chuỗi hex (`id`, `blobId`) và các khối nhị phân phẳng; hoàn toàn mù tên tệp, tên thư mục và cấu trúc cha-con | `encKey` không có trên server; lưu trữ vật lý phẳng 100% trên MinIO |
+| Quản trị viên hoặc kẻ trộm lấy toàn bộ `vault.db` + bucket S3 | Chỉ thấy chuỗi hex (`id`, `blobId`, `shareId`) và các khối nhị phân phẳng; hoàn toàn mù tên tệp, tên thư mục và cấu trúc cha-con | `encKey` và `shareKey` không có trên server; lưu trữ vật lý phẳng 100% trên S3 |
 | Theo dõi từ khoá khi người dùng tìm kiếm trong kho | Server không nhận bất kỳ request tìm kiếm nào | Tìm kiếm lọc trực tiếp trên mảng `nodes` trong RAM trình duyệt |
-| Sửa 1 bit trong `<id>.zkv` hoặc trong bất kỳ khối `.part` nào | Giải mã thất bại ngay lập tức (`AUTH_FAILED`) | Thẻ xác thực AES-GCM 128-bit |
+| Sửa 1 bit trong `<id>.zkv`, `<shareId>.zks` hoặc bất kỳ khối `.part` nào | Giải mã thất bại ngay lập tức (`AUTH_FAILED`) | Thẻ xác thực AES-GCM 128-bit |
 | Đảo thứ tự khối (`0.part` ↔ `1.part`) | Giải mã thất bại (`AUTH_FAILED`) | Chỉ số khối `uint32_be(i)` nằm trong cả `IV_i` lẫn `AAD_i` |
 | Xoá bớt khối cuối của tệp lớn (Truncation Attack) | Bị phát hiện kép (`TRUNCATED_STREAM` & `AUTH_FAILED`) | `totalChunks` khoá trong Manifest + cờ `isLast` trong `AAD` của khối cuối |
 | Ghép tráo khối của tệp B sang tệp A trong cùng kho (Splice Attack) | Giải mã thất bại (`AUTH_FAILED`) | Khác `fileKey` và khác `blobId` trong `AAD` |
 | Sửa tệp văn bản `.txt` nhiều lần trên cùng một kho | Không bao giờ tái sử dụng Nonce | Mỗi lần lưu tệp `.txt` đều sinh bộ `(fileKey, blobId, noncePrefix)` hoàn toàn mới và xoá `blobId` cũ |
 | Chèn tên độc hại `../../` hoặc tạo vòng lặp thư mục `A → B → A` | Bị từ chối ngay (`BAD_NODE_NAME` / `CYCLE_DETECTED`) | `sanitizeNodeName()` và `validateDriveNodes()` kiểm chứng nghiêm ngặt |
 | Hai thiết bị cùng sửa 1 kho làm ghi đè mất tệp của nhau | Thiết bị lưu muộn bị chặn `409 VERSION_CONFLICT` | Bảng `vault_meta.manifest_version` + header `X-ZKV-If-Version` |
-| Chèn mã độc XSS / CSS inline đánh cắp key trên trang | Bị chặn | CSP nghiêm ngặt (`script-src 'self'; style-src 'self'`), dùng `<progress>` chuẩn HTML5 |
+| Tải lên tệp HTML/JS đổi đuôi thành `.pdf` hoặc `.png` để tấn công XSS khi xem trước | Bị chặn hiển thị trực tiếp, không thực thi script | Kiểm chứng **magic bytes** sau giải mã (`%PDF-`, chữ ký PNG/JPEG/GIF/WebP/AVIF/BMP), gắn MIME đã kiểm chứng + CSP chặt (`script-src 'self'`, `object-src 'none'`) và thu hồi Blob URL ngay khi đóng preview |
+| Người nhận liên kết chia sẻ `#s=...` cố đọc tệp khác trong kho hoặc sửa/xoá kho | Bị từ chối (`401`/`404`) | `shareAuthKey` chỉ truy cập được `GET /api/share` và `GET /api/share/chunk` cho đúng 1 `blobId` đã ghi trong bảng `shares`; `shareKey` không liên hệ gì tới `K` của kho |
+| Lỗi mạng/sửa bit giữa chừng khi tải tệp lớn ghi thẳng ra đĩa (`showSaveFilePicker`) | Không lưu tệp hỏng lên ổ cứng | `downloadChunkedFileToWritable` gọi `writable.abort()` khi có lỗi giải mã hoặc sai kích thước, chỉ `writable.close()` sau khi xác thực toàn vẹn 100% các khối |
+| Chèn mã độc XSS / CSS inline đánh cắp key trên trang | Bị chặn | CSP nghiêm ngặt (`script-src 'self'; style-src 'self'`), zoom/xoay ảnh dùng CSS class thay vì inline style |
 
 ---
 
 ## Giới hạn cần lưu ý
 
 - **Mất key `ZKV1-…` là mất vĩnh viễn kho:** Không có tài khoản nên server không thể khôi phục khoá hộ người dùng.
-- **Ai cầm key đều có toàn quyền trên kho** (xem, tải, tạo, sửa, xoá). Hãy bảo quản key như chìa khoá vật lý và bấm **Đóng kho** khi dùng xong trên máy chung.
+- **Ai cầm Master Key `ZKV1-…` đều có toàn quyền trên kho** (xem, tải, tạo, sửa, xoá). Khi chỉ muốn cho người khác xem/tải 1 tệp, hãy dùng tính năng **Chia sẻ chỉ đọc (`#s=...`)** thay vì gửi key kho.
 - **Metadata kích thước:** Để bảo vệ ổ đĩa (hạn mức 2 GB/tệp, 5 GB/kho), server biết số lượng khối `.part` và kích thước xấp xỉ của từng tệp, nhưng không biết tên tệp hay loại tệp.
