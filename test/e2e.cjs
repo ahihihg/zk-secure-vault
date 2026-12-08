@@ -473,6 +473,156 @@ function createMemoryS3() {
         check(await tab4.cdp.waitFor(`!document.getElementById('shareViewError').hidden && /thu hồi|không tồn tại/i.test(document.getElementById('shareViewErrorText').textContent)`),
             'liên kết đã thu hồi không còn truy cập được nữa');
 
+        // 6. Chia sẻ THƯ MỤC chỉ đọc + Tự động đồng bộ khi tải thêm tệp (Live Sync)
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewFolderBtn').click();
+            document.getElementById('driveActionInput').value = 'Tài liệu chia sẻ';
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`/Tài liệu chia sẻ/.test(document.getElementById('driveList').textContent)`),
+            'tạo thư mục "Tài liệu chia sẻ" ở gốc');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Tài liệu chia sẻ'));
+            row.querySelector('.drive-name-btn.is-folder').click();
+        })()`);
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewFolderBtn').click();
+            document.getElementById('driveActionInput').value = 'Báo cáo';
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`/Báo cáo/.test(document.getElementById('driveList').textContent)`),
+            'tạo thư mục con "Báo cáo" bên trong thư mục sắp chia sẻ');
+
+        await tab2.cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'ban-dau.txt';
+            document.getElementById('noteContentInput').value = 'Tệp có sẵn trước khi chia sẻ thư mục.';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /ban-dau\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tạo tệp ban-dau.txt bên trong thư mục con Báo cáo');
+
+        await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Tài liệu chia sẻ'));
+            row.querySelector('.share-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareModal').hidden && /Chia sẻ thư mục/.test(document.getElementById('shareModalTitle').textContent)`),
+            'mở hộp thoại chia sẻ thư mục "Tài liệu chia sẻ"');
+
+        await tab2.cdp.eval(`document.getElementById('createShareLinkBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareResultBox').hidden && /\\/#s=[A-Za-z0-9_-]{43}$/.test(document.getElementById('shareLinkOutput').value)`),
+            'tạo liên kết chia sẻ thư mục chỉ đọc (#s=...)');
+        const folderShareUrl = await tab2.cdp.eval(`document.getElementById('shareLinkOutput').value`);
+        await tab2.cdp.eval(`document.getElementById('shareModalCloseBtn').click()`);
+        check(await tab2.cdp.waitFor(`/Đang chia sẻ/.test(document.getElementById('driveList').textContent)`),
+            'thư mục hiển thị trạng thái "Đang chia sẻ" trong Drive chủ kho');
+
+        const tab5 = await openTab(folderShareUrl);
+        tabs.push(tab5.ws);
+        await tab5.cdp.eval(`(function(){
+            window.__cspViolations = [];
+            document.addEventListener('securitypolicyviolation', (e) => {
+                window.__cspViolations.push(e.violatedDirective + ' -> ' + e.blockedURI);
+            });
+            window.__folderSavedBytes = 0;
+            window.__folderSavedFilename = '';
+            window.__folderSavedClosed = false;
+            window.showSaveFilePicker = async function(opts) {
+                window.__folderSavedFilename = (opts && opts.suggestedName) || '';
+                window.__folderSavedBytes = 0;
+                window.__folderSavedClosed = false;
+                return {
+                    async createWritable() {
+                        return {
+                            async write(data) {
+                                window.__folderSavedBytes += data.byteLength != null ? data.byteLength : data.size;
+                            },
+                            async close() {
+                                window.__folderSavedClosed = true;
+                            },
+                            async abort() {
+                                window.__folderSavedClosed = false;
+                            }
+                        };
+                    }
+                };
+            };
+        })()`);
+
+        check(await tab5.cdp.waitFor(`!document.getElementById('shareStage').hidden && !document.getElementById('shareViewFolderWrap').hidden && /Báo cáo/.test(document.getElementById('shareFolderList').textContent)`),
+            'người nhận mở link thư mục thấy giao diện duyệt thư mục chỉ đọc');
+        check(await tab5.cdp.eval(`document.querySelectorAll('#shareFolderList .row-text-btn.danger').length === 0 && !document.body.textContent.includes('ngoai-thu-muc')`),
+            'trang thư mục chia sẻ không có nút sửa/xoá và cách ly hoàn toàn');
+
+        await tab5.cdp.eval(`document.querySelector('#shareFolderList .drive-name-btn.is-folder').click()`);
+        check(await tab5.cdp.waitFor(`/ban-dau\\.txt/.test(document.getElementById('shareFolderList').textContent)`),
+            'người nhận điều hướng vào thư mục con "Báo cáo" thấy ban-dau.txt');
+
+        await tab5.cdp.eval(`document.querySelector('#shareFolderList .share-folder-view-btn').click()`);
+        check(await tab5.cdp.waitFor(`!document.getElementById('shareViewTextWrap').hidden && /Tệp có sẵn trước khi chia sẻ thư mục/.test(document.getElementById('shareViewText').textContent)`),
+            'người nhận mở xem nội dung ban-dau.txt trong thư mục chia sẻ');
+
+        await tab5.cdp.eval(`document.getElementById('shareViewBackToFolderBtn').click()`);
+        check(await tab5.cdp.waitFor(`!document.getElementById('shareViewFolderWrap').hidden`),
+            'bấm Quay lại thư mục đưa về đúng danh sách thư mục chia sẻ');
+
+        await tab5.cdp.eval(`document.querySelector('#shareFolderList .share-folder-download-btn').click()`);
+        check(await tab5.cdp.waitFor(
+            `window.__folderSavedClosed === true && window.__folderSavedBytes > 0 && window.__folderSavedFilename === 'ban-dau.txt'`,
+            10000
+        ), 'người nhận tải ban-dau.txt từ thư mục chia sẻ ra đĩa qua showSaveFilePicker');
+
+        // Chủ kho tải thêm tệp moi-them.txt vào thư mục con Báo cáo -> tự đồng bộ sang link chia sẻ cũ
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Tài liệu chia sẻ'));
+            row.querySelector('.drive-name-btn.is-folder').click();
+        })()`);
+        await tab2.cdp.eval(`document.querySelector('#driveList .drive-name-btn.is-folder').click()`);
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'moi-them.txt';
+            document.getElementById('noteContentInput').value = 'Nội dung mới đồng bộ tự động sau khi tạo link!';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /moi-them\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'chủ kho tạo thêm moi-them.txt trong thư mục đã chia sẻ');
+        await sleep(300);
+
+        // Người nhận bấm Làm mới trên đúng URL #s=... cũ -> thấy ngay moi-them.txt!
+        await tab5.cdp.eval(`document.getElementById('shareViewRefreshBtn').click()`);
+        check(await tab5.cdp.waitFor(`/moi-them\\.txt/.test(document.getElementById('shareFolderList').textContent)`, 10000),
+            'người nhận bấm Làm mới thấy ngay tệp moi-them.txt vừa đồng bộ trên cùng URL cũ');
+
+        await tab5.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#shareFolderList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('moi-them.txt'));
+            row.querySelector('.share-folder-view-btn').click();
+        })()`);
+        check(await tab5.cdp.waitFor(`!document.getElementById('shareViewTextWrap').hidden && /đồng bộ tự động sau khi tạo link/.test(document.getElementById('shareViewText').textContent)`),
+            'người nhận giải mã đọc được tệp moi-them.txt vừa đồng bộ');
+        await tab5.cdp.eval(`document.getElementById('shareViewBackToFolderBtn').click()`);
+
+        // Chủ kho xoá thư mục "Tài liệu chia sẻ" -> tự động thu hồi liên kết chia sẻ thư mục
+        await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Tài liệu chia sẻ'));
+            row.querySelector('button.danger').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!/Tài liệu chia sẻ/.test(document.getElementById('driveList').textContent)`),
+            'chủ kho xoá thư mục "Tài liệu chia sẻ" thành công');
+        await sleep(300);
+
+        await tab5.cdp.eval(`document.getElementById('shareViewRefreshBtn').click()`);
+        check(await tab5.cdp.waitFor(`!document.getElementById('shareViewError').hidden && /thu hồi|không tồn tại/i.test(document.getElementById('shareViewErrorText').textContent)`),
+            'xoá thư mục tự động thu hồi liên kết chia sẻ thư mục (tab người nhận bị chặn)');
+
         // Xoá toàn bộ kho
         await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden`),
@@ -487,12 +637,13 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
             'key của kho đã xoá không còn mở lại được nữa');
 
-        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors);
+        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');
 
         const cspViolations = (await cdp.eval(`window.__cspViolations || []`))
             .concat(await tab2.cdp.eval(`window.__cspViolations || []`))
-            .concat(await tab3.cdp.eval(`window.__cspViolations || []`));
+            .concat(await tab3.cdp.eval(`window.__cspViolations || []`))
+            .concat(await tab5.cdp.eval(`window.__cspViolations || []`));
         check(cspViolations.length === 0, 'không có vi phạm CSP', cspViolations.join('; '));
 
         console.log(fails ? '\n' + fails + ' kiểm tra THẤT BẠI' : '\nTất cả kiểm tra đều đạt');

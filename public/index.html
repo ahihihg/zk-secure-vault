@@ -322,6 +322,14 @@
                             </div>
                         </div>
                         <div class="share-card-actions">
+                            <button class="btn btn-ghost btn-sm" id="shareViewBackToFolderBtn" type="button" hidden>← Quay lại thư mục</button>
+                            <button class="btn btn-ghost btn-sm" id="shareViewRefreshBtn" type="button" hidden>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="23 4 23 10 17 10"/>
+                                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                                </svg>
+                                Làm mới
+                            </button>
                             <div class="preview-image-controls" id="shareViewImgControls" hidden>
                                 <button class="btn-icon-quiet" id="shareImgZoomOutBtn" type="button" title="Thu nhỏ" aria-label="Thu nhỏ">
                                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -376,6 +384,28 @@
                         <div class="share-binary-wrap" id="shareViewBinaryWrap" hidden>
                             <p class="share-binary-desc" id="shareViewBinaryDesc">Bấm nút bên dưới để tải tệp về máy.</p>
                             <button class="btn btn-primary" id="shareViewBinaryDownloadBtn" type="button">Tải tệp về máy</button>
+                        </div>
+
+                        <div class="share-folder-wrap" id="shareViewFolderWrap" hidden>
+                            <div class="share-folder-bar">
+                                <nav class="breadcrumb" id="shareFolderBreadcrumb" aria-label="Đường dẫn thư mục chia sẻ"></nav>
+                                <div class="search-field share-folder-search-wrap">
+                                    <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <circle cx="11" cy="11" r="8"/>
+                                        <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                                    </svg>
+                                    <input type="search" id="shareFolderSearch" class="search-box share-folder-search"
+                                        placeholder="Tìm trong thư mục chia sẻ…" aria-label="Tìm trong thư mục chia sẻ">
+                                </div>
+                            </div>
+                            <div class="drive-surface share-folder-surface">
+                                <div class="drive-list-head share-folder-head" aria-hidden="true">
+                                    <span>Tên</span>
+                                    <span class="drive-head-meta">Chi tiết</span>
+                                    <span class="drive-head-actions">Thao tác</span>
+                                </div>
+                                <div class="drive-list share-folder-list" id="shareFolderList"></div>
+                            </div>
                         </div>
                     </div>
 
@@ -445,7 +475,7 @@
 
                     <div class="share-section share-list-section">
                         <div class="share-list-head">
-                            <span class="inline-label">Liên kết đang hoạt động của tệp này</span>
+                            <span class="inline-label" id="shareListHeading">Liên kết đang hoạt động của tệp này</span>
                             <span class="hint" id="shareListCount"></span>
                         </div>
                         <div class="share-active-list" id="shareActiveList"></div>

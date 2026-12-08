@@ -831,3 +831,252 @@ test('ensureMinioReady: không gọi Docker khi endpoint là S3/R2 từ xa hoặ
         else process.env.AUTO_START_MINIO = prevEnv;
     }
 });
+
+test('Chia sẻ thư mục Read-Only (0x06) + Đồng bộ trực tiếp (PUT /api/share) & Cách ly quyền tuyệt đối', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+
+        const plain1 = new TextEncoder().encode('Nội dung file 1 trong thư mục');
+        const plain2 = new TextEncoder().encode('Nội dung file 2 mới đồng bộ thêm');
+        const plainPrivate = new TextEncoder().encode('Tệp bí mật nằm ngoài thư mục');
+
+        const split1 = await zk.splitAndEncryptBytes(plain1, { chunkSize: 1024 });
+        const split2 = await zk.splitAndEncryptBytes(plain2, { chunkSize: 1024 });
+        const splitPrivate = await zk.splitAndEncryptBytes(plainPrivate, { chunkSize: 1024 });
+
+        for (const sp of [split1, splitPrivate]) {
+            const putChunk = await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64),
+                body: sp.parts[0]
+            });
+            assert.equal(putChunk.status, 201);
+        }
+
+        const nodes = [
+            { id: 'f_share', type: 'folder', parentId: 'root', name: 'Thư mục chia sẻ' },
+            { id: 'f_child', type: 'folder', parentId: 'f_share', name: 'Báo cáo' },
+            {
+                id: 'n_1', type: 'file', parentId: 'f_child', name: 'file-1.txt',
+                mime: 'text/plain', size: split1.size, blobId: split1.cipher.blobId,
+                fileKey: split1.cipher.fileKey, noncePrefix: split1.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            },
+            {
+                id: 'n_priv', type: 'file', parentId: 'root', name: 'ngoai-thu-muc.txt',
+                mime: 'text/plain', size: splitPrivate.size, blobId: splitPrivate.cipher.blobId,
+                fileKey: splitPrivate.cipher.fileKey, noncePrefix: splitPrivate.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }
+        ];
+
+        const shareKey = zk.randomKey();
+        const derivedShare = await zk.deriveShareKeys(shareKey);
+
+        const drive1 = await zk.encryptDriveManifest({
+            nodes,
+            folderShares: [{
+                shareId: derivedShare.shareId,
+                folderId: 'f_share',
+                shareKey: derivedShare.shareKeyB64,
+                createdAt: Date.now()
+            }]
+        }, rootKey);
+        const postVault = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(drive1.authKeyB64, { 'X-ZKV-Blob-Ids': drive1.blobIds.join(',') }),
+            body: drive1.container
+        });
+        assert.equal(postVault.status, 201);
+
+        // 1. Tạo liên kết chia sẻ thư mục f_share (chứa 1 tệp + 1 thư mục con)
+        const sub1 = zk.buildFolderShareSubtree(nodes, 'f_share');
+        const sealed1 = await zk.encryptShareManifest({
+            kind: 'folder',
+            mode: 'ro',
+            rootFolderId: sub1.rootFolderId,
+            name: sub1.name,
+            nodes: sub1.nodes
+        }, shareKey);
+
+        const createRes = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(owner.authKeyB64, {
+                'X-ZKV-Share-Id': sealed1.shareId,
+                'X-ZKV-Share-Kind': 'folder',
+                'X-ZKV-Blob-Ids': sealed1.blobIds.join(','),
+                'X-ZKV-Share-Mode': 'ro',
+                'X-ZKV-TTL': '0'
+            }),
+            body: sealed1.container
+        });
+        assert.equal(createRes.status, 201);
+
+        // 2. Người nhận đọc thư mục chia sẻ & tải file-1.txt
+        const get1 = await fetch(`${s.base}/api/share`, { headers: auth(derivedShare.authKeyB64) });
+        assert.equal(get1.status, 200);
+        assert.equal(get1.headers.get('x-zkv-share-kind'), 'folder');
+        assert.equal(get1.headers.get('x-zkv-share-version'), '1');
+
+        const dec1 = await zk.decryptShareManifest(new Uint8Array(await get1.arrayBuffer()), shareKey);
+        assert.equal(dec1.kind, 'folder');
+        assert.equal(dec1.nodes.length, 2);
+
+        const chunk1Res = await fetch(`${s.base}/api/share/chunk?blobId=${split1.cipher.blobId}&index=0`, {
+            headers: auth(derivedShare.authKeyB64)
+        });
+        assert.equal(chunk1Res.status, 200);
+        assert.deepEqual(
+            await zk.decryptAndJoinChunks([new Uint8Array(await chunk1Res.arrayBuffer())], dec1.nodes.find((n) => n.id === 'n_1')),
+            plain1
+        );
+
+        // 3. Cách ly quyền tuyệt đối: không thể đọc blob nằm ngoài thư mục chia sẻ hoặc tự gọi PUT /api/share
+        assert.equal(
+            (await fetch(`${s.base}/api/share/chunk?blobId=${splitPrivate.cipher.blobId}&index=0`, {
+                headers: auth(derivedShare.authKeyB64)
+            })).status,
+            404
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/share`, {
+                method: 'PUT',
+                headers: auth(derivedShare.authKeyB64, {
+                    'X-ZKV-Share-Id': sealed1.shareId,
+                    'X-ZKV-Share-Kind': 'folder',
+                    'X-ZKV-Blob-Ids': 'none'
+                }),
+                body: sealed1.container
+            })).status,
+            404
+        );
+
+        // 4. Chủ kho tải thêm file-2.txt vào nhánh chia sẻ và đồng bộ PUT /api/share
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${split2.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64),
+                body: split2.parts[0]
+            })).status,
+            201
+        );
+        const nodes2 = nodes.concat([{
+            id: 'n_2', type: 'file', parentId: 'f_child', name: 'file-2.txt',
+            mime: 'text/plain', size: split2.size, blobId: split2.cipher.blobId,
+            fileKey: split2.cipher.fileKey, noncePrefix: split2.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        }]);
+        const drive2 = await zk.encryptDriveManifest({
+            nodes: nodes2,
+            folderShares: drive1.folderShares
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(drive2.authKeyB64, {
+                    'X-ZKV-Blob-Ids': drive2.blobIds.join(','),
+                    'X-ZKV-If-Version': '1'
+                }),
+                body: drive2.container
+            })).status,
+            200
+        );
+
+        const sub2 = zk.buildFolderShareSubtree(nodes2, 'f_share');
+        const sealed2 = await zk.encryptShareManifest({
+            kind: 'folder',
+            mode: 'ro',
+            rootFolderId: sub2.rootFolderId,
+            name: sub2.name,
+            nodes: sub2.nodes
+        }, shareKey);
+        const updateShareRes = await fetch(`${s.base}/api/share`, {
+            method: 'PUT',
+            headers: auth(owner.authKeyB64, {
+                'X-ZKV-Share-Id': sealed2.shareId,
+                'X-ZKV-Share-Kind': 'folder',
+                'X-ZKV-Blob-Ids': sealed2.blobIds.join(',')
+            }),
+            body: sealed2.container
+        });
+        assert.equal(updateShareRes.status, 200);
+        assert.equal((await updateShareRes.json()).version, 2);
+
+        // Người nhận dùng lại chính link cũ là thấy cả file-2.txt và tải được khối mới
+        const get2 = await fetch(`${s.base}/api/share`, { headers: auth(derivedShare.authKeyB64) });
+        assert.equal(get2.status, 200);
+        assert.equal(get2.headers.get('x-zkv-share-version'), '2');
+        const dec2 = await zk.decryptShareManifest(new Uint8Array(await get2.arrayBuffer()), shareKey);
+        assert.equal(dec2.nodes.length, 3);
+        const chunk2Res = await fetch(`${s.base}/api/share/chunk?blobId=${split2.cipher.blobId}&index=0`, {
+            headers: auth(derivedShare.authKeyB64)
+        });
+        assert.equal(chunk2Res.status, 200);
+        assert.deepEqual(
+            await zk.decryptAndJoinChunks([new Uint8Array(await chunk2Res.arrayBuffer())], dec2.nodes.find((n) => n.id === 'n_2')),
+            plain2
+        );
+
+        // 5. Khi kho không còn tệp nào (chỉ còn thư mục trống), share thư mục KHÔNG bị GC xoá oan
+        const onlyEmptyNodes = [
+            { id: 'f_share', type: 'folder', parentId: 'root', name: 'Thư mục chia sẻ' },
+            { id: 'f_child', type: 'folder', parentId: 'f_share', name: 'Báo cáo' }
+        ];
+        const driveEmpty = await zk.encryptDriveManifest({
+            nodes: onlyEmptyNodes,
+            folderShares: drive1.folderShares
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(driveEmpty.authKeyB64, {
+                    'X-ZKV-Blob-Ids': 'none',
+                    'X-ZKV-If-Version': '2'
+                }),
+                body: driveEmpty.container
+            })).status,
+            200
+        );
+        const subEmpty = zk.buildFolderShareSubtree(onlyEmptyNodes, 'f_share');
+        const sealedEmpty = await zk.encryptShareManifest({
+            kind: 'folder',
+            mode: 'ro',
+            rootFolderId: subEmpty.rootFolderId,
+            name: subEmpty.name,
+            nodes: subEmpty.nodes
+        }, shareKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/share`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Share-Id': sealedEmpty.shareId,
+                    'X-ZKV-Share-Kind': 'folder',
+                    'X-ZKV-Blob-Ids': 'none'
+                }),
+                body: sealedEmpty.container
+            })).status,
+            200
+        );
+        assert.equal((await fetch(`${s.base}/api/share`, { headers: auth(derivedShare.authKeyB64) })).status, 200);
+        assert.equal(
+            (await fetch(`${s.base}/api/share/chunk?blobId=${split1.cipher.blobId}&index=0`, {
+                headers: auth(derivedShare.authKeyB64)
+            })).status,
+            404
+        );
+
+        // 6. Thu hồi share thư mục -> người nhận bị chặn 404
+        assert.equal(
+            (await fetch(`${s.base}/api/share?shareId=${sealed1.shareId}`, {
+                method: 'DELETE',
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+        assert.equal((await fetch(`${s.base}/api/share`, { headers: auth(derivedShare.authKeyB64) })).status, 404);
+    } finally {
+        await s.close();
+    }
+});

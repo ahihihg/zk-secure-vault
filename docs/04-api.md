@@ -26,11 +26,12 @@ Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
 
 | Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
 |---|---|---|---|---|---|
-| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Blob-Id` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* | Gói Share Manifest (`0x06`, ≤ 64 KB) | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp đã có trong kho |
-| `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực của kho / của 1 tệp |
+| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file` \| `folder`), `X-ZKV-Blob-Id` / `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* | Gói Share Manifest (`0x06`, ≤ 2 MB) | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục |
+| `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind`, `X-ZKV-Blob-Ids` | Gói Share Manifest (`0x06`, ≤ 2 MB) | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=...`) |
+| `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>&kind=file\|folder`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực của kho / của 1 tệp |
 | `DELETE` | `/api/share` | `vaultAuthKey` | `?shareId=<32hex>` | — | Thu hồi ngay 1 liên kết chia sẻ |
-| `GET` | `/api/share` | `shareAuthKey` | — | — | Người nhận tải gói `shares/<shareId>.zks` (`0x06`) |
-| `GET` | `/api/share/chunk` | `shareAuthKey` | `?index=<n>` | — | Người nhận tải khối `.part` chỉ đọc của đúng tệp được chia sẻ |
+| `GET` | `/api/share` | `shareAuthKey` | — | — | Người nhận tải gói `shares/<shareId>.zks` (`0x06`) kèm `X-ZKV-Share-Kind` |
+| `GET` | `/api/share/chunk` | `shareAuthKey` | `?index=<n>` *(thêm `&blobId=<32hex>` khi chia sẻ thư mục)* | — | Người nhận tải khối `.part` chỉ đọc trong phạm vi tệp/thư mục được chia sẻ |
 | `GET` | `/api/health` | — | — | — | Trạng thái hệ thống & cấu hình `maxFileBytes`, `maxVaultBytes` |
 
 ---
@@ -75,9 +76,10 @@ Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
 - Lưu trên S3 tại `<id>/<blobId>/<index>.part`.
 - Chặn khối đơn `> 8 MB`, tổng một tệp `> 2 GB` (`MAX_FILE_MB`) và tổng toàn kho `> 5 GB` (`MAX_VAULT_MB`).
 
-### 6. Luồng Chia sẻ Chỉ đọc (`/api/share*`)
-- Chủ kho dùng `vaultAuthKey` gọi `POST /api/share` với `X-ZKV-Share-Id` (32 hex tính từ `shareAuthKey`), `X-ZKV-Blob-Id` (phải tồn tại trong kho) và body là gói `0x06` đã mã hoá. Tối đa `200` liên kết chia sẻ/kho.
-- Người nhận tách `shareKey` từ `#s=...`, dẫn xuất `shareAuthKey` rồi gọi `GET /api/share` (nhận gói `0x06` + header `X-ZKV-Share-Mode: ro`, `X-ZKV-Expires`) và `GET /api/share/chunk?index=<n>` để giải mã từng khối.
+### 6. Luồng Chia sẻ Chỉ đọc & Đồng bộ thư mục (`/api/share*`)
+- Chủ kho dùng `vaultAuthKey` gọi `POST /api/share` với `X-ZKV-Share-Id` (32 hex tính từ `shareAuthKey`), `X-ZKV-Share-Kind: file | folder`, `X-ZKV-Blob-Id` (cho tệp) hoặc `X-ZKV-Blob-Ids` (`none` nếu thư mục trống) và body là gói `0x06` đã mã hoá. Tối đa `200` liên kết chia sẻ/kho.
+- Khi thư mục đang chia sẻ có thay đổi, trình duyệt chủ kho dùng lại `shareKey` lưu kín trong `<id>.zkv` (`0x05`) để mã hoá gói `0x06` mới và gọi `PUT /api/share` — giữ nguyên link `#s=...` cũ.
+- Người nhận tách `shareKey` từ `#s=...`, dẫn xuất `shareAuthKey` rồi gọi `GET /api/share` (nhận gói `0x06` + header `X-ZKV-Share-Kind`, `X-ZKV-Share-Mode: ro`, `X-ZKV-Share-Version`, `X-ZKV-Share-Expires`) và `GET /api/share/chunk?index=<n>` (kèm `&blobId=<32hex>` nếu là thư mục) để giải mã từng khối.
 
 ---
 

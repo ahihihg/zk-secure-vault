@@ -124,7 +124,10 @@ shareKey (32 byte ngẫu nhiên từ CSPRNG — đặt trong URL fragment #s=…
 
 Gói `shares/<shareId>.zks` trên S3 có định dạng:
 ```
-[0x06 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON tệp đơn (mode: "ro")] ‖ [GCM Tag (16 byte)]
+[0x06 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON (kind: "file" | "folder", mode: "ro")] ‖ [GCM Tag (16 byte)]
 ```
-- **Tách miền tuyệt đối (Domain Separation):** Dùng chuỗi `info` riêng (`"zkv1/share/enc"`, `"zkv1/share/auth"`, `"zkv1/share/id"`) và `AAD = [0x06]` nên `shareKey` không bao giờ dùng được cho `/api/secret` và không giải mã được `<id>.zkv` hay bất kỳ tệp nào khác trong kho.
-- **Không mã hoá lại dữ liệu gốc:** Gói `0x06` chỉ đóng gói lại `(blobId, fileKey, noncePrefix, name, mime, size, chunkSize, totalChunks)` của đúng 1 tệp; người nhận dùng `shareAuthKey` tải các khối `.part` gốc qua `GET /api/share/chunk?index=<n>` và giải mã trực tiếp tại trình duyệt.
+- **Tách miền tuyệt đối (Domain Separation):** Dùng chuỗi `info` riêng (`"zkv1/share/enc"`, `"zkv1/share/auth"`, `"zkv1/share/id"`) và `AAD = [0x06]` nên `shareKey` không bao giờ dùng được cho `/api/secret` và không giải mã được `<id>.zkv` hay bất kỳ tệp nào nằm ngoài phạm vi chia sẻ.
+- **Không mã hoá lại dữ liệu gốc:**
+  - Với `kind: "file"`: gói `0x06` chứa `(blobId, fileKey, noncePrefix, name, mime, size, chunkSize, totalChunks)` của đúng 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
+  - Với `kind: "folder"`: hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"`), gói thành JSON `nodes[]` bên trong `0x06`; người nhận tải từng khối bằng `GET /api/share/chunk?blobId=<32hex>&index=<n>` (server đối chiếu bảng `share_blobs`).
+- **Tự động đồng bộ thư mục chia sẻ (Live Sync):** `<id>.zkv` (`0x05`) lưu kèm mảng `folderShares: [{ shareId, folderId, shareKey }]` được mã hoá kín. Khi chủ kho tải thêm tệp, sửa `.txt`, đổi tên hay xoá mục bên trong thư mục đang chia sẻ, trình duyệt tự động mã hoá lại gói `0x06` mới bằng `shareKey` đó và gọi `PUT /api/share` để giữ nguyên URL `#s=...` cũ.

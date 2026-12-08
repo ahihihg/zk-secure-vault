@@ -366,3 +366,101 @@ test('encryptShareManifest / decryptShareManifest trọn vòng (0x06), không l�
         (e) => e.code === 'AUTH_FAILED'
     );
 });
+
+test('encryptDriveManifest / decryptDriveManifest lưu folderShares kín & tự lọc binding mồ côi', async () => {
+    const rootKey = zk.randomKey();
+    const shareKey1 = zk.randomKey();
+    const shareKey2 = zk.randomKey();
+    const d1 = await zk.deriveShareKeys(shareKey1);
+    const d2 = await zk.deriveShareKeys(shareKey2);
+
+    const nodes = [
+        { id: 'f_live', type: 'folder', parentId: 'root', name: 'Thư mục chia sẻ' }
+    ];
+    const folderShares = [
+        { shareId: d1.shareId, folderId: 'f_live', shareKey: d1.shareKeyB64, createdAt: 1000 },
+        { shareId: d2.shareId, folderId: 'f_da_xoa', shareKey: d2.shareKeyB64, createdAt: 2000 }
+    ];
+
+    const sealed = await zk.encryptDriveManifest({ nodes, folderShares }, rootKey);
+    assert.equal(sealed.folderShares.length, 1);
+    assert.equal(sealed.folderShares[0].folderId, 'f_live');
+
+    const rawStr = Buffer.from(sealed.container).toString('latin1');
+    assert.equal(rawStr.includes(d1.shareKeyB64), false);
+
+    const dec = await zk.decryptDriveManifest(sealed.container, rootKey);
+    assert.equal(dec.folderShares.length, 1);
+    assert.equal(dec.folderShares[0].shareId, d1.shareId);
+    assert.equal(dec.folderShares[0].shareKey, d1.shareKeyB64);
+});
+
+test('buildFolderShareSubtree & encryptShareManifest / decryptShareManifest cho thư mục lồng nhiều cấp (0x06)', async () => {
+    const splitA = await zk.splitAndEncryptBytes(new TextEncoder().encode('Tệp trong nhánh'), { chunkSize: 1024 });
+    const splitPrivate = await zk.splitAndEncryptBytes(new TextEncoder().encode('Tệp ngoài nhánh'), { chunkSize: 1024 });
+
+    const allNodes = [
+        { id: 'f_root_share', type: 'folder', parentId: 'root', name: 'Tài liệu dự án' },
+        { id: 'f_sub', type: 'folder', parentId: 'f_root_share', name: 'Báo cáo' },
+        {
+            id: 'n_in', type: 'file', parentId: 'f_sub', name: 'tom-tat.txt',
+            mime: 'text/plain', size: splitA.size, blobId: splitA.cipher.blobId,
+            fileKey: splitA.cipher.fileKey, noncePrefix: splitA.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        },
+        {
+            id: 'n_out', type: 'file', parentId: 'root', name: 'rieng-tu.txt',
+            mime: 'text/plain', size: splitPrivate.size, blobId: splitPrivate.cipher.blobId,
+            fileKey: splitPrivate.cipher.fileKey, noncePrefix: splitPrivate.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        },
+        { id: 'f_empty', type: 'folder', parentId: 'root', name: 'Thư mục trống' }
+    ];
+
+    const subtree = zk.buildFolderShareSubtree(allNodes, 'f_root_share');
+    assert.equal(subtree.name, 'Tài liệu dự án');
+    assert.equal(subtree.nodes.length, 2);
+    assert.equal(subtree.nodes.find((n) => n.id === 'f_sub').parentId, 'root');
+    assert.deepEqual(subtree.blobIds, [splitA.cipher.blobId]);
+    assert.equal(subtree.nodes.some((n) => n.id === 'n_out'), false);
+
+    const shareKey = zk.randomKey();
+    const sealed = await zk.encryptShareManifest({
+        kind: 'folder',
+        mode: 'ro',
+        rootFolderId: subtree.rootFolderId,
+        name: subtree.name,
+        nodes: subtree.nodes
+    }, shareKey);
+
+    assert.equal(sealed.container[0], zk.VERSION_SHARE);
+    assert.equal(sealed.kind, 'folder');
+    assert.deepEqual(sealed.blobIds, [splitA.cipher.blobId]);
+
+    const dec = await zk.decryptShareManifest(sealed.container, sealed.shareKeyB64);
+    assert.equal(dec.kind, 'folder');
+    assert.equal(dec.name, 'Tài liệu dự án');
+    assert.equal(dec.nodes.length, 2);
+    assert.deepEqual(dec.blobIds, [splitA.cipher.blobId]);
+
+    // Thư mục trống vẫn đóng gói và giải mã hợp lệ
+    const emptySub = zk.buildFolderShareSubtree(allNodes, 'f_empty');
+    assert.deepEqual(emptySub.nodes, []);
+    const sealedEmpty = await zk.encryptShareManifest({
+        kind: 'folder',
+        mode: 'ro',
+        rootFolderId: emptySub.rootFolderId,
+        name: emptySub.name,
+        nodes: emptySub.nodes
+    }, zk.randomKey());
+    const decEmpty = await zk.decryptShareManifest(sealedEmpty.container, sealedEmpty.shareKeyB64);
+    assert.equal(decEmpty.kind, 'folder');
+    assert.equal(decEmpty.nodes.length, 0);
+
+    const tampered = new Uint8Array(sealed.container);
+    tampered[20] ^= 0x01;
+    await assert.rejects(
+        () => zk.decryptShareManifest(tampered, shareKey),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+});

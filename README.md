@@ -1,6 +1,6 @@
 # ZK-Vault Drive
 
-**Ổ đĩa đám mây Zero-Knowledge bằng một key duy nhất** — quản lý cây thư mục lồng nhau nhiều tầng, lưu trữ tệp lớn (mỗi tệp ≤ **2 GB**, cả kho ≤ **5 GB**, chia khối `4 MB`), xem trước an toàn ảnh/PDF, chia sẻ liên kết **chỉ đọc (Read-Only `#s=...`)** cho từng tệp và tải thẳng từng khối ra đĩa qua `showSaveFilePicker` — không cần tài khoản. Server và S3 hoàn toàn không biết tên tệp hay cấu trúc thư mục.
+**Ổ đĩa đám mây Zero-Knowledge bằng một key duy nhất** — quản lý cây thư mục lồng nhau nhiều tầng, lưu trữ tệp lớn (mỗi tệp ≤ **2 GB**, cả kho ≤ **5 GB**, chia khối `4 MB`), xem trước an toàn ảnh/PDF, chia sẻ liên kết **chỉ đọc (Read-Only `#s=...`)** cho từng tệp hoặc **cả thư mục có tự động đồng bộ** (`PUT /api/share`) và tải thẳng từng khối ra đĩa qua `showSaveFilePicker` — không cần tài khoản. Server và S3 hoàn toàn không biết tên tệp hay cấu trúc thư mục.
 
 ```
 khởi tạo kho  ──►  sinh key ZKV1-… 256-bit  ──►  tạo folder / soạn .txt / tải tệp lớn (chia khối 4 MB)
@@ -10,7 +10,7 @@ dán key       ──►  giải mã cây thư mục tại máy  ──►  xem 
 ## Chạy thử
 
 Không cần `npm install`. Server chỉ dùng module có sẵn trong Node 24 (`node:http`, `node:sqlite`, `node:crypto`, `node:child_process`) theo mô hình **Hybrid toàn thời gian**:
-- **SQLite** (`data/vault.db`): chỉ lưu metadata vòng đời, khoá phiên bản, chỉ số khối & chia sẻ (`secrets`, `vault_meta`, `secret_chunks`, `shares`).
+- **SQLite** (`data/vault.db`): chỉ lưu metadata vòng đời, khoá phiên bản, chỉ số khối & chia sẻ (`secrets`, `vault_meta`, `secret_chunks`, `shares`, `share_blobs`).
 - **S3 / MinIO** (bucket `zk-vault`): lưu 100% bản mã theo cấu trúc **phẳng hoàn toàn** (`<id>.zkv` bản đồ kho `0x05`, `<id>/<blobId>/<index>.part` khối 4 MB `0x04`, và `shares/<shareId>.zks` gói chia sẻ `0x06`).
 
 ### Cách 1: Dùng Docker Desktop (1 lệnh duy nhất)
@@ -83,16 +83,16 @@ src/
 ├── crypto.js     # HKDF-SHA256 + AES-256-GCM: Drive (0x05), STREAM AEAD (0x04) & Share (0x06)
 ├── keycode.js    # Định dạng key ZKV1-… : Base64URL, 43 ký tự
 ├── s3.js         # Client MinIO / Cloudflare R2 / S3 thuần Node.js (AWS Signature v4)
-└── server.js     # HTTP API + 4 bảng SQLite + S3 + Optimistic Locking, TTL tuỳ chỉnh & Share Read-Only
+└── server.js     # HTTP API + 5 bảng SQLite + S3 + Optimistic Locking, TTL tuỳ chỉnh & Share File/Folder
 public/
-├── index.html    # Giao diện Cloud Drive, trình xem trước ảnh/PDF, hộp thoại chia sẻ & trang #s=...
-├── app.js        # Breadcrumb, file.slice(4 MB), showSaveFilePicker stream ra đĩa, preview & share
+├── index.html    # Giao diện Cloud Drive, xem trước ảnh/PDF, chia sẻ & trình duyệt thư mục #s=...
+├── app.js        # Breadcrumb, 4 MB slice, showSaveFilePicker, preview & đồng bộ chia sẻ thư mục
 └── style.css
 test/
 ├── keycode.test.js  # 11 test định dạng key
-├── crypto.test.js   # 14 test dẫn xuất khoá, chia khối STREAM AEAD, cây thư mục & Share (0x06)
-├── server.test.js   # 11 test tích hợp API, xung đột 409, TTL, Share Read-Only, dọn rác & S3/R2
-└── e2e.cjs          # 40 kiểm tra tự động trên Chrome thật (gồm showSaveFilePicker, Preview & Share)
+├── crypto.test.js   # 16 test dẫn xuất khoá, STREAM AEAD, Drive (0x05) & Share File/Folder (0x06)
+├── server.test.js   # 12 test tích hợp API, 409, TTL, Share File/Folder + PUT /api/share, GC & S3/R2
+└── e2e.cjs          # 57 kiểm tra tự động trên Chrome thật (gồm Preview, Share Tệp & Share Thư mục đồng bộ)
 docs/                # Bộ tài liệu đọc hiểu chi tiết từ kiến trúc đến từng hàm code
 ```
 

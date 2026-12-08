@@ -10,15 +10,16 @@
 │  public/app.js                   │        │  ├─ POST/GET/PUT/DELETE /api/secret     │
 │  src/crypto.js  ─────────────────┤        │  ├─ PATCH   /api/secret/expiry          │
 │  src/keycode.js                  │        │  ├─ PUT/GET /api/secret/chunk(s)        │
-│                                  │        │  ├─ POST/GET/DELETE /api/share(s)       │
+│                                  │        │  ├─ POST/GET/PUT/DELETE /api/share(s) │
 │  • Giải mã cây thư mục (0x05)    │        │  ├─ GET     /api/share/chunk            │
 │  • Điều hướng kho con nhiều cấp  │        │  └─ GET     /api/health                 │
 │  • Tạo / xem / sửa tệp .txt      │        │                                         │
 │  • Xem trước an toàn ảnh & PDF   │        │  SQLite (data/vault.db — chỉ metadata): │
-│  • Chia sẻ riêng 1 tệp (#s=…)    │        │   ├─ secrets (id, created_at, expires)  │
-│  • Cắt tệp 4 MB (file.slice)     │        │   ├─ vault_meta (manifest_version)      │
-│  • Tải thẳng đĩa showSaveFile…   │        │   ├─ secret_chunks (chỉ số & kích thước)│
-│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   └─ shares (share_id, secret_id, blob) │
+│  • Chia sẻ tệp & thư mục (#s=…)  │        │   ├─ secrets (id, created_at, expires)  │
+│  • Tự đồng bộ thư mục chia sẻ    │        │   ├─ vault_meta (manifest_version)      │
+│  • Cắt tệp 4 MB (file.slice)     │        │   ├─ secret_chunks (chỉ số & kích thước)│
+│  • Tải thẳng đĩa showSaveFile…   │        │   ├─ shares (share_id, kind, mode, …)   │
+│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   └─ share_blobs (share_id, blob_id)    │
 └──────────────────────────────────┘        │                                         │
                                             │  S3 / MinIO (src/s3.js — phẳng 100%):   │
                                             │   ├─ <id>.zkv (Drive Manifest 0x05)     │
@@ -35,7 +36,7 @@ Hệ thống tuyệt đối **không tạo thư mục vật lý** trên server h
 
 1. **Bản đồ Kho (`<id>.zkv` — byte đầu `0x05`):** Gói JSON nhỏ (vài KB) được mã hoá bằng `encKey`, chứa danh sách mọi thư mục và tệp tin liên kết qua `parentId`, kèm khoá riêng `(fileKey, blobId, noncePrefix)` của từng tệp.
 2. **Khối dữ liệu (`<id>/<blobId>/<i>.part` — byte đầu `0x04`):** Mỗi tệp (từ tệp `.txt` vài chục byte đến tệp video `2 GB`) đều được cắt thành lát cắt `≤ 4 MB` và mã hoá bằng `fileKey` riêng của tệp đó, lưu phẳng ngang hàng nhau trên S3.
-3. **Bản đồ Chia sẻ (`shares/<shareId>.zks` — byte đầu `0x06`):** Gói nhỏ được mã hoá bằng `shareEncKey` dẫn xuất từ `shareKey` (nằm trong URL fragment `#s=...`), chỉ chứa đúng metadata + `(blobId, fileKey, noncePrefix)` của **1 tệp duy nhất** ở chế độ chỉ đọc (`ro`), hoàn toàn cách ly với `encKey` và các tệp khác trong kho.
+3. **Bản đồ Chia sẻ (`shares/<shareId>.zks` — byte đầu `0x06`):** Gói nhỏ được mã hoá bằng `shareEncKey` dẫn xuất từ `shareKey` (nằm trong URL fragment `#s=...`), hỗ trợ cả `kind: "file"` (1 tệp) và `kind: "folder"` (cây thư mục con + các tệp bên trong) ở chế độ chỉ đọc (`ro`), hoàn toàn cách ly với `encKey` và các phần khác ngoài nhánh chia sẻ. Riêng thư mục chia sẻ còn tự động lưu `folderShares` bên trong `<id>.zkv` để trình duyệt chủ kho tự đồng bộ `PUT /api/share` mỗi khi thư mục thay đổi.
 
 ```
 GÓC NHÌN NGƯỜI DÙNG (sau khi giải mã <id>.zkv tại trình duyệt)

@@ -610,6 +610,45 @@
         return { nodes: cleanNodes, blobIds: Array.from(blobIdSet) };
     }
 
+    function validateFolderShareBindings(rawBindings, cleanNodes) {
+        if (rawBindings == null) return [];
+        if (!Array.isArray(rawBindings)) {
+            throw new VaultError('Danh sách folderShares trong Drive Manifest phải là một mảng.', 'BAD_MANIFEST');
+        }
+
+        const validFolderIds = new Set();
+        for (const n of cleanNodes) {
+            if (n && n.type === 'folder') validFolderIds.add(n.id);
+        }
+
+        const seenShareIds = new Set();
+        const cleanBindings = [];
+        const nowTs = Date.now();
+
+        for (const entry of rawBindings) {
+            if (!entry || typeof entry !== 'object') {
+                throw new VaultError('Phần tử folderShares không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const shareId = String(entry.shareId || '').trim();
+            if (!/^[0-9a-f]{32}$/.test(shareId)) {
+                throw new VaultError('shareId trong folderShares không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const keyBytes = normalizeShareKeyBytes(entry.shareKey);
+            const shareKey = bytesToBase64Url(keyBytes);
+            const folderId = String(entry.folderId || '').trim();
+            if (!folderId || !validFolderIds.has(folderId)) {
+                continue;
+            }
+            if (seenShareIds.has(shareId)) continue;
+            seenShareIds.add(shareId);
+
+            const createdAt = Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : nowTs;
+            cleanBindings.push({ shareId, folderId, shareKey, createdAt });
+        }
+
+        return cleanBindings;
+    }
+
     /**
      * Mã hoá gói Drive Manifest (`0x05`) lưu tại `<id>.zkv`.
      */
@@ -622,12 +661,16 @@
             ? Number(drivePayload.updatedAt)
             : Date.now();
         const { nodes, blobIds } = await validateDriveNodes(drivePayload.nodes || []);
+        const folderShares = validateFolderShareBindings(drivePayload.folderShares, nodes);
 
         const payloadObj = {
             schema: 1,
             updatedAt,
             nodes
         };
+        if (folderShares.length > 0) {
+            payloadObj.folderShares = folderShares;
+        }
 
         const c = subtle();
         const derived = await deriveKeys(rootKey);
@@ -654,7 +697,8 @@
             container,
             authKeyB64: derived.authKeyB64,
             id: derived.id,
-            blobIds
+            blobIds,
+            folderShares
         };
     }
 
@@ -706,11 +750,13 @@
         }
 
         const { nodes, blobIds } = await validateDriveNodes(parsed.nodes);
+        const folderShares = validateFolderShareBindings(parsed.folderShares, nodes);
 
         return {
             updatedAt: Number(parsed.updatedAt || 0),
             nodes,
-            blobIds
+            blobIds,
+            folderShares
         };
     }
 
@@ -777,6 +823,39 @@
         };
     }
 
+    function buildFolderShareSubtree(allNodes, folderId) {
+        if (!Array.isArray(allNodes)) {
+            throw new VaultError('Danh sách nodes của kho phải là một mảng.', 'BAD_SHARE');
+        }
+        const rootNode = allNodes.find((n) => n && n.id === folderId && n.type === 'folder');
+        if (!rootNode) {
+            throw new VaultError('Không tìm thấy thư mục cần chia sẻ.', 'BAD_SHARE');
+        }
+
+        const subtreeIds = collectSubtreeIds(allNodes, folderId);
+        const remappedNodes = [];
+        const blobIdSet = new Set();
+
+        for (const n of allNodes) {
+            if (!n || n.id === folderId || !subtreeIds.has(n.id)) continue;
+            const cloned = {
+                ...n,
+                parentId: (n.parentId || DRIVE_ROOT_ID) === folderId ? DRIVE_ROOT_ID : n.parentId
+            };
+            if (cloned.type === 'file' && cloned.blobId) {
+                blobIdSet.add(String(cloned.blobId));
+            }
+            remappedNodes.push(cloned);
+        }
+
+        return {
+            name: rootNode.name,
+            rootFolderId: rootNode.id,
+            nodes: remappedNodes,
+            blobIds: Array.from(blobIdSet)
+        };
+    }
+
     async function validateSharePayload(raw) {
         if (!raw || typeof raw !== 'object') {
             throw new VaultError('Dữ liệu Share Manifest không hợp lệ.', 'BAD_SHARE');
@@ -786,7 +865,29 @@
             throw new VaultError('Chế độ chia sẻ không hợp lệ: ' + mode + '.', 'BAD_SHARE_MODE');
         }
 
+        const kind = raw.kind == null ? 'file' : String(raw.kind);
+        if (kind !== 'file' && kind !== 'folder') {
+            throw new VaultError('Loại chia sẻ không hợp lệ: ' + kind + '.', 'BAD_SHARE_KIND');
+        }
+
         const name = sanitizeNodeName(raw.name);
+        const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now();
+
+        if (kind === 'folder') {
+            const rootFolderId = raw.rootFolderId ? String(raw.rootFolderId).trim().slice(0, 64) : '';
+            const { nodes, blobIds } = await validateDriveNodes(Array.isArray(raw.nodes) ? raw.nodes : []);
+            return {
+                schema: 1,
+                kind: 'folder',
+                mode,
+                rootFolderId,
+                name,
+                nodes,
+                blobIds,
+                updatedAt
+            };
+        }
+
         const size = Number(raw.size);
         const chunkSize = raw.chunkSize == null ? DEFAULT_CHUNK_BYTES : Number(raw.chunkSize);
         const expectedChunks = countChunksForSize(size, chunkSize);
@@ -804,6 +905,7 @@
 
         return {
             schema: 1,
+            kind: 'file',
             mode,
             nodeId: raw.nodeId ? String(raw.nodeId).trim().slice(0, 64) : '',
             name,
@@ -814,7 +916,7 @@
             noncePrefix: String(raw.noncePrefix),
             chunkSize,
             totalChunks,
-            updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : Date.now()
+            updatedAt
         };
     }
 
@@ -849,7 +951,9 @@
             shareId: derived.shareId,
             authKeyB64: derived.authKeyB64,
             shareKeyB64: derived.shareKeyB64,
-            blobId: clean.blobId,
+            kind: clean.kind,
+            blobId: clean.kind === 'file' ? clean.blobId : '',
+            blobIds: clean.kind === 'folder' ? clean.blobIds : [clean.blobId],
             mode: clean.mode
         };
     }
@@ -917,6 +1021,7 @@
         randomNodeId,
         sanitizeNodeName,
         collectSubtreeIds,
+        buildFolderShareSubtree,
         validateDriveNodes,
         deriveKeys,
         deriveShareKeys,
