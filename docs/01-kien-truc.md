@@ -10,7 +10,7 @@
 │  public/app.js                   │        │  ├─ POST/GET/PUT/DELETE /api/secret     │
 │  src/crypto.js  ─────────────────┤        │  ├─ PATCH   /api/secret/expiry          │
 │  src/keycode.js                  │        │  ├─ PUT/GET /api/secret/chunk(s)        │
-│                                  │        │  ├─ POST/GET/PUT/DELETE /api/share(s) │
+│  src/zip.js                      │        │  ├─ POST/GET/PUT/DELETE /api/share(s) │
 │  • Giải mã cây thư mục (0x05)    │        │  ├─ GET     /api/share/chunk            │
 │  • Điều hướng kho con nhiều cấp  │        │  └─ GET     /api/health                 │
 │  • Tạo / xem / sửa tệp .txt      │        │                                         │
@@ -18,7 +18,7 @@
 │  • Chia sẻ tệp & thư mục (#s=…)  │        │   ├─ secrets (id, created_at, expires)  │
 │  • Tự đồng bộ thư mục chia sẻ    │        │   ├─ vault_meta (manifest_version)      │
 │  • Cắt tệp 4 MB (file.slice)     │        │   ├─ secret_chunks (chỉ số & kích thước)│
-│  • Tải thẳng đĩa showSaveFile…   │        │   ├─ shares (share_id, kind, mode, …)   │
+│  • Tải tệp & .zip showSaveFile…  │        │   ├─ shares (share_id, kind, mode, …)   │
 │  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   └─ share_blobs (share_id, blob_id)    │
 └──────────────────────────────────┘        │                                         │
                                             │  S3 / MinIO (src/s3.js — phẳng 100%):   │

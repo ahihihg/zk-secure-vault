@@ -1194,6 +1194,14 @@
                 openBtn.addEventListener('click', () => navigateToFolder(item.id));
                 actions.appendChild(openBtn);
 
+                const dlDirBtn = document.createElement('button');
+                dlDirBtn.type = 'button';
+                dlDirBtn.className = 'primary btn-xs download-folder-btn';
+                dlDirBtn.textContent = 'Tải';
+                dlDirBtn.title = 'Giải mã và tải cả thư mục dưới dạng tệp .zip';
+                dlDirBtn.addEventListener('click', () => downloadFolderAsZip(item.id, item.name));
+                actions.appendChild(dlDirBtn);
+
                 const shareBtn = document.createElement('button');
                 shareBtn.type = 'button';
                 shareBtn.className = 'row-text-btn share-item-btn';
@@ -1429,6 +1437,127 @@
             await writable.close();
             writable = null;
             setMsg('ok', 'Đã giải mã, xác thực toàn vẹn và ghi trực tiếp ra đĩa "' + esc(item.name) + '" (' + item.totalChunks + ' khối).');
+        } catch (err) {
+            if (writable) {
+                await writable.abort().catch(() => {});
+            }
+            setMsg('err', esc(err.message));
+        } finally {
+            busy = false;
+            setProgress(null);
+        }
+    }
+
+    async function streamFolderToZipWritable(
+        nodes,
+        rootFolderId,
+        emptyRootName,
+        authKeyB64,
+        writable,
+        onProgress,
+        chunkUrlBuilderForFile
+    ) {
+        if (!window.ZKZip) {
+            throw new Error('Không tải được mô-đun đóng gói ZIP.');
+        }
+
+        const entries = ZKZip.collectFolderEntries(nodes, rootFolderId, { emptyRootName });
+        const fileEntries = entries.filter((e) => e.type === 'file');
+        const totalFiles = fileEntries.length;
+        const totalBytes = fileEntries.reduce((sum, e) => sum + e.node.size, 0);
+
+        const zip = ZKZip.createStreamingZipWriter(writable);
+        const zipWritableSink = {
+            write(chunk) {
+                return zip.writeFileChunk(chunk);
+            }
+        };
+
+        let filesDone = 0;
+        let bytesDoneBefore = 0;
+
+        for (const entry of entries) {
+            if (entry.type === 'dir') {
+                await zip.addDirectory(entry.path, entry.updatedAt);
+                continue;
+            }
+
+            const fileNode = entry.node;
+            await zip.beginFile(entry.path, fileNode.updatedAt);
+            await downloadChunkedFileToWritable(
+                fileNode,
+                authKeyB64,
+                zipWritableSink,
+                (done, total, fileBytesDone) => {
+                    if (onProgress) {
+                        onProgress(filesDone, totalFiles, bytesDoneBefore + fileBytesDone, totalBytes, fileNode.name);
+                    }
+                },
+                (index) => chunkUrlBuilderForFile(fileNode, index)
+            );
+            await zip.endFile();
+
+            filesDone++;
+            bytesDoneBefore += fileNode.size;
+            if (onProgress) {
+                onProgress(filesDone, totalFiles, bytesDoneBefore, totalBytes, fileNode.name);
+            }
+        }
+
+        const summary = await zip.finish();
+        return {
+            fileCount: totalFiles,
+            entryCount: summary.entryCount,
+            zipBytes: summary.totalBytes
+        };
+    }
+
+    async function downloadFolderAsZip(folderId, folderName) {
+        if (busy || !activeAuthKeyB64) return;
+        const baseName = (folderName || 'ZK-Vault').trim() || 'ZK-Vault';
+        const zipName = baseName + '.zip';
+
+        let handle;
+        try {
+            handle = await openDiskSaveHandle(zipName);
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            setMsg('err', esc(err.message));
+            return;
+        }
+        if (busy || !activeAuthKeyB64) return;
+
+        busy = true;
+        setProgress(0);
+        setMsg('info', '<span class="spinner"></span>Đang giải mã và đóng gói "' + esc(zipName) + '"…');
+
+        let writable = null;
+        try {
+            writable = await handle.createWritable();
+            const res = await streamFolderToZipWritable(
+                driveNodes,
+                folderId,
+                baseName,
+                activeAuthKeyB64,
+                writable,
+                (filesDone, totalFiles, bytesDone, bytesTotal, currentName) => {
+                    const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                    setProgress(pct);
+                    setMsg(
+                        'info',
+                        '<span class="spinner"></span>Đang đóng gói "' + esc(zipName) + '" — ' +
+                        filesDone + '/' + totalFiles + ' tệp (' + esc(currentName) + ' · ' + pct + '%)…'
+                    );
+                },
+                (fileNode, index) => '/api/secret/chunk?blobId=' + encodeURIComponent(fileNode.blobId) + '&index=' + index
+            );
+            await writable.close();
+            writable = null;
+            setMsg(
+                'ok',
+                'Đã giải mã và tải thư mục "' + esc(zipName) + '" (' +
+                res.fileCount + ' tệp · ' + formatBytes(res.zipBytes) + ').'
+            );
         } catch (err) {
             if (writable) {
                 await writable.abort().catch(() => {});
@@ -1845,6 +1974,17 @@
     $('driveReloadBtn').addEventListener('click', () => {
         if (activeKeyString && !busy) openVaultByKey(activeKeyString, true);
     });
+
+    if ($('driveDownloadCurrentBtn')) {
+        $('driveDownloadCurrentBtn').addEventListener('click', () => {
+            if (!activeAuthKeyB64 || busy) return;
+            const curFolder = driveFolderId === ROOT_ID
+                ? null
+                : driveNodes.find((n) => n.id === driveFolderId && n.type === 'folder');
+            const name = curFolder ? curFolder.name : 'ZK-Vault';
+            downloadFolderAsZip(driveFolderId, name);
+        });
+    }
 
     $('driveNewFolderBtn').addEventListener('click', () => {
         if (!activeRootKey || busy) return;
@@ -2651,6 +2791,7 @@
     function showShareViewError(message) {
         hideShareSingleViewers();
         if ($('shareViewFolderWrap')) $('shareViewFolderWrap').hidden = true;
+        if ($('shareViewDownloadFolderBtn')) $('shareViewDownloadFolderBtn').hidden = true;
         if ($('shareViewBody')) $('shareViewBody').classList.remove('is-folder-browser');
         $('shareViewErrorText').textContent = message;
         $('shareViewError').hidden = false;
@@ -2927,6 +3068,69 @@
         }
     }
 
+    async function downloadSharedFolderAsZip(targetFolderId, targetFolderName) {
+        if (shareViewKind !== 'folder' || !shareViewAuthKeyB64) return;
+        const baseName = (targetFolderName || shareFolderRootName || 'Thu-muc-chia-se').trim() || 'Thu-muc-chia-se';
+        const zipName = baseName + '.zip';
+
+        const btn = $('shareViewDownloadFolderBtn');
+        if (btn && btn.disabled) return;
+
+        let handle;
+        try {
+            handle = await openDiskSaveHandle(zipName);
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+            const metaEl = $('shareViewMeta');
+            if (metaEl) metaEl.textContent = err.message || 'Trình duyệt không hỗ trợ lưu trực tiếp ra đĩa.';
+            return;
+        }
+
+        const reqId = shareViewSeq;
+        const metaEl = $('shareViewMeta');
+        const prevMeta = metaEl ? metaEl.textContent : '';
+        if (btn) btn.disabled = true;
+
+        let writable = null;
+        try {
+            writable = await handle.createWritable();
+            const res = await streamFolderToZipWritable(
+                shareFolderNodes,
+                targetFolderId,
+                baseName,
+                shareViewAuthKeyB64,
+                writable,
+                (filesDone, totalFiles, bytesDone, bytesTotal, currentName) => {
+                    if (reqId !== shareViewSeq || !metaEl) return;
+                    const pct = bytesTotal > 0 ? Math.round((bytesDone / bytesTotal) * 100) : 100;
+                    metaEl.textContent =
+                        'Đang đóng gói "' + zipName + '" — ' + filesDone + '/' + totalFiles +
+                        ' tệp (' + currentName + ' · ' + pct + '%)…';
+                },
+                (fileNode, index) => buildShareChunkUrl(fileNode, index)
+            );
+            await writable.close();
+            writable = null;
+            if (reqId === shareViewSeq && metaEl) {
+                metaEl.textContent =
+                    'Đã giải mã và lưu "' + zipName + '" (' +
+                    res.fileCount + ' tệp · ' + formatBytes(res.zipBytes) + ').';
+                setTimeout(() => {
+                    if (shareViewSeq === reqId && !shareFolderActiveFile && metaEl) metaEl.textContent = prevMeta;
+                }, 2500);
+            }
+        } catch (err) {
+            if (writable) {
+                await writable.abort().catch(() => {});
+            }
+            if (reqId === shareViewSeq && metaEl) {
+                metaEl.textContent = 'Lỗi tải thư mục "' + zipName + '": ' + (err.message || 'Thất bại');
+            }
+        } finally {
+            if (btn && shareViewSeq === reqId) btn.disabled = false;
+        }
+    }
+
     async function openSharedFolderFileViewer(fileNode) {
         if (shareViewKind !== 'folder' || !fileNode || !shareViewAuthKeyB64) return;
         const reqId = ++shareViewSeq;
@@ -2938,6 +3142,7 @@
         $('shareViewBody').classList.remove('is-folder-browser');
         $('shareViewBackToFolderBtn').hidden = false;
         $('shareViewRefreshBtn').hidden = true;
+        if ($('shareViewDownloadFolderBtn')) $('shareViewDownloadFolderBtn').hidden = true;
 
         try {
             await renderSharedSingleFileViewer(fileNode, reqId);
@@ -2959,6 +3164,10 @@
         $('shareViewDownloadBtn').hidden = true;
         $('shareViewDownloadBtn').disabled = true;
         $('shareViewRefreshBtn').hidden = false;
+        if ($('shareViewDownloadFolderBtn')) {
+            $('shareViewDownloadFolderBtn').hidden = false;
+            $('shareViewDownloadFolderBtn').disabled = false;
+        }
         $('shareViewBody').classList.add('is-folder-browser');
         $('shareViewFolderWrap').hidden = false;
 
@@ -3068,6 +3277,14 @@
                 openBtn.textContent = 'Mở';
                 openBtn.addEventListener('click', () => navigateSharedFolder(item.id));
                 actions.appendChild(openBtn);
+
+                const dlDirBtn = document.createElement('button');
+                dlDirBtn.type = 'button';
+                dlDirBtn.className = 'primary btn-xs share-folder-dl-dir-btn';
+                dlDirBtn.textContent = 'Tải';
+                dlDirBtn.title = 'Tải thư mục con này thành tệp .zip';
+                dlDirBtn.addEventListener('click', () => downloadSharedFolderAsZip(item.id, item.name));
+                actions.appendChild(dlDirBtn);
             } else {
                 if (isEditableTextFile(item) || previewKind) {
                     const viewBtn = document.createElement('button');
@@ -3112,6 +3329,7 @@
         $('shareViewModeBadge').textContent = 'Chỉ đọc';
         $('shareViewBackToFolderBtn').hidden = true;
         $('shareViewRefreshBtn').hidden = true;
+        if ($('shareViewDownloadFolderBtn')) $('shareViewDownloadFolderBtn').hidden = true;
         $('shareViewDownloadBtn').hidden = false;
         $('shareViewDownloadBtn').disabled = true;
         hideShareSingleViewers();
@@ -3162,6 +3380,10 @@
                 $('shareViewDownloadBtn').hidden = true;
                 $('shareViewDownloadBtn').disabled = true;
                 $('shareViewRefreshBtn').hidden = false;
+                if ($('shareViewDownloadFolderBtn')) {
+                    $('shareViewDownloadFolderBtn').hidden = false;
+                    $('shareViewDownloadFolderBtn').disabled = false;
+                }
                 $('shareViewLoading').hidden = true;
                 $('shareViewBody').classList.add('is-folder-browser');
                 $('shareViewFolderWrap').hidden = false;
@@ -3188,6 +3410,16 @@
             openSharedLinkFromHash(shareViewKeyB64, { preserveFolderId: shareFolderCurrentId });
         }
     });
+    if ($('shareViewDownloadFolderBtn')) {
+        $('shareViewDownloadFolderBtn').addEventListener('click', () => {
+            if (shareViewKind !== 'folder' || !shareViewAuthKeyB64) return;
+            const curNode = shareFolderCurrentId === ROOT_ID
+                ? null
+                : shareFolderNodes.find((n) => n.id === shareFolderCurrentId && n.type === 'folder');
+            const name = curNode ? curNode.name : shareFolderRootName;
+            downloadSharedFolderAsZip(shareFolderCurrentId, name);
+        });
+    }
     if ($('shareFolderSearch')) {
         $('shareFolderSearch').addEventListener('input', () => {
             shareFolderSearchQuery = $('shareFolderSearch').value;

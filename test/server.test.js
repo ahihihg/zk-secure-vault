@@ -679,7 +679,7 @@ test('bảo mật file tĩnh, CSP chặt và phục vụ thư viện dùng chung
         assert.match(csp, /script-src 'self'/);
         assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
 
-        for (const p of ['/crypto.js', '/keycode.js', '/app.js', '/style.css']) {
+        for (const p of ['/crypto.js', '/keycode.js', '/zip.js', '/app.js', '/style.css']) {
             assert.equal((await fetch(s.base + p)).status, 200);
         }
     } finally {

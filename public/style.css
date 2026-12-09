@@ -991,7 +991,7 @@ textarea {
 
 .drive-list-head {
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(110px, 0.65fr) 376px;
+    grid-template-columns: minmax(0, 1.45fr) minmax(100px, 0.65fr) 416px;
     align-items: center;
     gap: 12px;
     padding: 10px 18px;
@@ -1028,7 +1028,7 @@ textarea {
 
 .drive-row {
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(110px, 0.65fr) 376px;
+    grid-template-columns: minmax(0, 1.45fr) minmax(100px, 0.65fr) 416px;
     align-items: center;
     gap: 12px;
     padding: 12px 18px;

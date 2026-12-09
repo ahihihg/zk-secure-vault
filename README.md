@@ -1,6 +1,6 @@
 # ZK-Vault Drive
 
-**Ổ đĩa đám mây Zero-Knowledge bằng một key duy nhất** — quản lý cây thư mục lồng nhau nhiều tầng, lưu trữ tệp lớn (mỗi tệp ≤ **2 GB**, cả kho ≤ **5 GB**, chia khối `4 MB`), xem trước an toàn ảnh/PDF, chia sẻ liên kết **chỉ đọc (Read-Only `#s=...`)** cho từng tệp hoặc **cả thư mục có tự động đồng bộ** (`PUT /api/share`) và tải thẳng từng khối ra đĩa qua `showSaveFilePicker` — không cần tài khoản. Server và S3 hoàn toàn không biết tên tệp hay cấu trúc thư mục.
+**Ổ đĩa đám mây Zero-Knowledge bằng một key duy nhất** — quản lý cây thư mục lồng nhau nhiều tầng, lưu trữ tệp lớn (mỗi tệp ≤ **2 GB**, cả kho ≤ **5 GB**, chia khối `4 MB`), xem trước an toàn ảnh/PDF, chia sẻ liên kết **chỉ đọc (Read-Only `#s=...`)** cho từng tệp hoặc **cả thư mục có tự động đồng bộ** (`PUT /api/share`), **tải cả thư mục thành `.zip` truyền luồng** và tải thẳng từng khối ra đĩa qua `showSaveFilePicker` — không cần tài khoản. Server và S3 hoàn toàn không biết tên tệp hay cấu trúc thư mục.
 
 ```
 khởi tạo kho  ──►  sinh key ZKV1-… 256-bit  ──►  tạo folder / soạn .txt / tải tệp lớn (chia khối 4 MB)
@@ -82,17 +82,19 @@ Phù hợp cho máy ít RAM không muốn bật Docker Desktop:
 src/
 ├── crypto.js     # HKDF-SHA256 + AES-256-GCM: Drive (0x05), STREAM AEAD (0x04) & Share (0x06)
 ├── keycode.js    # Định dạng key ZKV1-… : Base64URL, 43 ký tự
+├── zip.js        # Đóng gói ZIP truyền luồng (Streaming ZIP STORE + CRC-32 + ZIP64, UTF-8)
 ├── s3.js         # Client MinIO / Cloudflare R2 / S3 thuần Node.js (AWS Signature v4)
 └── server.js     # HTTP API + 5 bảng SQLite + S3 + Optimistic Locking, TTL tuỳ chỉnh & Share File/Folder
 public/
 ├── index.html    # Giao diện Cloud Drive, xem trước ảnh/PDF, chia sẻ & trình duyệt thư mục #s=...
-├── app.js        # Breadcrumb, 4 MB slice, showSaveFilePicker, preview & đồng bộ chia sẻ thư mục
+├── app.js        # Breadcrumb, 4 MB slice, showSaveFilePicker, tải thư mục .zip, preview & đồng bộ chia sẻ
 └── style.css
 test/
 ├── keycode.test.js  # 11 test định dạng key
 ├── crypto.test.js   # 16 test dẫn xuất khoá, STREAM AEAD, Drive (0x05) & Share File/Folder (0x06)
+├── zip.test.js      # 3 test đóng gói ZIP truyền luồng, CRC-32 IEEE & trích xuất cây thư mục
 ├── server.test.js   # 12 test tích hợp API, 409, TTL, Share File/Folder + PUT /api/share, GC & S3/R2
-└── e2e.cjs          # 57 kiểm tra tự động trên Chrome thật (gồm Preview, Share Tệp & Share Thư mục đồng bộ)
+└── e2e.cjs          # 61 kiểm tra tự động trên Chrome thật (gồm Preview, Share Tệp/Thư mục & Tải .zip)
 docs/                # Bộ tài liệu đọc hiểu chi tiết từ kiến trúc đến từng hàm code
 ```
 
@@ -105,7 +107,7 @@ docs/                # Bộ tài liệu đọc hiểu chi tiết từ kiến tr�
 | [03-bảo mật](docs/03-bao-mat.md) | Mô hình mối đe doạ: ẩn cấu trúc kho, chống tráo khối/cắt cụt, preview an toàn & cách ly Read-Only |
 | [04-API](docs/04-api.md) | Đặc tả toàn bộ endpoint Kho & Chia sẻ, header `X-ZKV-*` và bảng mã lỗi |
 | [05-đọc code](docs/05-doc-code.md) | Bản đồ đọc mã nguồn chi tiết từng file và cơ chế stream thẳng ra đĩa `showSaveFilePicker` |
-| [06-kiểm thử](docs/06-kiem-thu.md) | Giải thích 36 unit/server test + 40 kiểm tra E2E và cách tự kiểm chứng thực tế |
+| [06-kiểm thử](docs/06-kiem-thu.md) | Giải thích 42 unit/server test + 61 kiểm tra E2E và cách tự kiểm chứng thực tế |
 
 ## Kiểm thử
 

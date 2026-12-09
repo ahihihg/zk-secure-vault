@@ -1532,7 +1532,8 @@ function createServer(options = {}) {
 
     const SOURCE_ASSETS = new Map([
         ['/crypto.js', path.join(__dirname, 'crypto.js')],
-        ['/keycode.js', path.join(__dirname, 'keycode.js')]
+        ['/keycode.js', path.join(__dirname, 'keycode.js')],
+        ['/zip.js', path.join(__dirname, 'zip.js')]
     ]);
 
     function resolveStatic(pathname) {

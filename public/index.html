@@ -213,6 +213,14 @@
                     <div class="content-header">
                         <nav class="breadcrumb" id="driveBreadcrumb" aria-label="Đường dẫn thư mục"></nav>
                         <div class="toolbar-btns">
+                            <button class="btn btn-ghost btn-sm" id="driveDownloadCurrentBtn" type="button" title="Giải mã và tải toàn bộ thư mục đang mở thành tệp .zip">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                    <polyline points="7 10 12 15 17 10"/>
+                                    <line x1="12" y1="15" x2="12" y2="3"/>
+                                </svg>
+                                Tải thư mục (.zip)
+                            </button>
                             <button class="btn btn-ghost btn-sm" id="driveReloadBtn" type="button" title="Đồng bộ bản đồ kho mới nhất từ server">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                     <polyline points="23 4 23 10 17 10"/>
@@ -329,6 +337,14 @@
                                     <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
                                 </svg>
                                 Làm mới
+                            </button>
+                            <button class="btn btn-primary btn-sm" id="shareViewDownloadFolderBtn" type="button" hidden>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                    <polyline points="7 10 12 15 17 10"/>
+                                    <line x1="12" y1="15" x2="12" y2="3"/>
+                                </svg>
+                                Tải thư mục (.zip)
                             </button>
                             <div class="preview-image-controls" id="shareViewImgControls" hidden>
                                 <button class="btn-icon-quiet" id="shareImgZoomOutBtn" type="button" title="Thu nhỏ" aria-label="Thu nhỏ">
@@ -584,6 +600,7 @@
 
     <script src="/crypto.js"></script>
     <script src="/keycode.js"></script>
+    <script src="/zip.js"></script>
     <script src="/app.js"></script>
 </body>
 

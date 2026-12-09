@@ -608,8 +608,92 @@ function createMemoryS3() {
             'người nhận giải mã đọc được tệp moi-them.txt vừa đồng bộ');
         await tab5.cdp.eval(`document.getElementById('shareViewBackToFolderBtn').click()`);
 
-        // Chủ kho xoá thư mục "Tài liệu chia sẻ" -> tự động thu hồi liên kết chia sẻ thư mục
+        // 7. Tải cả thư mục thành tệp .zip (cả phía Chủ kho lẫn Người nhận thư mục chia sẻ)
+        await tab5.cdp.eval(`document.querySelector('#shareFolderBreadcrumb .crumb-btn').click()`);
+        await tab5.cdp.eval(`(function(){
+            window.__zipChunks = [];
+            window.showSaveFilePicker = async function(opts) {
+                window.__folderSavedFilename = (opts && opts.suggestedName) || '';
+                window.__folderSavedBytes = 0;
+                window.__folderSavedClosed = false;
+                window.__zipChunks = [];
+                return {
+                    async createWritable() {
+                        return {
+                            async write(data) {
+                                const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+                                window.__zipChunks.push(u8.slice());
+                                window.__folderSavedBytes += u8.byteLength;
+                            },
+                            async close() { window.__folderSavedClosed = true; },
+                            async abort() { window.__folderSavedClosed = false; }
+                        };
+                    }
+                };
+            };
+            document.getElementById('shareViewDownloadFolderBtn').click();
+        })()`);
+        check(await tab5.cdp.waitFor(
+            `window.__folderSavedClosed === true && window.__folderSavedFilename === 'Tài liệu chia sẻ.zip' && window.__folderSavedBytes > 100`,
+            10000
+        ), 'người nhận tải cả thư mục chia sẻ thành tệp .zip qua showSaveFilePicker');
+
+        const tab5ZipCheck = await tab5.cdp.eval(`(function(){
+            const total = window.__zipChunks.reduce((s, c) => s + c.byteLength, 0);
+            const all = new Uint8Array(total);
+            let p = 0;
+            for (const c of window.__zipChunks) { all.set(c, p); p += c.byteLength; }
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(all);
+            const sigOk = all[0] === 0x50 && all[1] === 0x4b && all[2] === 0x03 && all[3] === 0x04;
+            const eocdOk = all[total - 22] === 0x50 && all[total - 21] === 0x4b && all[total - 20] === 0x05 && all[total - 19] === 0x06;
+            return sigOk && eocdOk && text.includes('ban-dau.txt') && text.includes('moi-them.txt') && text.includes('đồng bộ tự động sau khi tạo link');
+        })()`);
+        check(tab5ZipCheck, 'tệp .zip người nhận tải về đúng chuẩn PKZIP và chứa đủ các tệp đã giải mã');
+
         await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        await tab2.cdp.eval(`(function(){
+            window.__ownerZipChunks = [];
+            window.showSaveFilePicker = async function(opts) {
+                window.__savedFilename = (opts && opts.suggestedName) || '';
+                window.__downloadedBytes = 0;
+                window.__savedClosed = false;
+                window.__ownerZipChunks = [];
+                return {
+                    async createWritable() {
+                        return {
+                            async write(data) {
+                                const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+                                window.__ownerZipChunks.push(u8.slice());
+                                window.__downloadedBytes += u8.byteLength;
+                            },
+                            async close() { window.__savedClosed = true; },
+                            async abort() { window.__savedClosed = false; }
+                        };
+                    }
+                };
+            };
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Tài liệu chia sẻ'));
+            row.querySelector('.download-folder-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(
+            `window.__savedClosed === true && window.__savedFilename === 'Tài liệu chia sẻ.zip' && window.__downloadedBytes > 100`,
+            10000
+        ), 'chủ kho tải cả thư mục thành tệp .zip qua nút Tải trên dòng thư mục');
+
+        const tab2ZipCheck = await tab2.cdp.eval(`(function(){
+            const total = window.__ownerZipChunks.reduce((s, c) => s + c.byteLength, 0);
+            const all = new Uint8Array(total);
+            let p = 0;
+            for (const c of window.__ownerZipChunks) { all.set(c, p); p += c.byteLength; }
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(all);
+            const sigOk = all[0] === 0x50 && all[1] === 0x4b && all[2] === 0x03 && all[3] === 0x04;
+            const eocdOk = all[total - 22] === 0x50 && all[total - 21] === 0x4b && all[total - 20] === 0x05 && all[total - 19] === 0x06;
+            return sigOk && eocdOk && text.includes('ban-dau.txt') && text.includes('moi-them.txt');
+        })()`);
+        check(tab2ZipCheck, 'tệp .zip chủ kho tải về đúng chuẩn PKZIP và chứa đủ cây thư mục con');
+
+        // Chủ kho xoá thư mục "Tài liệu chia sẻ" -> tự động thu hồi liên kết chia sẻ thư mục
         await tab2.cdp.eval(`(function(){
             const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
             const row = rows.find((r) => r.textContent.includes('Tài liệu chia sẻ'));
