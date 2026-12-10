@@ -11,19 +11,19 @@
 │  src/crypto.js  ─────────────────┤        │  ├─ PATCH   /api/secret/expiry          │
 │  src/keycode.js                  │        │  ├─ PUT/GET /api/secret/chunk(s)        │
 │  src/zip.js                      │        │  ├─ POST/GET/PUT/DELETE /api/share(s) │
-│  • Giải mã cây thư mục (0x05)    │        │  ├─ GET     /api/share/chunk            │
-│  • Điều hướng kho con nhiều cấp  │        │  └─ GET     /api/health                 │
-│  • Tạo / xem / sửa tệp .txt      │        │                                         │
-│  • Xem trước an toàn ảnh & PDF   │        │  SQLite (data/vault.db — chỉ metadata): │
-│  • Chia sẻ tệp & thư mục (#s=…)  │        │   ├─ secrets (id, created_at, expires)  │
-│  • Tự đồng bộ thư mục chia sẻ    │        │   ├─ vault_meta (manifest_version)      │
-│  • Cắt tệp 4 MB (file.slice)     │        │   ├─ secret_chunks (chỉ số & kích thước)│
-│  • Tải tệp & .zip showSaveFile…  │        │   ├─ shares (share_id, kind, mode, …)   │
-│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   └─ share_blobs (share_id, blob_id)    │
-└──────────────────────────────────┘        │                                         │
-                                            │  S3 / MinIO (src/s3.js — phẳng 100%):   │
-                                            │   ├─ <id>.zkv (Drive Manifest 0x05)     │
-                                            │   ├─ <id>/<blobId>/<i>.part (khối 4 MB) │
+│  src/diff.js                     │        │  ├─ GET     /api/share/chunk            │
+│  src/search.js                   │        │  └─ GET     /api/health                 │
+│  • Giải mã cây thư mục (0x05)    │        │                                         │
+│  • Giao diện Block & Lịch sử     │        │  SQLite (data/vault.db — chỉ metadata): │
+│  • So sánh LCS/Myers & Tìm mờ    │        │   ├─ secrets (id, created_at, expires)  │
+│  • Đề xuất Mở gần đây (Frecency) │        │   ├─ vault_meta (manifest_version)      │
+│  • Tạo / xem / sửa tệp .txt      │        │   ├─ secret_chunks (chỉ số & kích thước)│
+│  • Xem trước an toàn ảnh & PDF   │        │   ├─ shares (share_id, kind, mode, …)   │
+│  • Chia sẻ tệp & thư mục (#s=…)  │        │   └─ share_blobs (share_id, blob_id)    │
+│  • Tự đồng bộ thư mục chia sẻ    │        │                                         │
+│  • Cắt tệp 4 MB & tải .zip       │        │  S3 / MinIO (src/s3.js — phẳng 100%):   │
+│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   ├─ <id>.zkv (Drive Manifest 0x05)     │
+└──────────────────────────────────┘        │   ├─ <id>/<blobId>/<i>.part (khối 4 MB) │
                                             │   └─ shares/<shareId>.zks (Share 0x06)  │
                                             └─────────────────────────────────────────┘
 ```
@@ -34,8 +34,8 @@
 
 Hệ thống tuyệt đối **không tạo thư mục vật lý** trên server hay trên S3/MinIO, mà chia toàn bộ dữ liệu thành **3 loại gói nhị phân chuẩn**:
 
-1. **Bản đồ Kho (`<id>.zkv` — byte đầu `0x05`):** Gói JSON nhỏ (vài KB) được mã hoá bằng `encKey`, chứa danh sách mọi thư mục và tệp tin liên kết qua `parentId`, kèm khoá riêng `(fileKey, blobId, noncePrefix)` của từng tệp.
-2. **Khối dữ liệu (`<id>/<blobId>/<i>.part` — byte đầu `0x04`):** Mỗi tệp (từ tệp `.txt` vài chục byte đến tệp video `2 GB`) đều được cắt thành lát cắt `≤ 4 MB` và mã hoá bằng `fileKey` riêng của tệp đó, lưu phẳng ngang hàng nhau trên S3.
+1. **Bản đồ Kho (`<id>.zkv` — byte đầu `0x05`):** Gói JSON nhỏ (vài KB) được mã hoá bằng `encKey`, chứa danh sách mọi thư mục và tệp tin liên kết qua `parentId`, khoá riêng `(fileKey, blobId, noncePrefix)` của từng tệp, lịch sử các phiên bản cũ `versions[]` (tối đa `10` bản/tệp), danh sách liên kết thư mục `folderShares[]` và lịch sử mở gần đây `recentAccess[]` (tối đa `20` mục Frecency).
+2. **Khối dữ liệu (`<id>/<blobId>/<i>.part` — byte đầu `0x04`):** Mỗi tệp (từ tệp `.txt` vài chục byte đến tệp video `2 GB`) và mỗi phiên bản lịch sử của nó đều được cắt thành lát cắt `≤ 4 MB` và mã hoá bằng `fileKey` riêng biệt, lưu phẳng ngang hàng nhau trên S3.
 3. **Bản đồ Chia sẻ (`shares/<shareId>.zks` — byte đầu `0x06`):** Gói nhỏ được mã hoá bằng `shareEncKey` dẫn xuất từ `shareKey` (nằm trong URL fragment `#s=...`), hỗ trợ cả `kind: "file"` (1 tệp) và `kind: "folder"` (cây thư mục con + các tệp bên trong) ở chế độ chỉ đọc (`ro`), hoàn toàn cách ly với `encKey` và các phần khác ngoài nhánh chia sẻ. Riêng thư mục chia sẻ còn tự động lưu `folderShares` bên trong `<id>.zkv` để trình duyệt chủ kho tự đồng bộ `PUT /api/share` mỗi khi thư mục thay đổi.
 
 ```
@@ -74,7 +74,7 @@ GÓC NHÌN MINIO / CLOUDFLARE R2 (phẳng hoàn toàn, mù cấu trúc)
 
 ## Dọn rác tự động 2 tầng (Garbage Collection)
 
-1. **Dọn rác chọn lọc ngay khi sửa/xoá (`syncAndPurgeVaultBlobs`):** Mỗi lần cập nhật kho, trình duyệt gửi danh sách `X-ZKV-Blob-Ids` còn đang sử dụng. Server xoá sạch khỏi SQLite + S3 mọi khối `.part` của tệp đã bị gỡ, đồng thời **tự động thu hồi mọi liên kết chia sẻ (`shares`)** trỏ tới `blobId` vừa bị xoá.
+1. **Dọn rác chọn lọc ngay khi sửa/xoá (`syncAndPurgeVaultBlobs`):** Mỗi lần cập nhật kho, trình duyệt gửi danh sách `X-ZKV-Blob-Ids` gồm tất cả `blobId` hiện tại lẫn `blobId` của các phiên bản lịch sử (`versions[]`) còn giữ lại. Server gia hạn TTL cho các khối này, đồng thời xoá sạch khỏi SQLite + S3 mọi khối `.part` của tệp hoặc phiên bản lịch sử vừa bị gỡ (hay vượt quá giới hạn 10 bản cũ), và **tự động thu hồi mọi liên kết chia sẻ (`shares`)** trỏ tới `blobId` vừa bị xoá.
 2. **Dọn khối mồ côi & hết hạn TTL (`sweepExpired`):** Chạy nền mỗi 10 phút để dọn các kho quá hạn, liên kết chia sẻ hết hạn, và các khối `.part` mồ côi bị tải dở dang sau 24 giờ.
 
 ---

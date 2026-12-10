@@ -190,7 +190,13 @@
                             <line x1="21" y1="21" x2="16.65" y2="16.65"/>
                         </svg>
                         <input type="search" id="driveSearch" class="search-box"
-                            placeholder="Tìm tệp hoặc thư mục…" aria-label="Tìm tệp hoặc thư mục">
+                            placeholder="Tìm tệp, thư mục (không dấu, sửa lỗi gõ)…" aria-label="Tìm tệp hoặc thư mục">
+                        <button class="search-clear-btn" id="driveSearchClearBtn" type="button" title="Xoá từ khoá tìm kiếm" aria-label="Xoá từ khoá tìm kiếm" hidden>
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <line x1="18" y1="6" x2="6" y2="18"/>
+                                <line x1="6" y1="6" x2="18" y2="18"/>
+                            </svg>
+                        </button>
                     </div>
 
                     <div class="topbar-controls">
@@ -213,6 +219,26 @@
                     <div class="content-header">
                         <nav class="breadcrumb" id="driveBreadcrumb" aria-label="Đường dẫn thư mục"></nav>
                         <div class="toolbar-btns">
+                            <div class="view-toggle" role="group" aria-label="Chế độ hiển thị">
+                                <button class="view-toggle-btn is-active" id="viewGridBtn" type="button" title="Hiển thị dạng khối (Lưới)" aria-label="Hiển thị dạng khối" aria-pressed="true">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <rect x="3" y="3" width="7" height="7" rx="1"/>
+                                        <rect x="14" y="3" width="7" height="7" rx="1"/>
+                                        <rect x="3" y="14" width="7" height="7" rx="1"/>
+                                        <rect x="14" y="14" width="7" height="7" rx="1"/>
+                                    </svg>
+                                </button>
+                                <button class="view-toggle-btn" id="viewListBtn" type="button" title="Hiển thị dạng danh sách" aria-label="Hiển thị dạng danh sách" aria-pressed="false">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <line x1="8" y1="6" x2="21" y2="6"/>
+                                        <line x1="8" y1="12" x2="21" y2="12"/>
+                                        <line x1="8" y1="18" x2="21" y2="18"/>
+                                        <line x1="3" y1="6" x2="3.01" y2="6"/>
+                                        <line x1="3" y1="12" x2="3.01" y2="12"/>
+                                        <line x1="3" y1="18" x2="3.01" y2="18"/>
+                                    </svg>
+                                </button>
+                            </div>
                             <button class="btn btn-ghost btn-sm" id="driveDownloadCurrentBtn" type="button" title="Giải mã và tải toàn bộ thư mục đang mở thành tệp .zip">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -232,6 +258,18 @@
                     </div>
 
                     <div id="workspaceFeedbackMount"></div>
+
+                    <div class="filter-bar" id="driveFilterBar">
+                        <div class="filter-chips" role="group" aria-label="Lọc theo loại mục">
+                            <button class="filter-chip is-active" type="button" data-filter="all">Tất cả</button>
+                            <button class="filter-chip" type="button" data-filter="folder">Thư mục</button>
+                            <button class="filter-chip" type="button" data-filter="text">Văn bản</button>
+                            <button class="filter-chip" type="button" data-filter="image">Ảnh</button>
+                            <button class="filter-chip" type="button" data-filter="pdf">PDF</button>
+                            <button class="filter-chip" type="button" data-filter="other">Khác</button>
+                        </div>
+                        <span class="search-summary" id="searchResultSummary" hidden></span>
+                    </div>
 
                     <!-- Thanh thao tác nhanh: Tạo thư mục / Đổi tên / Di chuyển -->
                     <div class="inline-action" id="driveActionPanel" hidden>
@@ -281,14 +319,23 @@
                         </div>
                     </div>
 
-                    <!-- Danh sách Thư mục & Tệp tin (hỗ trợ Kéo & Thả tệp trực tiếp) -->
-                    <div class="drive-surface">
-                        <div class="drive-list-head" aria-hidden="true">
+                    <!-- Đề xuất mở gần đây (Frecency Ranking) -->
+                    <section class="recent-section" id="recentSection" hidden aria-label="Đề xuất mở gần đây">
+                        <div class="recent-head">
+                            <h3 class="section-heading">Đề xuất mở gần đây</h3>
+                            <span class="section-meta" id="recentMeta"></span>
+                        </div>
+                        <div class="recent-grid" id="recentList"></div>
+                    </section>
+
+                    <!-- Danh sách / Lưới khối Thư mục & Tệp tin (hỗ trợ Kéo & Thả tệp trực tiếp) -->
+                    <div class="drive-surface is-grid-view" id="driveSurface">
+                        <div class="drive-list-head" id="driveListHead" aria-hidden="true" hidden>
                             <span>Tên</span>
                             <span class="drive-head-meta">Chi tiết</span>
                             <span class="drive-head-actions">Thao tác</span>
                         </div>
-                        <div class="drive-list" id="driveList"></div>
+                        <div class="drive-list is-grid-view" id="driveList"></div>
                     </div>
 
                     <footer class="workspace-footer">
@@ -596,11 +643,73 @@
             </div>
         </div>
 
+        <!-- ================= HỘP THOẠI LỊCH SỬ PHIÊN BẢN & SO SÁNH DIFF ================= -->
+        <div class="preview-modal" id="versionModal" role="dialog" aria-modal="true" aria-labelledby="versionModalTitle" hidden>
+            <div class="preview-backdrop" id="versionModalBackdrop"></div>
+            <div class="version-dialog">
+                <header class="preview-header">
+                    <div class="preview-file-info">
+                        <span class="drive-icon is-file" id="versionModalIconBadge" aria-hidden="true"></span>
+                        <div class="preview-title-wrap">
+                            <h2 class="preview-title" id="versionModalTitle">Lịch sử phiên bản</h2>
+                            <div class="preview-meta" id="versionModalMeta"></div>
+                        </div>
+                    </div>
+                    <div class="preview-toolbar">
+                        <label class="btn btn-primary btn-sm file-label" for="versionUploadIn">Tải phiên bản mới…</label>
+                        <input type="file" id="versionUploadIn" hidden>
+                        <button class="btn-icon-quiet preview-close-btn" id="versionModalCloseBtn" type="button" title="Đóng (Esc)" aria-label="Đóng hộp thoại lịch sử phiên bản">
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <line x1="18" y1="6" x2="6" y2="18"/>
+                                <line x1="6" y1="6" x2="18" y2="18"/>
+                            </svg>
+                        </button>
+                    </div>
+                </header>
+
+                <div class="version-dialog-body">
+                    <p class="msg" id="versionModalMsg" hidden></p>
+                    <progress class="progress" id="versionModalProgress" value="0" max="100" hidden></progress>
+
+                    <div class="version-section">
+                        <div class="share-list-head">
+                            <span class="inline-label">Danh sách phiên bản</span>
+                            <span class="hint" id="versionListHint">Lưu tối đa 10 bản cũ · Tự dọn khối trên S3 khi xoá bản</span>
+                        </div>
+                        <div class="version-list" id="versionList"></div>
+                    </div>
+
+                    <div class="version-section version-diff-section" id="versionDiffSection" hidden>
+                        <div class="version-diff-controls">
+                            <div class="version-diff-pickers">
+                                <label class="inline-label" for="diffBaseSelect">Bản gốc A:</label>
+                                <select id="diffBaseSelect" class="select-input"></select>
+                                <label class="inline-label" for="diffTargetSelect">Bản so sánh B:</label>
+                                <select id="diffTargetSelect" class="select-input"></select>
+                                <button class="btn btn-ghost btn-sm" id="runDiffBtn" type="button">So sánh</button>
+                            </div>
+                            <div class="diff-stats-bar" id="versionDiffStats"></div>
+                        </div>
+                        <p class="msg info" id="versionDiffStatus" hidden></p>
+                        <div class="diff-viewport" id="versionDiffViewport">
+                            <table class="diff-table" id="versionDiffTable"></table>
+                        </div>
+                    </div>
+                </div>
+
+                <footer class="preview-footer">
+                    <span class="preview-shortcuts">Esc đóng · Khôi phục sẽ tự động lưu bản hiện tại vào lịch sử</span>
+                </footer>
+            </div>
+        </div>
+
     </div>
 
     <script src="/crypto.js"></script>
     <script src="/keycode.js"></script>
     <script src="/zip.js"></script>
+    <script src="/diff.js"></script>
+    <script src="/search.js"></script>
     <script src="/app.js"></script>
 </body>
 

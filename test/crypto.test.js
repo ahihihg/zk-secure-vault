@@ -464,3 +464,159 @@ test('buildFolderShareSubtree & encryptShareManifest / decryptShareManifest cho 
         (e) => e.code === 'AUTH_FAILED'
     );
 });
+
+/* ---------------- 4. Lịch sử phiên bản tệp (File Versioning) ---------------- */
+
+test('pushFileVersionSnapshot, restoreFileVersion & deleteFileVersion quản lý vòng đời và giới hạn 10 phiên bản', async () => {
+    const makeFileFields = async (text) => {
+        const split = await zk.splitAndEncryptBytes(new TextEncoder().encode(text), { chunkSize: 1024 });
+        return {
+            mime: 'text/plain; charset=utf-8',
+            size: split.size,
+            blobId: split.cipher.blobId,
+            fileKey: split.cipher.fileKey,
+            noncePrefix: split.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: split.totalChunks
+        };
+    };
+
+    const f1 = await makeFileFields('Phiên bản 1');
+    let node = {
+        id: 'n_ver',
+        type: 'file',
+        parentId: 'root',
+        name: 'ghi-chu.txt',
+        ...f1,
+        createdAt: 1000,
+        updatedAt: 1000
+    };
+
+    // Đẩy 12 lần cập nhật -> version lên 13, lịch sử giữ tối đa MAX_FILE_VERSIONS (10) bản gần nhất
+    const pushedBlobs = [f1.blobId];
+    for (let v = 2; v <= 13; v++) {
+        const nextFields = await makeFileFields('Phiên bản ' + v);
+        pushedBlobs.push(nextFields.blobId);
+        node = zk.pushFileVersionSnapshot(node, { ...nextFields, updatedAt: v * 1000 });
+    }
+
+    assert.equal(node.version, 13);
+    assert.equal(node.versions.length, zk.MAX_FILE_VERSIONS);
+    assert.equal(node.versions[0].version, 12);
+    assert.equal(node.versions[0].blobId, pushedBlobs[11]);
+    assert.equal(node.versions[9].version, 3);
+    assert.equal(node.versions[9].blobId, pushedBlobs[2]);
+
+    // Khôi phục về bản v3 -> tạo v14 dùng lại blobId của v3, v13 được đẩy vào lịch sử và không trùng blobId
+    const v3BlobId = pushedBlobs[2];
+    const v13BlobId = node.blobId;
+    const restored = zk.restoreFileVersion(node, v3BlobId, { now: 99_000 });
+    assert.equal(restored.version, 14);
+    assert.equal(restored.blobId, v3BlobId);
+    assert.equal(restored.versions.length, zk.MAX_FILE_VERSIONS);
+    assert.equal(restored.versions[0].version, 13);
+    assert.equal(restored.versions[0].blobId, v13BlobId);
+    assert.equal(restored.versions.some((v) => v.blobId === v3BlobId), false);
+
+    // Xoá bản v13 khỏi lịch sử
+    const deleted = zk.deleteFileVersion(restored, v13BlobId);
+    assert.equal(deleted.versions.length, zk.MAX_FILE_VERSIONS - 1);
+    assert.equal(deleted.versions.some((v) => v.blobId === v13BlobId), false);
+
+    await assert.rejects(
+        () => Promise.resolve().then(() => zk.deleteFileVersion(deleted, '00000000000000000000000000000000')),
+        (e) => e.code === 'VERSION_NOT_FOUND'
+    );
+});
+
+test('encryptDriveManifest / decryptDriveManifest giữ blobIds của mọi phiên bản & Share Folder loại bỏ versions', async () => {
+    const rootKey = zk.randomKey();
+    const s1 = await zk.splitAndEncryptBytes(new TextEncoder().encode('Bản 1'), { chunkSize: 1024 });
+    const s2 = await zk.splitAndEncryptBytes(new TextEncoder().encode('Bản 2 mới'), { chunkSize: 1024 });
+
+    let fileNode = {
+        id: 'n_doc',
+        type: 'file',
+        parentId: 'f_shared',
+        name: 'tai-lieu.txt',
+        mime: 'text/plain',
+        size: s1.size,
+        blobId: s1.cipher.blobId,
+        fileKey: s1.cipher.fileKey,
+        noncePrefix: s1.cipher.noncePrefix,
+        chunkSize: 1024,
+        totalChunks: 1,
+        createdAt: 1000,
+        updatedAt: 1000
+    };
+    fileNode = zk.pushFileVersionSnapshot(fileNode, {
+        mime: 'text/plain',
+        size: s2.size,
+        blobId: s2.cipher.blobId,
+        fileKey: s2.cipher.fileKey,
+        noncePrefix: s2.cipher.noncePrefix,
+        chunkSize: 1024,
+        totalChunks: 1,
+        updatedAt: 2000
+    });
+
+    const nodes = [
+        { id: 'f_shared', type: 'folder', parentId: 'root', name: 'Thư mục chia sẻ' },
+        fileNode
+    ];
+
+    const sealed = await zk.encryptDriveManifest({ nodes }, rootKey);
+    assert.equal(sealed.blobIds.length, 2);
+    assert.ok(sealed.blobIds.includes(s1.cipher.blobId));
+    assert.ok(sealed.blobIds.includes(s2.cipher.blobId));
+
+    const dec = await zk.decryptDriveManifest(sealed.container, rootKey);
+    const decFile = dec.nodes.find((n) => n.id === 'n_doc');
+    assert.equal(decFile.version, 2);
+    assert.equal(decFile.versions.length, 1);
+    assert.equal(decFile.versions[0].blobId, s1.cipher.blobId);
+
+    // Chia sẻ thư mục tuyệt đối không để lộ lịch sử phiên bản cũ
+    const subtree = zk.buildFolderShareSubtree(dec.nodes, 'f_shared');
+    assert.deepEqual(subtree.blobIds, [s2.cipher.blobId]);
+    const sharedFile = subtree.nodes.find((n) => n.id === 'n_doc');
+    assert.equal(sharedFile.versions, undefined);
+    assert.equal(sharedFile.version, undefined);
+});
+
+test('encryptDriveManifest / decryptDriveManifest lưu recentAccess kín, lọc tệp đã xoá, gộp trùng và giới hạn 20 mục', async () => {
+    const rootKey = zk.randomKey();
+    const s = await zk.splitAndEncryptBytes(new TextEncoder().encode('data'), { chunkSize: 1024 });
+
+    const nodes = [{ id: 'f_dir', type: 'folder', parentId: 'root', name: 'Thư mục' }];
+    const rawRecent = [];
+    for (let i = 1; i <= 25; i++) {
+        const id = 'n_file_' + i;
+        nodes.push({
+            id, type: 'file', parentId: 'root', name: 'file-' + i + '.txt',
+            mime: 'text/plain', size: s.size, blobId: s.cipher.blobId,
+            fileKey: s.cipher.fileKey, noncePrefix: s.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        });
+        rawRecent.push({ nodeId: id, lastOpenedAt: 1000 + i * 100, openCount: i });
+    }
+    // Thêm trùng nodeId, thư mục và tệp không tồn tại
+    rawRecent.push({ nodeId: 'n_file_25', lastOpenedAt: 99999, openCount: 42 });
+    rawRecent.push({ nodeId: 'f_dir', lastOpenedAt: 88888, openCount: 10 });
+    rawRecent.push({ nodeId: 'n_deleted', lastOpenedAt: 77777, openCount: 5 });
+
+    const sealed = await zk.encryptDriveManifest({ nodes, recentAccess: rawRecent }, rootKey);
+    assert.equal(sealed.recentAccess.length, zk.MAX_RECENT_ACCESS);
+    assert.equal(sealed.recentAccess[0].nodeId, 'n_file_25');
+    assert.equal(sealed.recentAccess[0].lastOpenedAt, 99999);
+    assert.equal(sealed.recentAccess[0].openCount, 42);
+    assert.equal(sealed.recentAccess.some((r) => r.nodeId === 'f_dir' || r.nodeId === 'n_deleted'), false);
+
+    const rawStr = Buffer.from(sealed.container).toString('latin1');
+    assert.equal(rawStr.includes('n_file_25'), false);
+
+    const dec = await zk.decryptDriveManifest(sealed.container, rootKey);
+    assert.equal(dec.recentAccess.length, zk.MAX_RECENT_ACCESS);
+    assert.equal(dec.recentAccess[0].nodeId, 'n_file_25');
+    assert.equal(dec.recentAccess[0].openCount, 42);
+});

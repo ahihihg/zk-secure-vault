@@ -307,23 +307,45 @@ function createMemoryS3() {
             15000
         ), 'tải xuống & ghi trực tiếp 3 khối (9 MB) ra đĩa qua showSaveFilePicker');
 
-        // Tìm kiếm "ke-hoach" từ thư mục gốc
+        // Tìm kiếm "ke-hoach" từ thư mục gốc & kiểm tra Fuzzy Search (gõ sai lỗi chính tả) + Block View + Mở gần đây
+        check(await tab2.cdp.eval(`document.getElementById('driveList').classList.contains('is-grid-view') && document.querySelectorAll('#driveList .drive-card.is-folder-card').length === 1 && document.querySelectorAll('#driveList .drive-card.is-file-card').length === 1`),
+            'mặc định hiển thị thư mục và tệp dưới dạng các Block/Card kiểu Google Drive');
+        check(await tab2.cdp.eval(`!document.getElementById('recentSection').hidden && document.querySelectorAll('#recentList .recent-card').length >= 1 && /du-lieu-lon-9mb\\.bin/.test(document.getElementById('recentList').textContent)`),
+            'khu vực Đề xuất mở gần đây hiển thị tệp vừa thao tác');
+
+        await tab2.cdp.eval(`document.getElementById('viewListBtn').click()`);
+        check(await tab2.cdp.eval(`document.getElementById('driveList').classList.contains('is-list-view') && !document.getElementById('driveListHead').hidden`),
+            'chuyển sang chế độ Danh sách hoạt động chính xác');
+        await tab2.cdp.eval(`document.getElementById('viewGridBtn').click()`);
+        check(await tab2.cdp.eval(`document.getElementById('driveList').classList.contains('is-grid-view') && document.getElementById('driveListHead').hidden`),
+            'chuyển lại chế độ Block/Lưới hoạt động chính xác');
+
+        // Kiểm tra tìm kiếm chịu lỗi gõ sai (kehocah -> ke-hoach.txt) & lọc theo loại
+        await tab2.cdp.eval(`(function(){
+            const s = document.getElementById('driveSearch');
+            s.value = 'kehocah';
+            s.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab2.cdp.eval(`/ke-hoach\\.txt/.test(document.getElementById('driveList').textContent) && /Gợi ý sửa lỗi gõ/.test(document.getElementById('driveList').textContent)`),
+            'thuật toán Damerau-Levenshtein tìm ra ke-hoach.txt ngay cả khi gõ sai thành "kehocah"');
+
         await tab2.cdp.eval(`(function(){
             const s = document.getElementById('driveSearch');
             s.value = 'ke-hoach';
             s.dispatchEvent(new Event('input'));
         })()`);
-        check(await tab2.cdp.eval(`/Công việc \\/ Dự án 2026/.test(document.getElementById('driveList').textContent)`),
-            'tìm kiếm client-side hiện đúng tệp kèm đường dẫn thư mục lồng nhau');
+        check(await tab2.cdp.eval(`/Công việc \\/ Dự án 2026/.test(document.getElementById('driveList').textContent) && document.querySelectorAll('#driveList mark.search-hit').length > 0`),
+            'tìm kiếm client-side hiện đúng tệp kèm đường dẫn thư mục lồng nhau và highlight khớp');
+
+        await tab2.cdp.eval(`document.querySelector('#driveFilterBar .filter-chip[data-filter="image"]').click()`);
+        check(await tab2.cdp.eval(`!/ke-hoach\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'bộ lọc loại Ảnh lọc bỏ tệp văn bản khi tìm kiếm');
+        await tab2.cdp.eval(`document.querySelector('#driveFilterBar .filter-chip[data-filter="all"]').click()`);
 
         await shot(tab2.cdp, path.join(DOCS, 'screenshot-open.png'));
 
-        // Xoá từ khoá tìm kiếm, xoá thư mục "Công việc" -> xoá đệ quy nhánh con nhưng giữ nguyên tệp 9 MB ở gốc!
-        await tab2.cdp.eval(`(function(){
-            const s = document.getElementById('driveSearch');
-            s.value = '';
-            s.dispatchEvent(new Event('input'));
-        })()`);
+        // Xoá từ khoá tìm kiếm bằng nút Clear, xoá thư mục "Công việc" -> xoá đệ quy nhánh con nhưng giữ nguyên tệp 9 MB ở gốc!
+        await tab2.cdp.eval(`document.getElementById('driveSearchClearBtn').click()`);
         await tab2.cdp.eval(`document.querySelector('#driveList .drive-row button.danger').click()`);
         check(await tab2.cdp.waitFor(`/0 thư mục · 1 tệp · .* · v7/.test(document.getElementById('driveStats').textContent)`),
             'xoá thư mục cha tự động xoá đệ quy nhánh con và giữ nguyên tệp ở gốc (v7)');
@@ -706,6 +728,128 @@ function createMemoryS3() {
         await tab5.cdp.eval(`document.getElementById('shareViewRefreshBtn').click()`);
         check(await tab5.cdp.waitFor(`!document.getElementById('shareViewError').hidden && /thu hồi|không tồn tại/i.test(document.getElementById('shareViewErrorText').textContent)`),
             'xoá thư mục tự động thu hồi liên kết chia sẻ thư mục (tab người nhận bị chặn)');
+
+        /* -------- Lịch sử phiên bản tệp & So sánh khác biệt LCS -------- */
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'lich-su-test.txt';
+            document.getElementById('noteContentInput').value = 'Dòng 1: Khởi tạo\\nDòng 2: Nội dung ban đầu\\nDòng 3: Kết thúc';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /lich-su-test\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tạo tệp lich-su-test.txt (v1) để kiểm tra lịch sử phiên bản');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('lich-su-test.txt'));
+            row.querySelector('.drive-name-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden`),
+            'mở lại lich-su-test.txt để cập nhật lên v2');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('noteContentInput').value = 'Dòng 1: Khởi tạo\\nDòng 2: Nội dung đã chỉnh sửa\\nDòng 3: Kết thúc\\nDòng 4: Bổ sung mới';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /Lịch sử \\(2\\)/.test(document.getElementById('driveList').textContent)`),
+            'lưu phiên bản v2 và nút Lịch sử hiển thị số lượng (2)');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('lich-su-test.txt'));
+            row.querySelector('.history-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('versionModal').hidden && document.querySelectorAll('#versionList .version-row').length === 2`),
+            'mở hộp thoại Lịch sử phiên bản hiển thị đủ v2 (Hiện tại) và v1');
+
+        check(await tab2.cdp.waitFor(`document.querySelectorAll('#versionDiffTable tbody tr').length >= 4 && /%/.test(document.getElementById('versionDiffStats').textContent)`),
+            'tự động chạy thuật toán LCS Diff và hiển thị bảng so sánh + tỷ lệ tương đồng');
+
+        const diffTokensOk = await tab2.cdp.eval(`(function(){
+            const stats = document.getElementById('versionDiffStats').textContent;
+            const hasDelTok = document.querySelectorAll('#versionDiffTable .diff-tok-del').length > 0;
+            const hasAddTok = document.querySelectorAll('#versionDiffTable .diff-tok-add').length > 0;
+            const hasNewLine = /Bổ sung mới/.test(document.getElementById('versionDiffTable').textContent);
+            return /\\+2 thêm/.test(stats) && /-1 xoá/.test(stats) && /LCS DP/.test(stats) && hasDelTok && hasAddTok && hasNewLine;
+        })()`);
+        check(diffTokensOk, 'highlight đúng token thay đổi trong dòng và thống kê thêm/xoá bằng LCS DP');
+
+        // Tải lên phiên bản v3 từ modal lịch sử
+        await tab2.cdp.eval(`(function(){
+            const dt = new DataTransfer();
+            dt.items.add(new File(['Dòng 1: Khởi tạo\\nPhiên bản thứ ba từ upload'], 'lich-su-test.txt', { type: 'text/plain' }));
+            const up = document.getElementById('versionUploadIn');
+            up.files = dt.files;
+            up.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab2.cdp.waitFor(`document.querySelectorAll('#versionList .version-row').length === 3 && /v3/.test(document.getElementById('versionList').textContent)`),
+            'tải lên phiên bản v3 trực tiếp trong hộp thoại Lịch sử thành công');
+
+        // Khôi phục bản v1 (dòng cuối cùng) -> tạo v4
+        await tab2.cdp.eval(`(function(){
+            const rows = document.querySelectorAll('#versionList .version-row');
+            const v1Row = rows[rows.length - 1];
+            v1Row.querySelector('.restore-version-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.querySelectorAll('#versionList .version-row').length === 3 && /v4/.test(document.getElementById('versionList').textContent) && /v3/.test(document.getElementById('versionList').textContent)`),
+            'khôi phục bản v1 thành v4 mà vẫn giữ nguyên v3 và v2 trong lịch sử');
+
+        await tab2.cdp.eval(`document.getElementById('versionModalCloseBtn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('versionModal').hidden`),
+            'đóng hộp thoại Lịch sử phiên bản');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('lich-su-test.txt'));
+            row.querySelector('.drive-name-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden`),
+            'mở lại tệp sau khi khôi phục để kiểm chứng nội dung');
+        check((await tab2.cdp.eval(`document.getElementById('noteContentInput').value`)) === 'Dòng 1: Khởi tạo\nDòng 2: Nội dung ban đầu\nDòng 3: Kết thúc',
+            'nội dung tệp đã khôi phục khớp 100% với bản v1');
+        await tab2.cdp.eval(`document.getElementById('noteCancelBtn').click()`);
+
+        // Mở lại lịch sử và xoá 1 bản cũ
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('lich-su-test.txt'));
+            row.querySelector('.history-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('versionModal').hidden && document.querySelectorAll('#versionList .version-row').length === 3`),
+            'mở lại Lịch sử phiên bản có 3 bản (v4, v3, v2)');
+        await tab2.cdp.eval(`document.querySelector('#versionList .delete-version-btn').click()`);
+        check(await tab2.cdp.waitFor(`document.querySelectorAll('#versionList .version-row').length === 2`),
+            'xoá 1 phiên bản lịch sử thành công (còn 2 bản)');
+        await tab2.cdp.eval(`document.getElementById('versionModalCloseBtn').click()`);
+
+        // Kiểm chứng Đề xuất mở gần đây hiển thị lich-su-test.txt với nhãn "Vừa mở" & mở thẳng từ thẻ đề xuất
+        check(await tab2.cdp.waitFor(`!document.getElementById('recentSection').hidden && /lich-su-test\\.txt/.test(document.getElementById('recentList').textContent) && /Vừa mở/.test(document.getElementById('recentList').textContent)`),
+            'Đề xuất mở gần đây cập nhật tệp vừa thao tác kèm nhãn "Vừa mở"');
+        await tab2.cdp.eval(`(function(){
+            const cards = Array.from(document.querySelectorAll('#recentList .recent-card'));
+            const c = cards.find((el) => el.textContent.includes('lich-su-test.txt'));
+            c.click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden && document.getElementById('noteNameInput').value === 'lich-su-test.txt'`),
+            'bấm vào thẻ trong Mở gần đây mở trực tiếp tệp đó');
+        await tab2.cdp.eval(`document.getElementById('noteCancelBtn').click()`);
+
+        // Đóng kho -> xác minh 0 byte localStorage -> mở lại bằng key và kiểm chứng Mở gần đây được đồng bộ từ Drive Manifest 0x05
+        await tab2.cdp.eval(`document.getElementById('lockVaultBtn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && !document.getElementById('accessPanel').hidden`),
+            'đóng kho và đồng bộ recentAccess vào Drive Manifest 0x05');
+        check(await tab2.cdp.eval(`window.localStorage.length === 0`),
+            'Zero-Knowledge: không lưu bất kỳ dữ liệu nào trong localStorage');
+
+        await tab2.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
+            'mở lại kho bằng key sau khi đóng kho');
+        check(await tab2.cdp.waitFor(`!document.getElementById('recentSection').hidden && /lich-su-test\\.txt/.test(document.getElementById('recentList').textContent) && /Vừa mở/.test(document.getElementById('recentList').textContent)`),
+            'Mở gần đây tự động khôi phục từ Drive Manifest 0x05 theo đúng key');
 
         // Xoá toàn bộ kho
         await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);

@@ -63,11 +63,13 @@ Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
   - `X-ZKV-Expires`: mốc thời gian hết hạn (mili-giây Unix; `0` nếu kho không tự huỷ).
 
 ### 3. `PUT /api/secret` — Cập nhật Cây thư mục & Đồng bộ Khối
-- **Headers:** `Authorization: Bearer <authKey>`, `X-ZKV-Blob-Ids: <danh sách blobId còn trong kho hoặc "none">`, `X-ZKV-If-Version: <version client đang giữ>`.
+- **Headers:** `Authorization: Bearer <authKey>`, `X-ZKV-Blob-Ids: <danh sách blobId còn trong kho — gồm cả phiên bản lịch sử versions[] — hoặc "none">`, `X-ZKV-If-Version: <version client đang giữ>`.
 - **Xử lý trên Server:**
   1. Nếu `X-ZKV-If-Version` khác `manifest_version` hiện tại → trả **`409 VERSION_CONFLICT`**.
   2. Kiểm tra mọi `blobId` trong `X-ZKV-Blob-Ids` đều đã tải lên đủ và liên tục các khối `0..N-1` (`400 INCOMPLETE_CHUNKS` nếu thiếu).
-  3. Lưu `<id>.zkv` mới, tăng `manifest_version + 1`, và **xoá sạch khỏi SQLite + S3 mọi khối `.part` của các `blobId` không còn nằm trong `X-ZKV-Blob-Ids`** cùng mọi liên kết chia sẻ trỏ vào các `blobId` đó.
+  3. Lưu `<id>.zkv` mới (bao gồm cả `nodes`, `versions[]`, `folderShares[]` và `recentAccess[]` đã mã hoá kín), tăng `manifest_version + 1`, gia hạn TTL và **xoá sạch khỏi SQLite + S3 mọi khối `.part` của các `blobId` không còn nằm trong `X-ZKV-Blob-Ids`** (tệp bị xoá hoặc phiên bản lịch sử bị gỡ) cùng mọi liên kết chia sẻ trỏ vào các `blobId` đó.
+
+> **Tài nguyên tĩnh dùng chung (`SOURCE_ASSETS`):** Ngoài thư mục `public/`, server phục vụ trực tiếp các mô-đun chia sẻ giữa Client & Node (`/crypto.js`, `/keycode.js`, `/zip.js`, `/diff.js`, `/search.js`) dưới chính sách `Content-Security-Policy` chặt chẽ (`script-src 'self'`).
 
 ### 4. `PATCH /api/secret/expiry` — Cấu hình thời gian tự huỷ
 - Cho phép đổi giữa `Không tự huỷ` (`ttlSeconds = 0`) và hẹn giờ tự huỷ (`60 .. 315360000` giây) mà không cần tải lại Manifest.

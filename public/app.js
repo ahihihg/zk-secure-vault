@@ -724,6 +724,19 @@
     let shareFolderSearchQuery = '';
     let shareFolderActiveFile = null;
 
+    let activeVersionNodeId = null;
+    const versionDiffCache = new Map();
+    let versionModalBusy = false;
+    let versionDiffReqSeq = 0;
+
+    let driveViewMode = 'grid';
+    let driveTypeFilter = 'all';
+    const recentAccessMap = new Map();
+    const RECENT_SYNC_DEBOUNCE_MS = 10_000;
+    let recentAccessDirty = false;
+    let recentSyncTimer = null;
+    let recentSyncInFlight = false;
+
     function revokePreviewResources() {
         const img = $('previewImg');
         if (img) {
@@ -779,7 +792,52 @@
         if ($('shareModal')) $('shareModal').hidden = true;
         if ($('shareResultBox')) $('shareResultBox').hidden = true;
         if ($('shareModalMsg')) $('shareModalMsg').hidden = true;
-        if ($('previewModal') && $('previewModal').hidden) {
+        if ($('previewModal') && $('previewModal').hidden && (!$('versionModal') || $('versionModal').hidden)) {
+            document.body.classList.remove('modal-open');
+        }
+    }
+
+    function setVersionModalMsg(kind, text) {
+        const el = $('versionModalMsg');
+        if (!el) return;
+        if (!kind) {
+            el.hidden = true;
+            el.textContent = '';
+            return;
+        }
+        el.hidden = false;
+        el.className = 'msg ' + kind;
+        el.textContent = text;
+    }
+
+    function setVersionModalProgress(percentOrNull) {
+        const el = $('versionModalProgress');
+        if (!el) return;
+        if (percentOrNull == null) {
+            el.hidden = true;
+            el.value = 0;
+            return;
+        }
+        el.hidden = false;
+        el.value = Math.max(0, Math.min(100, Math.round(percentOrNull)));
+    }
+
+    function closeVersionModal() {
+        activeVersionNodeId = null;
+        versionDiffCache.clear();
+        versionDiffReqSeq++;
+        if ($('versionModal')) $('versionModal').hidden = true;
+        if ($('versionList')) $('versionList').textContent = '';
+        if ($('versionDiffTable')) $('versionDiffTable').textContent = '';
+        if ($('versionDiffStats')) $('versionDiffStats').textContent = '';
+        if ($('versionDiffStatus')) $('versionDiffStatus').hidden = true;
+        if ($('versionDiffSection')) $('versionDiffSection').hidden = true;
+        setVersionModalMsg(null);
+        setVersionModalProgress(null);
+        if (
+            (!$('previewModal') || $('previewModal').hidden) &&
+            (!$('shareModal') || $('shareModal').hidden)
+        ) {
             document.body.classList.remove('modal-open');
         }
     }
@@ -789,6 +847,7 @@
         closeNoteEditor();
         closeExpiryPanel();
         closeShareModal();
+        closeVersionModal();
         closeFilePreview();
         $('driveWorkspace').hidden = true;
         $('accessPanel').hidden = false;
@@ -807,12 +866,27 @@
         driveNodes = [];
         driveFolderShares = [];
         visiblePreviewableItems = [];
+        recentAccessMap.clear();
+        cancelRecentAccessSync();
+        recentAccessDirty = false;
         driveFolderId = ROOT_ID;
         driveSearchQuery = '';
+        driveTypeFilter = 'all';
         lastKey = '';
     }
 
-    function activateVaultSession(rootKey, authKeyB64, version, expiresAt, nodes, folderShares) {
+    function syncFilterChipUI() {
+        const bar = $('driveFilterBar');
+        if (!bar) return;
+        const chips = bar.querySelectorAll('.filter-chip');
+        for (const chip of chips) {
+            const active = chip.dataset.filter === driveTypeFilter;
+            chip.classList.toggle('is-active', active);
+            chip.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+    }
+
+    function activateVaultSession(rootKey, authKeyB64, version, expiresAt, nodes, folderShares, recentAccess) {
         activeRootKey = rootKey;
         activeAuthKeyB64 = authKeyB64;
         activeKeyString = ZKKeycode.encode(rootKey);
@@ -820,9 +894,12 @@
         activeExpiresAt = expiresAt || 0;
         driveNodes = nodes || [];
         driveFolderShares = Array.isArray(folderShares) ? folderShares : [];
+        hydrateRecentAccess(recentAccess);
         driveFolderId = ROOT_ID;
         driveSearchQuery = '';
+        driveTypeFilter = 'all';
         $('driveSearch').value = '';
+        syncFilterChipUI();
 
         $('keyOut').textContent = activeKeyString;
         $('keyBox').classList.remove('is-expanded');
@@ -904,7 +981,15 @@
                 });
             }
 
-            const sealed = await ZKCrypto.encryptDriveManifest({ nodes: initNodes }, rootKey);
+            const initRecent = initNodes.map((n) => ({
+                nodeId: n.id,
+                lastOpenedAt: now,
+                openCount: 1
+            }));
+            const sealed = await ZKCrypto.encryptDriveManifest({
+                nodes: initNodes,
+                recentAccess: initRecent
+            }, rootKey);
             const res = await fetch('/api/secret', {
                 method: 'POST',
                 headers: {
@@ -924,7 +1009,7 @@
             const info = await res.json();
             $('keyIn').value = '';
             lastKey = '';
-            activateVaultSession(rootKey, derived.authKeyB64, info.version || 1, info.expiresAt, initNodes);
+            activateVaultSession(rootKey, derived.authKeyB64, info.version || 1, info.expiresAt, initNodes, [], initRecent);
 
             setMsg(
                 'ok',
@@ -962,6 +1047,7 @@
         closeInlineDriveAction();
         closeNoteEditor();
         closeExpiryPanel();
+        closeVersionModal();
         closeFilePreview();
         setProgress(null);
         setMsg('info', '<span class="spinner"></span>Đang mở kho…');
@@ -987,7 +1073,15 @@
             const manifest = await ZKCrypto.decryptDriveManifest(container, rootKey);
 
             const prevFolder = keepCurrentFolder ? driveFolderId : ROOT_ID;
-            activateVaultSession(rootKey, derived.authKeyB64, verHeader, expHeader, manifest.nodes, manifest.folderShares);
+            activateVaultSession(
+                rootKey,
+                derived.authKeyB64,
+                verHeader,
+                expHeader,
+                manifest.nodes,
+                manifest.folderShares,
+                manifest.recentAccess
+            );
             if (keepCurrentFolder) {
                 driveFolderId = prevFolder;
                 renderDriveWorkspace();
@@ -1066,8 +1160,11 @@
         });
     });
 
-    $('lockVaultBtn').addEventListener('click', () => {
+    $('lockVaultBtn').addEventListener('click', async () => {
         if (busy) return;
+        if (recentAccessDirty) {
+            await flushRecentAccessToManifest();
+        }
         $('keyIn').value = '';
         clearActiveVaultUI();
         setMsg('info', 'Đã đóng kho.');
@@ -1077,10 +1174,500 @@
     /* Hiển thị & Thao tác trên Drive Workspace                            */
     /* ------------------------------------------------------------------ */
 
+    function computeVaultTotalBytes(nodes) {
+        let total = 0;
+        for (const n of nodes || []) {
+            if (!n || n.type !== 'file') continue;
+            total += Number(n.size) || 0;
+            if (Array.isArray(n.versions)) {
+                for (const v of n.versions) {
+                    if (v) total += Number(v.size) || 0;
+                }
+            }
+        }
+        return total;
+    }
+
+    function cancelRecentAccessSync() {
+        if (recentSyncTimer) {
+            clearTimeout(recentSyncTimer);
+            recentSyncTimer = null;
+        }
+    }
+
+    function serializeRecentAccess(nodes) {
+        const validIds = new Set(
+            (nodes || []).filter((n) => n && n.type === 'file').map((n) => n.id)
+        );
+        const items = [];
+        for (const [nodeId, rec] of recentAccessMap.entries()) {
+            if (!validIds.has(nodeId) || !rec || rec.openCount < 1 || !(rec.lastOpenedAt > 0)) continue;
+            items.push({
+                nodeId,
+                lastOpenedAt: rec.lastOpenedAt,
+                openCount: rec.openCount
+            });
+        }
+        items.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
+        return items.slice(0, ZKCrypto.MAX_RECENT_ACCESS || 20);
+    }
+
+    function hydrateRecentAccess(rawList) {
+        cancelRecentAccessSync();
+        recentAccessMap.clear();
+        recentAccessDirty = false;
+        if (!Array.isArray(rawList)) return;
+        for (const item of rawList) {
+            if (!item || !item.nodeId) continue;
+            recentAccessMap.set(item.nodeId, {
+                lastOpenedAt: Number(item.lastOpenedAt),
+                openCount: Number(item.openCount)
+            });
+        }
+    }
+
+    async function flushRecentAccessToManifest() {
+        cancelRecentAccessSync();
+        if (!recentAccessDirty || !activeRootKey || busy || recentSyncInFlight) return false;
+
+        recentSyncInFlight = true;
+        try {
+            const recentPayload = serializeRecentAccess(driveNodes);
+            const sealed = await ZKCrypto.encryptDriveManifest({
+                nodes: driveNodes,
+                folderShares: driveFolderShares,
+                recentAccess: recentPayload
+            }, activeRootKey);
+            if (!activeRootKey) return false;
+
+            const res = await fetch('/api/secret', {
+                method: 'PUT',
+                headers: {
+                    'Authorization': 'Bearer ' + sealed.authKeyB64,
+                    'Content-Type': 'application/octet-stream',
+                    'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none',
+                    'X-ZKV-If-Version': String(activeManifestVersion)
+                },
+                body: sealed.container
+            });
+            if (!res.ok) return false;
+
+            const info = await res.json().catch(() => ({}));
+            if (!activeRootKey) return false;
+            activeManifestVersion = info.version || (activeManifestVersion + 1);
+            if (typeof info.expiresAt === 'number') activeExpiresAt = info.expiresAt;
+            recentAccessDirty = false;
+
+            const foldersCount = driveNodes.filter((n) => n.type === 'folder').length;
+            const filesCount = driveNodes.filter((n) => n.type === 'file').length;
+            const totalSize = computeVaultTotalBytes(driveNodes);
+            if ($('driveStats')) {
+                $('driveStats').textContent =
+                    foldersCount + ' thư mục · ' + filesCount + ' tệp · ' +
+                    formatBytes(totalSize) + ' · v' + activeManifestVersion;
+            }
+            return true;
+        } catch {
+            return false;
+        } finally {
+            recentSyncInFlight = false;
+        }
+    }
+
+    function scheduleRecentAccessSync() {
+        cancelRecentAccessSync();
+        recentSyncTimer = setTimeout(() => {
+            recentSyncTimer = null;
+            flushRecentAccessToManifest();
+        }, RECENT_SYNC_DEBOUNCE_MS);
+    }
+
+    function recordNodeAccess(nodeId, options) {
+        if (!nodeId) return;
+        const opts = options || {};
+        const prev = recentAccessMap.get(nodeId);
+        recentAccessMap.set(nodeId, {
+            lastOpenedAt: Date.now(),
+            openCount: prev ? prev.openCount + 1 : 1
+        });
+        if (!opts.skipSync) {
+            recentAccessDirty = true;
+            scheduleRecentAccessSync();
+        }
+        if (!opts.skipRender) {
+            renderRecentSection();
+        }
+    }
+
+    function getFileExtBadge(item) {
+        const ext = getFileExtension(item && item.name);
+        if (ext) return ext.slice(0, 6).toUpperCase();
+        const mime = String((item && item.mime) || '').toLowerCase();
+        if (mime.includes('pdf')) return 'PDF';
+        if (mime.startsWith('text/')) return 'TXT';
+        if (mime.startsWith('image/')) return 'IMG';
+        return 'FILE';
+    }
+
+    function renderHighlightedText(el, rawText, matchRanges) {
+        const text = String(rawText == null ? '' : rawText);
+        el.textContent = '';
+        if (!Array.isArray(matchRanges) || matchRanges.length === 0) {
+            el.textContent = text;
+            return;
+        }
+        let cursor = 0;
+        for (const range of matchRanges) {
+            const start = Math.max(cursor, range[0]);
+            const end = Math.min(text.length, range[1]);
+            if (start > cursor) {
+                el.appendChild(document.createTextNode(text.slice(cursor, start)));
+            }
+            if (end > start) {
+                const mark = document.createElement('mark');
+                mark.className = 'search-hit';
+                mark.textContent = text.slice(start, end);
+                el.appendChild(mark);
+            }
+            cursor = Math.max(cursor, end);
+        }
+        if (cursor < text.length) {
+            el.appendChild(document.createTextNode(text.slice(cursor)));
+        }
+    }
+
+    function formatRelativeRecentLabel(entry) {
+        if (!entry.isOpened) return 'Mới cập nhật';
+        const diffMs = Math.max(0, Date.now() - entry.lastOpenedAt);
+        if (diffMs < 60_000) return 'Vừa mở';
+        if (diffMs < 3_600_000) return 'Mở ' + Math.floor(diffMs / 60_000) + ' phút trước';
+        if (diffMs < 86_400_000) return 'Mở ' + Math.floor(diffMs / 3_600_000) + ' giờ trước';
+        return new Date(entry.lastOpenedAt).toLocaleDateString('vi-VN');
+    }
+
+    function openDriveFileItem(item) {
+        if (!item || item.type !== 'file') return;
+        if (isEditableTextFile(item)) {
+            openTextFileInEditor(item);
+        } else if (getPreviewKind(item)) {
+            openFilePreview(item);
+        } else {
+            downloadFileItem(item);
+        }
+    }
+
+    function renderRecentSection() {
+        const section = $('recentSection');
+        const listEl = $('recentList');
+        const metaEl = $('recentMeta');
+        if (!section || !listEl) return;
+
+        const isFiltering = driveSearchQuery.trim() !== '' || driveTypeFilter !== 'all';
+        if (isFiltering || !activeRootKey) {
+            section.hidden = true;
+            listEl.textContent = '';
+            return;
+        }
+
+        const ranked = ZKSearch.rankRecentlyOpened(driveNodes, recentAccessMap, { limit: 6 });
+        if (ranked.length === 0) {
+            section.hidden = true;
+            listEl.textContent = '';
+            return;
+        }
+
+        section.hidden = false;
+        if (metaEl) {
+            const hasOpened = ranked.some((r) => r.isOpened);
+            metaEl.textContent = hasOpened
+                ? 'Đồng bộ mã hoá trong kho · Xếp hạng Frecency'
+                : 'Tệp mới cập nhật gần đây trong kho';
+        }
+        listEl.textContent = '';
+
+        for (const entry of ranked) {
+            const item = entry.node;
+            const visual = fileVisualKind(item);
+
+            const card = document.createElement('button');
+            card.type = 'button';
+            card.className = 'recent-card';
+            card.dataset.nodeId = item.id;
+            card.addEventListener('click', () => openDriveFileItem(item));
+
+            const icon = document.createElement('span');
+            icon.className = 'drive-icon ' + visual.badge;
+            icon.appendChild(createSvgIcon(visual.icon, 16));
+
+            const info = document.createElement('div');
+            info.className = 'recent-card-info';
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'recent-card-name';
+            nameSpan.textContent = item.name;
+
+            const subRow = document.createElement('span');
+            subRow.className = 'recent-card-sub';
+
+            const pill = document.createElement('span');
+            pill.className = 'recent-time-pill' + (entry.isOpened ? '' : ' is-edited');
+            pill.textContent = formatRelativeRecentLabel(entry);
+
+            const pathSpan = document.createElement('span');
+            pathSpan.className = 'recent-card-path';
+            pathSpan.textContent = getFolderPathString(driveNodes, item.parentId || ROOT_ID);
+
+            subRow.appendChild(pill);
+            subRow.appendChild(pathSpan);
+            info.appendChild(nameSpan);
+            info.appendChild(subRow);
+            card.appendChild(icon);
+            card.appendChild(info);
+            listEl.appendChild(card);
+        }
+    }
+
+    function createDriveActionsElement(item, previewKind, onOpenFolder) {
+        const actions = document.createElement('div');
+        actions.className = 'drive-actions';
+
+        if (item.type === 'folder') {
+            const openBtn = document.createElement('button');
+            openBtn.type = 'button';
+            openBtn.className = 'ghost btn-xs';
+            openBtn.textContent = 'Mở';
+            openBtn.addEventListener('click', () => onOpenFolder(item.id));
+            actions.appendChild(openBtn);
+
+            const dlDirBtn = document.createElement('button');
+            dlDirBtn.type = 'button';
+            dlDirBtn.className = 'primary btn-xs download-folder-btn';
+            dlDirBtn.textContent = 'Tải';
+            dlDirBtn.title = 'Giải mã và tải cả thư mục dưới dạng tệp .zip';
+            dlDirBtn.addEventListener('click', () => downloadFolderAsZip(item.id, item.name));
+            actions.appendChild(dlDirBtn);
+
+            const shareBtn = document.createElement('button');
+            shareBtn.type = 'button';
+            shareBtn.className = 'row-text-btn share-item-btn';
+            shareBtn.textContent = 'Chia sẻ';
+            shareBtn.addEventListener('click', () => openShareModal(item));
+            actions.appendChild(shareBtn);
+        } else {
+            if (isEditableTextFile(item)) {
+                const viewBtn = document.createElement('button');
+                viewBtn.type = 'button';
+                viewBtn.className = 'ghost btn-xs';
+                viewBtn.textContent = 'Xem / Sửa';
+                viewBtn.addEventListener('click', () => openTextFileInEditor(item));
+                actions.appendChild(viewBtn);
+            } else if (previewKind) {
+                const previewBtn = document.createElement('button');
+                previewBtn.type = 'button';
+                previewBtn.className = 'ghost btn-xs preview-item-btn';
+                previewBtn.textContent = 'Xem';
+                previewBtn.addEventListener('click', () => openFilePreview(item));
+                actions.appendChild(previewBtn);
+            }
+
+            const dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.className = 'primary btn-xs download-item-btn';
+            dlBtn.textContent = 'Tải';
+            dlBtn.addEventListener('click', () => downloadFileItem(item));
+            actions.appendChild(dlBtn);
+
+            const shareBtn = document.createElement('button');
+            shareBtn.type = 'button';
+            shareBtn.className = 'row-text-btn share-item-btn';
+            shareBtn.textContent = 'Chia sẻ';
+            shareBtn.addEventListener('click', () => openShareModal(item));
+            actions.appendChild(shareBtn);
+
+            const histCount = Array.isArray(item.versions) ? item.versions.length + 1 : 1;
+            const histBtn = document.createElement('button');
+            histBtn.type = 'button';
+            histBtn.className = 'row-text-btn history-item-btn';
+            histBtn.textContent = histCount > 1 ? 'Lịch sử (' + histCount + ')' : 'Lịch sử';
+            histBtn.addEventListener('click', () => openVersionModal(item));
+            actions.appendChild(histBtn);
+        }
+
+        const renBtn = document.createElement('button');
+        renBtn.type = 'button';
+        renBtn.className = 'row-text-btn';
+        renBtn.textContent = 'Đổi tên';
+        renBtn.addEventListener('click', () => openRenameAction(item));
+        actions.appendChild(renBtn);
+
+        const mvBtn = document.createElement('button');
+        mvBtn.type = 'button';
+        mvBtn.className = 'row-text-btn';
+        mvBtn.textContent = 'Chuyển';
+        mvBtn.addEventListener('click', () => openMoveAction(item));
+        actions.appendChild(mvBtn);
+
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'row-text-btn danger';
+        rmBtn.textContent = 'Xoá';
+        rmBtn.addEventListener('click', () => deleteDriveNode(item));
+        actions.appendChild(rmBtn);
+
+        return actions;
+    }
+
+    function createDriveItemElement(entry, isGrid, isSearchMode, onOpenFolder) {
+        const item = entry.node;
+        const visual = fileVisualKind(item);
+        const previewKind = item.type === 'file' ? getPreviewKind(item) : null;
+        const locPath = isSearchMode ? getFolderPathString(driveNodes, item.parentId || ROOT_ID) : '';
+
+        const nameBtn = document.createElement('button');
+        nameBtn.type = 'button';
+        nameBtn.className = 'drive-name-btn' + (item.type === 'folder' ? ' is-folder' : '');
+        renderHighlightedText(nameBtn, item.name, entry.matchRanges);
+        if (item.type === 'folder') {
+            nameBtn.addEventListener('click', () => onOpenFolder(item.id));
+        } else {
+            nameBtn.addEventListener('click', () => openDriveFileItem(item));
+        }
+
+        const sub = document.createElement('span');
+        sub.className = 'drive-sub';
+
+        const isSharedFolder = item.type === 'folder' && driveFolderShares.some((b) => b.folderId === item.id);
+        const subIdsCount = item.type === 'folder'
+            ? (ZKCrypto.collectSubtreeIds(driveNodes, item.id).size - 1)
+            : 0;
+        const chunksLabel = item.type === 'file' && item.totalChunks > 1 ? ' · ' + item.totalChunks + ' khối' : '';
+        const verCount = item.type === 'file' && Array.isArray(item.versions) ? item.versions.length + 1 : 1;
+        const verTag = item.type === 'file' && (item.version > 1 || verCount > 1) ? ' · v' + (item.version || 1) : '';
+        const fileSummary = item.type === 'file' ? (formatBytes(item.size) + chunksLabel + verTag) : '';
+
+        if (item.type === 'folder') {
+            sub.textContent = (locPath || (subIdsCount + ' mục bên trong')) + (isSharedFolder ? ' · Đang chia sẻ' : '');
+        } else {
+            sub.textContent = locPath ? (locPath + ' · ' + item.mime) : item.mime;
+        }
+
+        const actions = createDriveActionsElement(item, previewKind, onOpenFolder);
+
+        const matchLabels = {
+            typo: 'Gợi ý sửa lỗi gõ',
+            fuzzy: 'Khớp mờ',
+            path: 'Khớp đường dẫn'
+        };
+        const matchLabel = isSearchMode && matchLabels[entry.matchKind] ? matchLabels[entry.matchKind] : '';
+
+        if (!isGrid) {
+            const row = document.createElement('div');
+            row.className = 'drive-row';
+            row.dataset.nodeId = item.id;
+
+            const main = document.createElement('div');
+            main.className = 'drive-main';
+
+            const icon = document.createElement('span');
+            icon.className = 'drive-icon ' + visual.badge;
+            icon.appendChild(createSvgIcon(visual.icon, 17));
+
+            const titleGroup = document.createElement('div');
+            titleGroup.className = 'drive-title-group';
+            titleGroup.appendChild(nameBtn);
+            titleGroup.appendChild(sub);
+            main.appendChild(icon);
+            main.appendChild(titleGroup);
+
+            const metaCol = document.createElement('div');
+            metaCol.className = 'drive-meta-col';
+            if (item.type === 'folder') {
+                metaCol.textContent = subIdsCount + ' mục bên trong' + (matchLabel ? ' · ' + matchLabel : '');
+            } else {
+                metaCol.textContent = fileSummary + (matchLabel ? ' · ' + matchLabel : '');
+            }
+
+            row.appendChild(main);
+            row.appendChild(metaCol);
+            row.appendChild(actions);
+            return row;
+        }
+
+        const card = document.createElement('div');
+        card.className = 'drive-row drive-card ' + (item.type === 'folder' ? 'is-folder-card' : 'is-file-card');
+        card.dataset.nodeId = item.id;
+
+        const head = document.createElement('div');
+        head.className = 'card-head';
+
+        const icon = document.createElement('span');
+        icon.className = 'drive-icon ' + visual.badge;
+        icon.appendChild(createSvgIcon(visual.icon, 17));
+
+        const titleGroup = document.createElement('div');
+        titleGroup.className = 'drive-title-group';
+        titleGroup.appendChild(nameBtn);
+        titleGroup.appendChild(sub);
+
+        head.appendChild(icon);
+        head.appendChild(titleGroup);
+
+        if (item.type === 'folder') {
+            if (matchLabel) {
+                const pill = document.createElement('span');
+                pill.className = 'drive-match-pill';
+                pill.textContent = matchLabel;
+                card.appendChild(head);
+                card.appendChild(pill);
+            } else {
+                card.appendChild(head);
+            }
+            card.appendChild(actions);
+            return card;
+        }
+
+        const tile = document.createElement('button');
+        tile.type = 'button';
+        tile.className = 'card-preview-tile ' + visual.badge;
+        tile.title = 'Nhấn để mở "' + item.name + '"';
+        tile.addEventListener('click', () => openDriveFileItem(item));
+
+        const tileTop = document.createElement('div');
+        tileTop.className = 'card-tile-top';
+        tileTop.appendChild(createSvgIcon(visual.icon, 26));
+
+        const extBadge = document.createElement('span');
+        extBadge.className = 'card-ext-badge';
+        extBadge.textContent = getFileExtBadge(item);
+        tileTop.appendChild(extBadge);
+
+        const tileMeta = document.createElement('span');
+        tileMeta.className = 'card-tile-meta';
+        tileMeta.textContent = fileSummary;
+
+        tile.appendChild(tileTop);
+        tile.appendChild(tileMeta);
+
+        const footer = document.createElement('div');
+        footer.className = 'card-footer';
+        if (matchLabel) {
+            const pill = document.createElement('span');
+            pill.className = 'drive-match-pill';
+            pill.textContent = matchLabel;
+            footer.appendChild(pill);
+        }
+        footer.appendChild(actions);
+
+        card.appendChild(head);
+        card.appendChild(tile);
+        card.appendChild(footer);
+        return card;
+    }
+
     function renderDriveWorkspace() {
         const folders = driveNodes.filter((n) => n.type === 'folder');
         const files = driveNodes.filter((n) => n.type === 'file');
-        const totalSize = files.reduce((acc, f) => acc + f.size, 0);
+        const totalSize = computeVaultTotalBytes(driveNodes);
 
         $('driveStats').textContent =
             folders.length + ' thư mục · ' + files.length + ' tệp · ' +
@@ -1100,171 +1687,127 @@
             driveFolderId = id;
             $('driveSearch').value = '';
             driveSearchQuery = '';
+            driveTypeFilter = 'all';
+            syncFilterChipUI();
             closeInlineDriveAction();
             closeNoteEditor();
             closeExpiryPanel();
+            closeVersionModal();
             closeFilePreview();
             renderDriveWorkspace();
         };
 
         renderBreadcrumbDOM($('driveBreadcrumb'), driveNodes, driveFolderId, navigateToFolder);
         renderSidebarTreeDOM($('driveFolderTree'), driveNodes, driveFolderId, navigateToFolder);
+        renderRecentSection();
 
+        const isGrid = driveViewMode === 'grid';
+        const surfaceEl = $('driveSurface');
+        const listHeadEl = $('driveListHead');
         const listEl = $('driveList');
+        if (surfaceEl) {
+            surfaceEl.classList.toggle('is-grid-view', isGrid);
+            surfaceEl.classList.toggle('is-list-view', !isGrid);
+        }
+        if (listHeadEl) listHeadEl.hidden = isGrid;
+        listEl.classList.toggle('is-grid-view', isGrid);
+        listEl.classList.toggle('is-list-view', !isGrid);
+        if ($('viewGridBtn')) {
+            $('viewGridBtn').classList.toggle('is-active', isGrid);
+            $('viewGridBtn').setAttribute('aria-pressed', isGrid ? 'true' : 'false');
+        }
+        if ($('viewListBtn')) {
+            $('viewListBtn').classList.toggle('is-active', !isGrid);
+            $('viewListBtn').setAttribute('aria-pressed', !isGrid ? 'true' : 'false');
+        }
+        if ($('driveSearchClearBtn')) {
+            $('driveSearchClearBtn').hidden = driveSearchQuery.length === 0;
+        }
+
         listEl.textContent = '';
 
-        const q = driveSearchQuery.trim().toLowerCase();
-        const visibleItems = q
-            ? sortDriveItems(driveNodes.filter((n) => n.name.toLowerCase().includes(q)))
-            : sortDriveItems(driveNodes.filter((n) => (n.parentId || ROOT_ID) === driveFolderId));
-        visiblePreviewableItems = visibleItems.filter((n) => getPreviewKind(n) !== null);
+        const trimmedQuery = driveSearchQuery.trim();
+        const isSearchMode = trimmedQuery !== '' || driveTypeFilter !== 'all';
 
-        if (visibleItems.length === 0) {
+        const entries = isSearchMode
+            ? ZKSearch.searchDriveNodes(driveNodes, trimmedQuery, {
+                typeFilter: driveTypeFilter,
+                getFolderPath: (fid) => getFolderPathString(driveNodes, fid),
+                accessMap: recentAccessMap
+            })
+            : sortDriveItems(driveNodes.filter((n) => (n.parentId || ROOT_ID) === driveFolderId)).map((node) => ({
+                node,
+                score: 0,
+                matchKind: 'browse',
+                matchRanges: [],
+                folderPath: ''
+            }));
+
+        const summaryEl = $('searchResultSummary');
+        if (summaryEl) {
+            if (isSearchMode) {
+                summaryEl.hidden = false;
+                summaryEl.textContent = trimmedQuery
+                    ? ('Tìm thấy ' + entries.length + ' kết quả (Fuzzy + Damerau–Levenshtein)')
+                    : ('Đang lọc: ' + entries.length + ' mục');
+            } else {
+                summaryEl.hidden = true;
+                summaryEl.textContent = '';
+            }
+        }
+
+        visiblePreviewableItems = entries.map((e) => e.node).filter((n) => getPreviewKind(n) !== null);
+
+        if (entries.length === 0) {
             const empty = document.createElement('div');
             empty.className = 'drive-empty';
-            empty.textContent = q
-                ? 'Không tìm thấy tệp hay thư mục nào khớp từ khoá "' + driveSearchQuery.trim() + '".'
+            empty.textContent = isSearchMode
+                ? 'Không tìm thấy tệp hay thư mục nào phù hợp với bộ lọc hiện tại.'
                 : 'Thư mục này đang trống — tạo thư mục mới, tạo tệp .txt hoặc tải tệp từ thanh bên trái.';
             listEl.appendChild(empty);
             return;
         }
 
-        for (const item of visibleItems) {
-            const row = document.createElement('div');
-            row.className = 'drive-row';
-            row.dataset.nodeId = item.id;
-
-            const main = document.createElement('div');
-            main.className = 'drive-main';
-
-            const visual = fileVisualKind(item);
-            const previewKind = item.type === 'file' ? getPreviewKind(item) : null;
-            const icon = document.createElement('span');
-            icon.className = 'drive-icon ' + visual.badge;
-            icon.appendChild(createSvgIcon(visual.icon, 17));
-
-            const titleGroup = document.createElement('div');
-            titleGroup.className = 'drive-title-group';
-
-            const nameBtn = document.createElement('button');
-            nameBtn.type = 'button';
-            nameBtn.className = 'drive-name-btn' + (item.type === 'folder' ? ' is-folder' : '');
-            nameBtn.textContent = item.name;
-            if (item.type === 'folder') {
-                nameBtn.addEventListener('click', () => navigateToFolder(item.id));
-            } else if (isEditableTextFile(item)) {
-                nameBtn.addEventListener('click', () => openTextFileInEditor(item));
-            } else if (previewKind) {
-                nameBtn.addEventListener('click', () => openFilePreview(item));
-            } else {
-                nameBtn.addEventListener('click', () => downloadFileItem(item));
+        if (!isGrid) {
+            for (const entry of entries) {
+                listEl.appendChild(createDriveItemElement(entry, false, isSearchMode, navigateToFolder));
             }
+            return;
+        }
 
-            const sub = document.createElement('span');
-            sub.className = 'drive-sub';
-            const locPath = q ? getFolderPathString(driveNodes, item.parentId || ROOT_ID) : '';
+        const folderEntries = entries.filter((e) => e.node.type === 'folder');
+        const fileEntries = entries.filter((e) => e.node.type === 'file');
 
-            const metaCol = document.createElement('div');
-            metaCol.className = 'drive-meta-col';
-
-            if (item.type === 'folder') {
-                const subIds = ZKCrypto.collectSubtreeIds(driveNodes, item.id);
-                const isSharedFolder = driveFolderShares.some((b) => b.folderId === item.id);
-                sub.textContent = (locPath || 'Thư mục') + (isSharedFolder ? ' · Đang chia sẻ' : '');
-                metaCol.textContent = (subIds.size - 1) + ' mục bên trong';
-            } else {
-                const chunksLabel = item.totalChunks > 1 ? ' · ' + item.totalChunks + ' khối' : '';
-                sub.textContent = locPath ? (locPath + ' · ' + item.mime) : item.mime;
-                metaCol.textContent = formatBytes(item.size) + chunksLabel;
+        if (folderEntries.length > 0) {
+            const group = document.createElement('div');
+            group.className = 'drive-group';
+            const title = document.createElement('div');
+            title.className = 'drive-group-title';
+            title.textContent = 'Thư mục (' + folderEntries.length + ')';
+            const grid = document.createElement('div');
+            grid.className = 'drive-grid-folders';
+            for (const entry of folderEntries) {
+                grid.appendChild(createDriveItemElement(entry, true, isSearchMode, navigateToFolder));
             }
+            group.appendChild(title);
+            group.appendChild(grid);
+            listEl.appendChild(group);
+        }
 
-            titleGroup.appendChild(nameBtn);
-            titleGroup.appendChild(sub);
-            main.appendChild(icon);
-            main.appendChild(titleGroup);
-
-            const actions = document.createElement('div');
-            actions.className = 'drive-actions';
-
-            if (item.type === 'folder') {
-                const openBtn = document.createElement('button');
-                openBtn.type = 'button';
-                openBtn.className = 'ghost btn-xs';
-                openBtn.textContent = 'Mở';
-                openBtn.addEventListener('click', () => navigateToFolder(item.id));
-                actions.appendChild(openBtn);
-
-                const dlDirBtn = document.createElement('button');
-                dlDirBtn.type = 'button';
-                dlDirBtn.className = 'primary btn-xs download-folder-btn';
-                dlDirBtn.textContent = 'Tải';
-                dlDirBtn.title = 'Giải mã và tải cả thư mục dưới dạng tệp .zip';
-                dlDirBtn.addEventListener('click', () => downloadFolderAsZip(item.id, item.name));
-                actions.appendChild(dlDirBtn);
-
-                const shareBtn = document.createElement('button');
-                shareBtn.type = 'button';
-                shareBtn.className = 'row-text-btn share-item-btn';
-                shareBtn.textContent = 'Chia sẻ';
-                shareBtn.addEventListener('click', () => openShareModal(item));
-                actions.appendChild(shareBtn);
-            } else {
-                if (isEditableTextFile(item)) {
-                    const viewBtn = document.createElement('button');
-                    viewBtn.type = 'button';
-                    viewBtn.className = 'ghost btn-xs';
-                    viewBtn.textContent = 'Xem / Sửa';
-                    viewBtn.addEventListener('click', () => openTextFileInEditor(item));
-                    actions.appendChild(viewBtn);
-                } else if (previewKind) {
-                    const previewBtn = document.createElement('button');
-                    previewBtn.type = 'button';
-                    previewBtn.className = 'ghost btn-xs preview-item-btn';
-                    previewBtn.textContent = 'Xem';
-                    previewBtn.addEventListener('click', () => openFilePreview(item));
-                    actions.appendChild(previewBtn);
-                }
-
-                const dlBtn = document.createElement('button');
-                dlBtn.type = 'button';
-                dlBtn.className = 'primary btn-xs download-item-btn';
-                dlBtn.textContent = 'Tải';
-                dlBtn.addEventListener('click', () => downloadFileItem(item));
-                actions.appendChild(dlBtn);
-
-                const shareBtn = document.createElement('button');
-                shareBtn.type = 'button';
-                shareBtn.className = 'row-text-btn share-item-btn';
-                shareBtn.textContent = 'Chia sẻ';
-                shareBtn.addEventListener('click', () => openShareModal(item));
-                actions.appendChild(shareBtn);
+        if (fileEntries.length > 0) {
+            const group = document.createElement('div');
+            group.className = 'drive-group';
+            const title = document.createElement('div');
+            title.className = 'drive-group-title';
+            title.textContent = 'Tệp tin (' + fileEntries.length + ')';
+            const grid = document.createElement('div');
+            grid.className = 'drive-grid-files';
+            for (const entry of fileEntries) {
+                grid.appendChild(createDriveItemElement(entry, true, isSearchMode, navigateToFolder));
             }
-
-            const renBtn = document.createElement('button');
-            renBtn.type = 'button';
-            renBtn.className = 'row-text-btn';
-            renBtn.textContent = 'Đổi tên';
-            renBtn.addEventListener('click', () => openRenameAction(item));
-            actions.appendChild(renBtn);
-
-            const mvBtn = document.createElement('button');
-            mvBtn.type = 'button';
-            mvBtn.className = 'row-text-btn';
-            mvBtn.textContent = 'Chuyển';
-            mvBtn.addEventListener('click', () => openMoveAction(item));
-            actions.appendChild(mvBtn);
-
-            const rmBtn = document.createElement('button');
-            rmBtn.type = 'button';
-            rmBtn.className = 'row-text-btn danger';
-            rmBtn.textContent = 'Xoá';
-            rmBtn.addEventListener('click', () => deleteDriveNode(item));
-            actions.appendChild(rmBtn);
-
-            row.appendChild(main);
-            row.appendChild(metaCol);
-            row.appendChild(actions);
-            listEl.appendChild(row);
+            group.appendChild(title);
+            group.appendChild(grid);
+            listEl.appendChild(group);
         }
     }
 
@@ -1333,6 +1876,7 @@
     async function commitDriveNodes(nextNodes, okMessage, options) {
         if (busy || !activeRootKey) return false;
         const opts = options || {};
+        cancelRecentAccessSync();
         busy = true;
         if (!opts.silent) {
             setMsg('info', '<span class="spinner"></span>Đang lưu thay đổi…');
@@ -1346,9 +1890,17 @@
             const nextBindings = rawNextBindings.filter((b) => validFolderIds.has(b.folderId));
             const removedBindings = prevBindings.filter((b) => !nextBindings.some((nb) => nb.shareId === b.shareId));
 
+            if (Array.isArray(opts.touchNodeIds)) {
+                for (const id of opts.touchNodeIds) {
+                    recordNodeAccess(id, { skipSync: true, skipRender: true });
+                }
+            }
+            const nextRecent = serializeRecentAccess(nextNodes);
+
             const sealed = await ZKCrypto.encryptDriveManifest({
                 nodes: nextNodes,
-                folderShares: nextBindings
+                folderShares: nextBindings,
+                recentAccess: nextRecent
             }, activeRootKey);
             const res = await fetch('/api/secret', {
                 method: 'PUT',
@@ -1371,6 +1923,11 @@
             activeExpiresAt = typeof info.expiresAt === 'number' ? info.expiresAt : activeExpiresAt;
             driveNodes = nextNodes;
             driveFolderShares = nextBindings;
+            recentAccessDirty = false;
+            const validFileIds = new Set(nextNodes.filter((n) => n.type === 'file').map((n) => n.id));
+            for (const keyId of Array.from(recentAccessMap.keys())) {
+                if (!validFileIds.has(keyId)) recentAccessMap.delete(keyId);
+            }
 
             if (removedBindings.length > 0) {
                 await Promise.allSettled(
@@ -1400,11 +1957,12 @@
         }
     }
 
-    async function downloadFileItem(item) {
+    async function downloadFileMetaToDisk(fileMeta, suggestedName) {
         if (busy || !activeAuthKeyB64) return;
+        const targetName = suggestedName || fileMeta.name;
         let handle;
         try {
-            handle = await openDiskSaveHandle(item.name);
+            handle = await openDiskSaveHandle(targetName);
         } catch (err) {
             if (err && err.name === 'AbortError') return;
             setMsg('err', esc(err.message));
@@ -1414,13 +1972,13 @@
 
         busy = true;
         setProgress(0);
-        setMsg('info', '<span class="spinner"></span>Đang tải, giải mã &amp; ghi ra đĩa "' + esc(item.name) + '"…');
+        setMsg('info', '<span class="spinner"></span>Đang tải, giải mã &amp; ghi ra đĩa "' + esc(targetName) + '"…');
 
         let writable = null;
         try {
             writable = await handle.createWritable();
             await downloadChunkedFileToWritable(
-                item,
+                fileMeta,
                 activeAuthKeyB64,
                 writable,
                 (done, total, bytesDone, bytesTotal) => {
@@ -1428,7 +1986,7 @@
                     setProgress(pct);
                     setMsg(
                         'info',
-                        '<span class="spinner"></span>Đang giải mã &amp; ghi ra đĩa "' + esc(item.name) + '" — khối ' +
+                        '<span class="spinner"></span>Đang giải mã &amp; ghi ra đĩa "' + esc(targetName) + '" — khối ' +
                         done + '/' + total + ' (' + pct + '% · ' +
                         formatBytes(bytesDone) + ' / ' + formatBytes(bytesTotal) + ')…'
                     );
@@ -1436,7 +1994,8 @@
             );
             await writable.close();
             writable = null;
-            setMsg('ok', 'Đã giải mã, xác thực toàn vẹn và ghi trực tiếp ra đĩa "' + esc(item.name) + '" (' + item.totalChunks + ' khối).');
+            if (fileMeta && fileMeta.id) recordNodeAccess(fileMeta.id);
+            setMsg('ok', 'Đã giải mã, xác thực toàn vẹn và ghi trực tiếp ra đĩa "' + esc(targetName) + '" (' + fileMeta.totalChunks + ' khối).');
         } catch (err) {
             if (writable) {
                 await writable.abort().catch(() => {});
@@ -1446,6 +2005,10 @@
             busy = false;
             setProgress(null);
         }
+    }
+
+    async function downloadFileItem(item) {
+        return downloadFileMetaToDisk(item, item.name);
     }
 
     async function streamFolderToZipWritable(
@@ -1628,6 +2191,7 @@
         activePreviewKind = kind;
         previewZoomIndex = PREVIEW_DEFAULT_ZOOM_INDEX;
         previewRotation = 0;
+        recordNodeAccess(item.id);
 
         // Cập nhật tiêu đề & biểu tượng trong header modal
         const visual = fileVisualKind(item);
@@ -1872,6 +2436,7 @@
             $('noteContentInput').value = text;
             $('noteEditorPanel').hidden = false;
             setMsg(null);
+            recordNodeAccess(item.id);
             $('noteContentInput').focus();
         } catch (err) {
             setMsg('err', esc(err.message));
@@ -1916,22 +2481,18 @@
             let nextNodes;
 
             if (targetNode) {
-                nextNodes = driveNodes.map((n) =>
-                    n.id === targetNode.id
-                        ? {
-                            ...n,
-                            name: cleanName,
-                            mime: 'text/plain; charset=utf-8',
-                            size: contentBytes.byteLength,
-                            blobId: meta.blobId,
-                            fileKey: meta.fileKey,
-                            noncePrefix: meta.noncePrefix,
-                            chunkSize: meta.chunkSize,
-                            totalChunks: meta.totalChunks,
-                            updatedAt: now
-                        }
-                        : n
-                );
+                const updatedNode = ZKCrypto.pushFileVersionSnapshot(targetNode, {
+                    name: cleanName,
+                    mime: targetNode.mime || 'text/plain; charset=utf-8',
+                    size: contentBytes.byteLength,
+                    blobId: meta.blobId,
+                    fileKey: meta.fileKey,
+                    noncePrefix: meta.noncePrefix,
+                    chunkSize: meta.chunkSize,
+                    totalChunks: meta.totalChunks,
+                    updatedAt: now
+                });
+                nextNodes = driveNodes.map((n) => (n.id === targetNode.id ? updatedNode : n));
             } else {
                 nextNodes = driveNodes.concat([{
                     id: ZKCrypto.randomNodeId('n'),
@@ -1951,11 +2512,20 @@
             }
 
             busy = false;
+            const savedVer = targetNode
+                ? ((Number.isInteger(targetNode.version) && targetNode.version >= 1 ? targetNode.version : 1) + 1)
+                : 1;
+            const savedNodeId = targetNode ? targetNode.id : nextNodes[nextNodes.length - 1].id;
             const ok = await commitDriveNodes(
                 nextNodes,
-                (targetNode ? 'Đã cập nhật tệp "' : 'Đã tạo tệp "') + esc(cleanName) + '".'
+                targetNode
+                    ? 'Đã lưu phiên bản v' + savedVer + ' của tệp "' + esc(cleanName) + '".'
+                    : 'Đã tạo tệp "' + esc(cleanName) + '".',
+                { touchNodeIds: [savedNodeId] }
             );
-            if (ok) closeNoteEditor();
+            if (ok) {
+                closeNoteEditor();
+            }
         } catch (err) {
             setMsg('err', esc(err.message));
         } finally {
@@ -1969,6 +2539,57 @@
     $('driveSearch').addEventListener('input', () => {
         driveSearchQuery = $('driveSearch').value;
         renderDriveWorkspace();
+    });
+
+    if ($('driveSearchClearBtn')) {
+        $('driveSearchClearBtn').addEventListener('click', () => {
+            $('driveSearch').value = '';
+            driveSearchQuery = '';
+            renderDriveWorkspace();
+            $('driveSearch').focus();
+        });
+    }
+
+    if ($('viewGridBtn')) {
+        $('viewGridBtn').addEventListener('click', () => {
+            if (driveViewMode === 'grid') return;
+            driveViewMode = 'grid';
+            renderDriveWorkspace();
+        });
+    }
+
+    if ($('viewListBtn')) {
+        $('viewListBtn').addEventListener('click', () => {
+            if (driveViewMode === 'list') return;
+            driveViewMode = 'list';
+            renderDriveWorkspace();
+        });
+    }
+
+    if ($('driveFilterBar')) {
+        $('driveFilterBar').addEventListener('click', (e) => {
+            const btn = e.target.closest('.filter-chip');
+            if (!btn || !btn.dataset.filter) return;
+            driveTypeFilter = btn.dataset.filter;
+            syncFilterChipUI();
+            renderDriveWorkspace();
+        });
+    }
+
+    document.addEventListener('keydown', (e) => {
+        if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+        if ($('driveWorkspace') && $('driveWorkspace').hidden) return;
+        if (
+            ($('previewModal') && !$('previewModal').hidden) ||
+            ($('shareModal') && !$('shareModal').hidden) ||
+            ($('versionModal') && !$('versionModal').hidden)
+        ) {
+            return;
+        }
+        const tag = (document.activeElement && document.activeElement.tagName) || '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        e.preventDefault();
+        $('driveSearch').focus();
     });
 
     $('driveReloadBtn').addEventListener('click', () => {
@@ -2130,6 +2751,7 @@
         closeInlineDriveAction();
         closeNoteEditor();
         closeExpiryPanel();
+        closeVersionModal();
         closeFilePreview();
         const removeIds = ZKCrypto.collectSubtreeIds(driveNodes, item.id);
         const nextNodes = driveNodes.filter((n) => !removeIds.has(n.id));
@@ -2143,9 +2765,7 @@
         const files = Array.from(fileList || []);
         if (files.length === 0 || !activeRootKey || busy) return;
 
-        const existingBytes = driveNodes
-            .filter((n) => n.type === 'file')
-            .reduce((acc, f) => acc + f.size, 0);
+        const existingBytes = computeVaultTotalBytes(driveNodes);
 
         let batchBytes = 0;
         for (const f of files) {
@@ -2210,7 +2830,8 @@
             }
 
             busy = false;
-            await commitDriveNodes(workingNodes, 'Đã tải lên ' + files.length + ' tệp.');
+            const addedIds = workingNodes.slice(driveNodes.length).filter((n) => n.type === 'file').map((n) => n.id);
+            await commitDriveNodes(workingNodes, 'Đã tải lên ' + files.length + ' tệp.', { touchNodeIds: addedIds });
         } catch (err) {
             setMsg('err', esc(err.message));
         } finally {
@@ -2335,6 +2956,7 @@
 
     $('delVaultBtn').addEventListener('click', async () => {
         if (busy || !activeAuthKeyB64) return;
+        cancelRecentAccessSync();
         busy = true;
         $('delVaultBtn').disabled = true;
         setMsg('info', '<span class="spinner"></span>Đang xoá toàn bộ kho…');
@@ -2709,7 +3331,512 @@
         if (e.key === 'Escape' && $('shareModal') && !$('shareModal').hidden) {
             e.preventDefault();
             closeShareModal();
+            return;
         }
+        if (e.key === 'Escape' && $('versionModal') && !$('versionModal').hidden) {
+            e.preventDefault();
+            closeVersionModal();
+        }
+    });
+
+    /* ------------------------------------------------------------------ */
+    /* Lịch sử phiên bản tệp & So sánh khác biệt LCS (Version & Diff)     */
+    /* ------------------------------------------------------------------ */
+
+    function buildVersionDownloadName(fileName, versionNum, isCurrent) {
+        if (isCurrent) return fileName;
+        const dot = fileName.lastIndexOf('.');
+        if (dot > 0) {
+            return fileName.slice(0, dot) + '-v' + versionNum + fileName.slice(dot);
+        }
+        return fileName + '-v' + versionNum;
+    }
+
+    function getVersionEntriesForNode(node) {
+        if (!node || node.type !== 'file') return [];
+        const currentVer = Number.isInteger(node.version) && node.version >= 1 ? node.version : 1;
+        const currentEntry = {
+            isCurrent: true,
+            version: currentVer,
+            name: node.name,
+            mime: node.mime,
+            size: Number(node.size) || 0,
+            blobId: node.blobId,
+            fileKey: node.fileKey,
+            noncePrefix: node.noncePrefix,
+            chunkSize: node.chunkSize,
+            totalChunks: node.totalChunks,
+            savedAt: node.updatedAt || node.createdAt
+        };
+        const history = Array.isArray(node.versions)
+            ? node.versions.map((v) => ({ ...v, isCurrent: false }))
+            : [];
+        return [currentEntry].concat(history);
+    }
+
+    function formatSizeDeltaText(deltaBytes) {
+        if (deltaBytes === 0) return 'Không đổi';
+        const sign = deltaBytes > 0 ? '+' : '-';
+        return sign + formatBytes(Math.abs(deltaBytes));
+    }
+
+    function renderDiffCodeCell(td, cell, rowKind, side) {
+        td.textContent = '';
+        if (!cell) {
+            td.classList.add('diff-cell-empty');
+            return;
+        }
+        if (rowKind === 'del' || (rowKind === 'replace' && side === 'left')) {
+            td.classList.add('diff-cell-del');
+        } else if (rowKind === 'add' || (rowKind === 'replace' && side === 'right')) {
+            td.classList.add('diff-cell-add');
+        }
+
+        if (Array.isArray(cell.segments) && cell.segments.length > 0) {
+            for (const seg of cell.segments) {
+                if (seg.type === 'add' || seg.type === 'del') {
+                    const span = document.createElement('span');
+                    span.className = seg.type === 'add' ? 'diff-tok-add' : 'diff-tok-del';
+                    span.textContent = seg.text;
+                    td.appendChild(span);
+                } else {
+                    td.appendChild(document.createTextNode(seg.text));
+                }
+            }
+        } else {
+            td.textContent = cell.text;
+        }
+    }
+
+    function renderDiffResultTable(diffResult, baseLabel, targetLabel) {
+        const statsEl = $('versionDiffStats');
+        const tableEl = $('versionDiffTable');
+        statsEl.textContent = '';
+        tableEl.textContent = '';
+
+        const stats = diffResult.stats;
+        const algoLabel = stats.algorithm === 'myers'
+            ? 'Myers'
+            : (stats.algorithm === 'lcs-dp' ? 'LCS DP' : 'Trivial');
+
+        const pills = [
+            { text: '+' + stats.added + ' thêm', cls: 'diff-stat-pill is-add' },
+            { text: '-' + stats.removed + ' xoá', cls: 'diff-stat-pill is-del' },
+            { text: stats.unchanged + ' giữ nguyên', cls: 'diff-stat-pill' },
+            { text: 'Tương đồng ' + stats.similarityPercent + '%', cls: 'diff-stat-pill is-sim' },
+            { text: 'Thuật toán: ' + algoLabel, cls: 'diff-stat-pill' }
+        ];
+        for (const p of pills) {
+            const span = document.createElement('span');
+            span.className = p.cls;
+            span.textContent = p.text;
+            statsEl.appendChild(span);
+        }
+
+        const thead = document.createElement('thead');
+        const headRow = document.createElement('tr');
+        const ths = [
+            { text: '#', cls: 'diff-col-num' },
+            { text: 'Bản A (' + baseLabel + ')', cls: 'diff-col-code' },
+            { text: '#', cls: 'diff-col-num' },
+            { text: 'Bản B (' + targetLabel + ')', cls: 'diff-col-code' }
+        ];
+        for (const h of ths) {
+            const th = document.createElement('th');
+            th.className = h.cls;
+            th.textContent = h.text;
+            headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        tableEl.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        if (diffResult.rows.length === 0) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 4;
+            td.className = 'diff-empty-note';
+            td.textContent = 'Cả hai phiên bản đều không có nội dung.';
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            tableEl.appendChild(tbody);
+            return;
+        }
+
+        for (const row of diffResult.rows) {
+            const tr = document.createElement('tr');
+
+            const tdNumL = document.createElement('td');
+            tdNumL.className = 'diff-line-num';
+            tdNumL.textContent = row.left ? String(row.left.line) : '';
+
+            const tdCodeL = document.createElement('td');
+            tdCodeL.className = 'diff-line-code is-left';
+            renderDiffCodeCell(tdCodeL, row.left, row.kind, 'left');
+
+            const tdNumR = document.createElement('td');
+            tdNumR.className = 'diff-line-num';
+            tdNumR.textContent = row.right ? String(row.right.line) : '';
+
+            const tdCodeR = document.createElement('td');
+            tdCodeR.className = 'diff-line-code';
+            renderDiffCodeCell(tdCodeR, row.right, row.kind, 'right');
+
+            tr.appendChild(tdNumL);
+            tr.appendChild(tdCodeL);
+            tr.appendChild(tdNumR);
+            tr.appendChild(tdCodeR);
+            tbody.appendChild(tr);
+        }
+        tableEl.appendChild(tbody);
+    }
+
+    async function loadVersionPlaintext(entry) {
+        if (versionDiffCache.has(entry.blobId)) {
+            return versionDiffCache.get(entry.blobId);
+        }
+        const blob = await downloadChunkedFileToBlob(entry, activeAuthKeyB64, null);
+        const text = await blob.text();
+        versionDiffCache.set(entry.blobId, text);
+        return text;
+    }
+
+    async function runVersionDiff() {
+        const node = driveNodes.find((n) => n.id === activeVersionNodeId && n.type === 'file');
+        if (!node || !isEditableTextFile(node)) return;
+
+        const entries = getVersionEntriesForNode(node);
+        const baseBlobId = $('diffBaseSelect').value;
+        const targetBlobId = $('diffTargetSelect').value;
+        const baseEntry = entries.find((e) => e.blobId === baseBlobId);
+        const targetEntry = entries.find((e) => e.blobId === targetBlobId);
+        if (!baseEntry || !targetEntry) return;
+
+        const statusEl = $('versionDiffStatus');
+        const viewportEl = $('versionDiffViewport');
+
+        if (baseEntry.blobId === targetEntry.blobId) {
+            $('versionDiffStats').textContent = '';
+            $('versionDiffTable').textContent = '';
+            viewportEl.hidden = true;
+            statusEl.hidden = false;
+            statusEl.className = 'msg info';
+            statusEl.textContent = 'Hãy chọn hai phiên bản khác nhau để so sánh.';
+            return;
+        }
+
+        const seq = ++versionDiffReqSeq;
+        viewportEl.hidden = false;
+        statusEl.hidden = false;
+        statusEl.className = 'msg info';
+        statusEl.textContent = 'Đang giải mã hai phiên bản và chạy thuật toán so sánh LCS…';
+
+        try {
+            const [baseText, targetText] = await Promise.all([
+                loadVersionPlaintext(baseEntry),
+                loadVersionPlaintext(targetEntry)
+            ]);
+            if (seq !== versionDiffReqSeq || activeVersionNodeId !== node.id) return;
+
+            const result = ZKDiff.diffLines(baseText, targetText);
+            const baseLabel = 'v' + baseEntry.version + (baseEntry.isCurrent ? ' Hiện tại' : '');
+            const targetLabel = 'v' + targetEntry.version + (targetEntry.isCurrent ? ' Hiện tại' : '');
+            renderDiffResultTable(result, baseLabel, targetLabel);
+            statusEl.hidden = true;
+        } catch (err) {
+            if (seq !== versionDiffReqSeq) return;
+            statusEl.hidden = false;
+            statusEl.className = 'msg err';
+            statusEl.textContent = err.message || 'Không thể so sánh hai phiên bản.';
+        }
+    }
+
+    function renderVersionModal(node) {
+        if (!node || node.type !== 'file') return;
+        const entries = getVersionEntriesForNode(node);
+        const totalHistoryBytes = entries.reduce((sum, e) => sum + (Number(e.size) || 0), 0);
+
+        const visual = fileVisualKind(node);
+        const badgeEl = $('versionModalIconBadge');
+        badgeEl.className = 'drive-icon ' + visual.badge;
+        badgeEl.textContent = '';
+        badgeEl.appendChild(createSvgIcon(visual.icon, 17));
+
+        $('versionModalTitle').textContent = 'Lịch sử phiên bản — ' + node.name;
+        $('versionModalMeta').textContent =
+            entries.length + ' phiên bản · Tổng lưu trữ ' + formatBytes(totalHistoryBytes);
+        $('versionUploadIn').disabled = versionModalBusy;
+
+        const listEl = $('versionList');
+        listEl.textContent = '';
+
+        const canDiffText = isEditableTextFile(node);
+
+        for (let idx = 0; idx < entries.length; idx++) {
+            const entry = entries[idx];
+            const prevOlder = entries[idx + 1] || null;
+
+            const row = document.createElement('div');
+            row.className = 'version-row' + (entry.isCurrent ? ' is-current' : '');
+            row.dataset.blobId = entry.blobId;
+
+            const info = document.createElement('div');
+            info.className = 'version-info';
+
+            const pill = document.createElement('span');
+            pill.className = 'version-pill' + (entry.isCurrent ? ' is-current' : '');
+            pill.textContent = 'v' + entry.version + (entry.isCurrent ? ' · Hiện tại' : '');
+            info.appendChild(pill);
+
+            const metaText = document.createElement('span');
+            metaText.className = 'version-meta-text';
+            const timeStr = entry.savedAt ? new Date(entry.savedAt).toLocaleString('vi-VN') : '—';
+            const chunksStr = entry.totalChunks > 1 ? ' · ' + entry.totalChunks + ' khối' : '';
+            metaText.textContent = timeStr + ' · ' + formatBytes(entry.size) + chunksStr;
+            info.appendChild(metaText);
+
+            if (prevOlder) {
+                const deltaBytes = entry.size - prevOlder.size;
+                const delta = document.createElement('span');
+                delta.className = 'version-delta' + (deltaBytes > 0 ? ' is-up' : deltaBytes < 0 ? ' is-down' : '');
+                delta.textContent = formatSizeDeltaText(deltaBytes);
+                info.appendChild(delta);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'version-actions';
+
+            if (canDiffText && !entry.isCurrent) {
+                const diffBtn = document.createElement('button');
+                diffBtn.type = 'button';
+                diffBtn.className = 'btn btn-ghost btn-xs diff-version-btn';
+                diffBtn.textContent = 'So sánh';
+                diffBtn.addEventListener('click', () => {
+                    $('diffBaseSelect').value = entry.blobId;
+                    $('diffTargetSelect').value = entries[0].blobId;
+                    runVersionDiff();
+                });
+                actions.appendChild(diffBtn);
+            }
+
+            const dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.className = 'btn btn-ghost btn-xs download-version-btn';
+            dlBtn.textContent = 'Tải về';
+            dlBtn.disabled = versionModalBusy;
+            dlBtn.addEventListener('click', () => {
+                downloadFileMetaToDisk(
+                    entry,
+                    buildVersionDownloadName(node.name, entry.version, entry.isCurrent)
+                );
+            });
+            actions.appendChild(dlBtn);
+
+            if (!entry.isCurrent) {
+                const restoreBtn = document.createElement('button');
+                restoreBtn.type = 'button';
+                restoreBtn.className = 'btn btn-primary btn-xs restore-version-btn';
+                restoreBtn.textContent = 'Khôi phục';
+                restoreBtn.disabled = versionModalBusy;
+                restoreBtn.addEventListener('click', () => restoreVersionForFile(node.id, entry.blobId));
+                actions.appendChild(restoreBtn);
+
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'row-text-btn danger delete-version-btn';
+                delBtn.textContent = 'Xoá bản';
+                delBtn.disabled = versionModalBusy;
+                delBtn.addEventListener('click', () => deleteVersionForFile(node.id, entry.blobId));
+                actions.appendChild(delBtn);
+            }
+
+            row.appendChild(info);
+            row.appendChild(actions);
+            listEl.appendChild(row);
+        }
+
+        const diffSection = $('versionDiffSection');
+        if (canDiffText && entries.length >= 2) {
+            const prevBase = $('diffBaseSelect').value;
+            const prevTarget = $('diffTargetSelect').value;
+            const validIds = new Set(entries.map((e) => e.blobId));
+
+            $('diffBaseSelect').textContent = '';
+            $('diffTargetSelect').textContent = '';
+            for (const e of entries) {
+                const label = 'v' + e.version + (e.isCurrent ? ' (Hiện tại)' : '') + ' · ' + formatBytes(e.size);
+                const optA = document.createElement('option');
+                optA.value = e.blobId;
+                optA.textContent = label;
+                $('diffBaseSelect').appendChild(optA);
+
+                const optB = document.createElement('option');
+                optB.value = e.blobId;
+                optB.textContent = label;
+                $('diffTargetSelect').appendChild(optB);
+            }
+
+            $('diffBaseSelect').value = (prevBase && validIds.has(prevBase)) ? prevBase : entries[1].blobId;
+            $('diffTargetSelect').value = (prevTarget && validIds.has(prevTarget)) ? prevTarget : entries[0].blobId;
+            diffSection.hidden = false;
+            runVersionDiff();
+        } else {
+            diffSection.hidden = true;
+            $('versionDiffStats').textContent = '';
+            $('versionDiffTable').textContent = '';
+            $('versionDiffStatus').hidden = true;
+        }
+    }
+
+    function openVersionModal(item) {
+        if (!activeAuthKeyB64 || busy || !item || item.type !== 'file') return;
+        closeInlineDriveAction();
+        closeNoteEditor();
+        closeExpiryPanel();
+        closeShareModal();
+
+        activeVersionNodeId = item.id;
+        versionDiffCache.clear();
+        setVersionModalMsg(null);
+        setVersionModalProgress(null);
+
+        $('versionModal').hidden = false;
+        document.body.classList.add('modal-open');
+        renderVersionModal(item);
+    }
+
+    async function uploadNewVersionForFile(file) {
+        if (!file || !activeRootKey || !activeVersionNodeId || busy || versionModalBusy) return;
+        const targetNode = driveNodes.find((n) => n.id === activeVersionNodeId && n.type === 'file');
+        if (!targetNode) return;
+
+        if (file.size > maxFileBytes) {
+            return setVersionModalMsg('err', 'Tệp "' + file.name + '" vượt giới hạn ' + formatBytes(maxFileBytes) + '.');
+        }
+        const existingBytes = computeVaultTotalBytes(driveNodes);
+        if (existingBytes + file.size > maxVaultBytes) {
+            return setVersionModalMsg('err', 'Tổng dung lượng kho vượt giới hạn ' + formatBytes(maxVaultBytes) + '.');
+        }
+
+        versionModalBusy = true;
+        busy = true;
+        setVersionModalProgress(0);
+        setVersionModalMsg('info', 'Đang mã hoá & tải lên phiên bản mới từ "' + file.name + '"…');
+
+        try {
+            let uploadedBytes = 0;
+            const meta = await uploadBlobBytesInChunks(file, activeAuthKeyB64, (chunkBytes) => {
+                uploadedBytes += chunkBytes;
+                const pct = file.size > 0 ? Math.round((uploadedBytes / file.size) * 100) : 100;
+                setVersionModalProgress(pct);
+            });
+
+            const updatedNode = ZKCrypto.pushFileVersionSnapshot(targetNode, {
+                mime: file.type || targetNode.mime || 'application/octet-stream',
+                size: file.size,
+                blobId: meta.blobId,
+                fileKey: meta.fileKey,
+                noncePrefix: meta.noncePrefix,
+                chunkSize: meta.chunkSize,
+                totalChunks: meta.totalChunks,
+                updatedAt: Date.now()
+            });
+            const nextNodes = driveNodes.map((n) => (n.id === targetNode.id ? updatedNode : n));
+
+            busy = false;
+            const ok = await commitDriveNodes(
+                nextNodes,
+                'Đã tải lên phiên bản v' + updatedNode.version + ' cho "' + esc(targetNode.name) + '".',
+                { touchNodeIds: [targetNode.id] }
+            );
+            if (ok) {
+                const fresh = driveNodes.find((n) => n.id === targetNode.id);
+                if (fresh) {
+                    setVersionModalMsg('ok', 'Đã lưu phiên bản v' + fresh.version + ' thành công.');
+                }
+            }
+        } catch (err) {
+            setVersionModalMsg('err', err.message || 'Tải lên phiên bản mới thất bại.');
+        } finally {
+            busy = false;
+            versionModalBusy = false;
+            setVersionModalProgress(null);
+            const fresh = driveNodes.find((n) => n.id === activeVersionNodeId);
+            if (fresh && !$('versionModal').hidden) renderVersionModal(fresh);
+        }
+    }
+
+    async function restoreVersionForFile(nodeId, targetBlobId) {
+        if (!activeRootKey || busy || versionModalBusy) return;
+        const targetNode = driveNodes.find((n) => n.id === nodeId && n.type === 'file');
+        if (!targetNode) return;
+
+        versionModalBusy = true;
+        setVersionModalMsg('info', 'Đang khôi phục phiên bản và lưu bản hiện tại vào lịch sử…');
+
+        try {
+            const restoredNode = ZKCrypto.restoreFileVersion(targetNode, targetBlobId, { now: Date.now() });
+            const nextNodes = driveNodes.map((n) => (n.id === targetNode.id ? restoredNode : n));
+            const ok = await commitDriveNodes(
+                nextNodes,
+                'Đã khôi phục phiên bản cho "' + esc(targetNode.name) + '" (v' + restoredNode.version + ').',
+                { touchNodeIds: [targetNode.id] }
+            );
+            if (ok) {
+                const fresh = driveNodes.find((n) => n.id === targetNode.id);
+                if (fresh) {
+                    setVersionModalMsg('ok', 'Đã khôi phục thành phiên bản v' + fresh.version + '.');
+                }
+            }
+        } catch (err) {
+            setVersionModalMsg('err', err.message || 'Không thể khôi phục phiên bản.');
+        } finally {
+            versionModalBusy = false;
+            const fresh = driveNodes.find((n) => n.id === activeVersionNodeId);
+            if (fresh && !$('versionModal').hidden) renderVersionModal(fresh);
+        }
+    }
+
+    async function deleteVersionForFile(nodeId, targetBlobId) {
+        if (!activeRootKey || busy || versionModalBusy) return;
+        const targetNode = driveNodes.find((n) => n.id === nodeId && n.type === 'file');
+        if (!targetNode) return;
+
+        versionModalBusy = true;
+        setVersionModalMsg('info', 'Đang xoá phiên bản lịch sử và giải phóng khối S3…');
+
+        try {
+            const cleanedNode = ZKCrypto.deleteFileVersion(targetNode, targetBlobId);
+            const nextNodes = driveNodes.map((n) => (n.id === targetNode.id ? cleanedNode : n));
+            const ok = await commitDriveNodes(
+                nextNodes,
+                'Đã xoá phiên bản lịch sử của "' + esc(targetNode.name) + '".'
+            );
+            if (ok) {
+                versionDiffCache.delete(targetBlobId);
+                const fresh = driveNodes.find((n) => n.id === targetNode.id);
+                if (fresh) {
+                    setVersionModalMsg('ok', 'Đã xoá phiên bản lịch sử và giải phóng dung lượng.');
+                }
+            }
+        } catch (err) {
+            setVersionModalMsg('err', err.message || 'Không thể xoá phiên bản.');
+        } finally {
+            versionModalBusy = false;
+            const fresh = driveNodes.find((n) => n.id === activeVersionNodeId);
+            if (fresh && !$('versionModal').hidden) renderVersionModal(fresh);
+        }
+    }
+
+    $('versionModalCloseBtn').addEventListener('click', closeVersionModal);
+    $('versionModalBackdrop').addEventListener('click', closeVersionModal);
+    $('runDiffBtn').addEventListener('click', runVersionDiff);
+    $('diffBaseSelect').addEventListener('change', runVersionDiff);
+    $('diffTargetSelect').addEventListener('change', runVersionDiff);
+    $('versionUploadIn').addEventListener('change', () => {
+        const files = $('versionUploadIn').files;
+        if (files && files[0]) uploadNewVersionForFile(files[0]);
+        $('versionUploadIn').value = '';
     });
 
     /* ------------------------------------------------------------------ */
@@ -3258,8 +4385,10 @@
                 metaCol.textContent = (subIds.size - 1) + ' mục bên trong';
             } else {
                 const chunksLabel = item.totalChunks > 1 ? ' · ' + item.totalChunks + ' khối' : '';
+                const verCount = Array.isArray(item.versions) ? item.versions.length + 1 : 1;
+                const verTag = (item.version > 1 || verCount > 1) ? ' · v' + (item.version || 1) : '';
                 sub.textContent = locPath ? (locPath + ' · ' + item.mime) : item.mime;
-                metaCol.textContent = formatBytes(item.size) + chunksLabel;
+                metaCol.textContent = formatBytes(item.size) + chunksLabel + verTag;
             }
 
             titleGroup.appendChild(nameBtn);

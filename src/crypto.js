@@ -71,6 +71,8 @@
     const SHARE_ID_DOMAIN = 'zkv1/share/id';
     const BLOB_ID_RE = /^[0-9a-f]{32}$/;
     const SHARE_MODES = new Set(['ro', 'rw']);
+    const MAX_FILE_VERSIONS = 10;
+    const MAX_RECENT_ACCESS = 20;
 
     class VaultError extends Error {
         constructor(message, code) {
@@ -567,6 +569,70 @@
                 const blobId = String(item.blobId);
                 blobIdSet.add(blobId);
 
+                let version = 1;
+                if (item.version != null) {
+                    const parsedVer = Number(item.version);
+                    if (!Number.isInteger(parsedVer) || parsedVer < 1) {
+                        throw new VaultError('Số phiên bản của tệp không hợp lệ.', 'BAD_VERSION_META');
+                    }
+                    version = parsedVer;
+                }
+
+                const cleanVersions = [];
+                if (item.versions != null) {
+                    if (!Array.isArray(item.versions)) {
+                        throw new VaultError('Danh sách versions của tệp phải là một mảng.', 'BAD_MANIFEST');
+                    }
+                    if (item.versions.length > MAX_FILE_VERSIONS) {
+                        throw new VaultError(
+                            'Số phiên bản lịch sử vượt quá giới hạn ' + MAX_FILE_VERSIONS + '.',
+                            'TOO_MANY_VERSIONS'
+                        );
+                    }
+                    for (const v of item.versions) {
+                        if (!v || typeof v !== 'object') {
+                            throw new VaultError('Phần tử phiên bản trong tệp không hợp lệ.', 'BAD_MANIFEST');
+                        }
+                        const vVer = Number(v.version);
+                        if (!Number.isInteger(vVer) || vVer < 1) {
+                            throw new VaultError('Số phiên bản lịch sử không hợp lệ.', 'BAD_VERSION_META');
+                        }
+                        const vSize = Number(v.size);
+                        const vChunkSize = v.chunkSize == null ? DEFAULT_CHUNK_BYTES : Number(v.chunkSize);
+                        const vExpectedChunks = countChunksForSize(vSize, vChunkSize);
+                        const vTotalChunks = Number(v.totalChunks);
+                        if (vTotalChunks !== vExpectedChunks) {
+                            throw new VaultError(
+                                'totalChunks của phiên bản v' + vVer + ' không khớp với kích thước.',
+                                'BAD_MANIFEST'
+                            );
+                        }
+                        await createFileCipher({
+                            fileKey: v.fileKey,
+                            blobId: v.blobId,
+                            noncePrefix: v.noncePrefix,
+                            chunkSize: vChunkSize
+                        });
+                        const vName = v.name != null ? sanitizeNodeName(v.name) : name;
+                        const vMime = String(v.mime || mime);
+                        const vBlobId = String(v.blobId);
+                        const vSavedAt = Number.isFinite(Number(v.savedAt)) ? Number(v.savedAt) : createdAt;
+                        blobIdSet.add(vBlobId);
+                        cleanVersions.push({
+                            version: vVer,
+                            name: vName,
+                            mime: vMime,
+                            size: vSize,
+                            blobId: vBlobId,
+                            fileKey: String(v.fileKey),
+                            noncePrefix: String(v.noncePrefix),
+                            chunkSize: vChunkSize,
+                            totalChunks: vTotalChunks,
+                            savedAt: vSavedAt
+                        });
+                    }
+                }
+
                 const fileNode = {
                     id,
                     type: 'file',
@@ -582,6 +648,12 @@
                     createdAt,
                     updatedAt
                 };
+                if (version > 1 || cleanVersions.length > 0) {
+                    fileNode.version = version;
+                }
+                if (cleanVersions.length > 0) {
+                    fileNode.versions = cleanVersions;
+                }
                 byId.set(id, fileNode);
                 cleanNodes.push(fileNode);
             }
@@ -649,6 +721,45 @@
         return cleanBindings;
     }
 
+    function validateRecentAccess(rawRecent, cleanNodes) {
+        if (rawRecent == null) return [];
+        if (!Array.isArray(rawRecent)) {
+            throw new VaultError('Danh sách recentAccess trong Drive Manifest phải là một mảng.', 'BAD_MANIFEST');
+        }
+
+        const validFileIds = new Set();
+        for (const n of cleanNodes) {
+            if (n && n.type === 'file') validFileIds.add(n.id);
+        }
+
+        const byNodeId = new Map();
+        for (const entry of rawRecent) {
+            if (!entry || typeof entry !== 'object') {
+                throw new VaultError('Phần tử recentAccess không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const nodeId = String(entry.nodeId || '').trim();
+            if (!nodeId || !validFileIds.has(nodeId)) continue;
+
+            const lastOpenedAt = Number(entry.lastOpenedAt);
+            const openCount = Number(entry.openCount);
+            if (!Number.isFinite(lastOpenedAt) || lastOpenedAt <= 0 || !Number.isInteger(openCount) || openCount < 1) {
+                throw new VaultError('Thông số recentAccess trong Drive Manifest không hợp lệ.', 'BAD_MANIFEST');
+            }
+
+            const prev = byNodeId.get(nodeId);
+            if (prev) {
+                prev.lastOpenedAt = Math.max(prev.lastOpenedAt, lastOpenedAt);
+                prev.openCount = Math.max(prev.openCount, openCount);
+            } else {
+                byNodeId.set(nodeId, { nodeId, lastOpenedAt, openCount });
+            }
+        }
+
+        return Array.from(byNodeId.values())
+            .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)
+            .slice(0, MAX_RECENT_ACCESS);
+    }
+
     /**
      * Mã hoá gói Drive Manifest (`0x05`) lưu tại `<id>.zkv`.
      */
@@ -662,6 +773,7 @@
             : Date.now();
         const { nodes, blobIds } = await validateDriveNodes(drivePayload.nodes || []);
         const folderShares = validateFolderShareBindings(drivePayload.folderShares, nodes);
+        const recentAccess = validateRecentAccess(drivePayload.recentAccess, nodes);
 
         const payloadObj = {
             schema: 1,
@@ -670,6 +782,9 @@
         };
         if (folderShares.length > 0) {
             payloadObj.folderShares = folderShares;
+        }
+        if (recentAccess.length > 0) {
+            payloadObj.recentAccess = recentAccess;
         }
 
         const c = subtle();
@@ -698,7 +813,8 @@
             authKeyB64: derived.authKeyB64,
             id: derived.id,
             blobIds,
-            folderShares
+            folderShares,
+            recentAccess
         };
     }
 
@@ -751,12 +867,14 @@
 
         const { nodes, blobIds } = await validateDriveNodes(parsed.nodes);
         const folderShares = validateFolderShareBindings(parsed.folderShares, nodes);
+        const recentAccess = validateRecentAccess(parsed.recentAccess, nodes);
 
         return {
             updatedAt: Number(parsed.updatedAt || 0),
             nodes,
             blobIds,
-            folderShares
+            folderShares,
+            recentAccess
         };
     }
 
@@ -842,6 +960,8 @@
                 ...n,
                 parentId: (n.parentId || DRIVE_ROOT_ID) === folderId ? DRIVE_ROOT_ID : n.parentId
             };
+            delete cloned.versions;
+            delete cloned.version;
             if (cloned.type === 'file' && cloned.blobId) {
                 blobIdSet.add(String(cloned.blobId));
             }
@@ -1004,6 +1124,108 @@
         return validateSharePayload(parsed);
     }
 
+    function buildFileSnapshot(fileNode, savedAt) {
+        const ver = Number.isInteger(fileNode.version) && fileNode.version >= 1 ? fileNode.version : 1;
+        return {
+            version: ver,
+            name: fileNode.name,
+            mime: fileNode.mime || 'application/octet-stream',
+            size: Number(fileNode.size),
+            blobId: String(fileNode.blobId),
+            fileKey: String(fileNode.fileKey),
+            noncePrefix: String(fileNode.noncePrefix),
+            chunkSize: Number(fileNode.chunkSize || DEFAULT_CHUNK_BYTES),
+            totalChunks: Number(fileNode.totalChunks),
+            savedAt: Number.isFinite(Number(savedAt)) ? Number(savedAt) : Date.now()
+        };
+    }
+
+    function pushFileVersionSnapshot(fileNode, nextFields, options = {}) {
+        if (!fileNode || fileNode.type !== 'file') {
+            throw new VaultError('Chỉ hỗ trợ lưu phiên bản cho node tệp.', 'BAD_NODE_TYPE');
+        }
+        const maxVersions = Number.isInteger(options.maxVersions) && options.maxVersions > 0
+            ? Math.min(options.maxVersions, MAX_FILE_VERSIONS)
+            : MAX_FILE_VERSIONS;
+        const curVer = Number.isInteger(fileNode.version) && fileNode.version >= 1 ? fileNode.version : 1;
+        const prevSavedAt = Number.isFinite(Number(fileNode.updatedAt))
+            ? Number(fileNode.updatedAt)
+            : (Number.isFinite(Number(fileNode.createdAt)) ? Number(fileNode.createdAt) : Date.now());
+        const snapshot = buildFileSnapshot(fileNode, prevSavedAt);
+        const existingVersions = Array.isArray(fileNode.versions) ? fileNode.versions : [];
+        const filtered = existingVersions.filter(
+            (v) => v && v.blobId !== fileNode.blobId && v.blobId !== nextFields.blobId
+        );
+        const nextVersions = [snapshot].concat(filtered).slice(0, maxVersions);
+
+        return {
+            ...fileNode,
+            ...nextFields,
+            version: curVer + 1,
+            versions: nextVersions,
+            updatedAt: nextFields.updatedAt != null ? Number(nextFields.updatedAt) : Date.now()
+        };
+    }
+
+    function restoreFileVersion(fileNode, targetBlobId, options = {}) {
+        if (!fileNode || fileNode.type !== 'file') {
+            throw new VaultError('Chỉ hỗ trợ khôi phục phiên bản cho node tệp.', 'BAD_NODE_TYPE');
+        }
+        const existingVersions = Array.isArray(fileNode.versions) ? fileNode.versions : [];
+        const target = existingVersions.find((v) => v && v.blobId === targetBlobId);
+        if (!target) {
+            throw new VaultError('Không tìm thấy phiên bản cần khôi phục.', 'VERSION_NOT_FOUND');
+        }
+
+        const maxVersions = Number.isInteger(options.maxVersions) && options.maxVersions > 0
+            ? Math.min(options.maxVersions, MAX_FILE_VERSIONS)
+            : MAX_FILE_VERSIONS;
+        const nowTs = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+        const curVer = Number.isInteger(fileNode.version) && fileNode.version >= 1 ? fileNode.version : 1;
+        const prevSavedAt = Number.isFinite(Number(fileNode.updatedAt))
+            ? Number(fileNode.updatedAt)
+            : (Number.isFinite(Number(fileNode.createdAt)) ? Number(fileNode.createdAt) : nowTs);
+
+        const currentSnapshot = buildFileSnapshot(fileNode, prevSavedAt);
+        const remaining = existingVersions.filter(
+            (v) => v && v.blobId !== targetBlobId && v.blobId !== fileNode.blobId
+        );
+        const nextVersions = [currentSnapshot].concat(remaining).slice(0, maxVersions);
+
+        return {
+            ...fileNode,
+            mime: target.mime || fileNode.mime,
+            size: Number(target.size),
+            blobId: String(target.blobId),
+            fileKey: String(target.fileKey),
+            noncePrefix: String(target.noncePrefix),
+            chunkSize: Number(target.chunkSize || DEFAULT_CHUNK_BYTES),
+            totalChunks: Number(target.totalChunks),
+            version: curVer + 1,
+            versions: nextVersions,
+            updatedAt: nowTs
+        };
+    }
+
+    function deleteFileVersion(fileNode, targetBlobId) {
+        if (!fileNode || fileNode.type !== 'file') {
+            throw new VaultError('Chỉ hỗ trợ xoá phiên bản cho node tệp.', 'BAD_NODE_TYPE');
+        }
+        const existingVersions = Array.isArray(fileNode.versions) ? fileNode.versions : [];
+        const idx = existingVersions.findIndex((v) => v && v.blobId === targetBlobId);
+        if (idx < 0) {
+            throw new VaultError('Không tìm thấy phiên bản cần xoá.', 'VERSION_NOT_FOUND');
+        }
+        const nextVersions = existingVersions.filter((v) => v && v.blobId !== targetBlobId);
+        const nextNode = { ...fileNode };
+        if (nextVersions.length > 0) {
+            nextNode.versions = nextVersions;
+        } else {
+            delete nextNode.versions;
+        }
+        return nextNode;
+    }
+
     return {
         VERSION_CHUNK_PART,
         VERSION_DRIVE,
@@ -1016,6 +1238,8 @@
         MIN_CONTAINER_BYTES,
         MIN_CHUNK_PART_BYTES,
         DEFAULT_CHUNK_BYTES,
+        MAX_FILE_VERSIONS,
+        MAX_RECENT_ACCESS,
         VaultError,
         randomKey,
         randomNodeId,
@@ -1023,6 +1247,9 @@
         collectSubtreeIds,
         buildFolderShareSubtree,
         validateDriveNodes,
+        pushFileVersionSnapshot,
+        restoreFileVersion,
+        deleteFileVersion,
         deriveKeys,
         deriveShareKeys,
         createFileCipher,

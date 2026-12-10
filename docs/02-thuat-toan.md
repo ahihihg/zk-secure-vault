@@ -1,6 +1,6 @@
 # 02 — Thuật toán Mật mã & Cây Thư mục
 
-Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256 đến 3 định dạng gói nhị phân chuẩn của hệ thống (`0x04`, `0x05` và `0x06`).
+Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã và thuật toán xử lý của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256, 3 định dạng gói nhị phân (`0x04`, `0x05`, `0x06`) đến thuật toán So sánh khác biệt LCS/Myers Diff, Tìm kiếm mờ Damerau–Levenshtein và Xếp hạng Mở gần đây (Frecency).
 
 ## 1. Dẫn xuất khoá từ Master Key `K` (HKDF-SHA256)
 
@@ -96,17 +96,39 @@ Bản đồ toàn bộ cây thư mục của kho được lưu trong một JSON 
       "noncePrefix": "Yt8_1kLp9mA",
       "chunkSize": 4194304,
       "totalChunks": 1,
+      "version": 2,
+      "versions": [
+        {
+          "version": 1,
+          "name": "ke-hoach.txt",
+          "mime": "text/plain; charset=utf-8",
+          "size": 96,
+          "blobId": "1a2b3c4d5e6f708192a3b4c5d6e7f809",
+          "fileKey": "…",
+          "noncePrefix": "…",
+          "chunkSize": 4194304,
+          "totalChunks": 1,
+          "savedAt": 1763512900000
+        }
+      ],
       "createdAt": 1763513020000,
       "updatedAt": 1763513020000
     }
+  ],
+  "recentAccess": [
+    { "nodeId": "n_55df1099aa33cc44", "lastOpenedAt": 1763513050000, "openCount": 3 }
   ]
 }
 ```
 
-### Các thuật toán kiểm chứng cây thư mục
+### Các thuật toán kiểm chứng cây thư mục & vòng đời phiên bản
 1. **`sanitizeNodeName()`:** Đảm bảo tên dài `1..255` ký tự, cấm `/`, `\`, `\0`, `.`, `..`.
-2. **`validateDriveNodes()`:** Kiểm tra không trùng `id`, mọi `parentId` trỏ về `"root"` hoặc một `folder` hợp lệ, và chạy **Cycle Detection** chặn vòng lặp cha-con (`A → B → A`).
+2. **`validateDriveNodes()`:** Kiểm tra không trùng `id`, mọi `parentId` trỏ về `"root"` hoặc một `folder` hợp lệ, chạy **Cycle Detection** chặn vòng lặp cha-con (`A → B → A`), đồng thời kiểm tra mảng `versions[]` (tối đa `MAX_FILE_VERSIONS = 10` bản cũ/tệp) và gom toàn bộ `blobId` của cả bản hiện tại lẫn các bản cũ vào `blobIds`.
 3. **`collectSubtreeIds()`:** Duyệt DFS gom toàn bộ con/cháu của một thư mục phục vụ xoá đệ quy cả nhánh và lọc thư mục đích hợp lệ khi di chuyển.
+4. **Vòng đời phiên bản (`pushFileVersionSnapshot`, `restoreFileVersion`, `deleteFileVersion`):**
+   - Mỗi lần sửa tệp hoặc tải lên phiên bản mới, bản hiện tại được đóng gói thành snapshot đưa lên đầu `versions[]` (cắt tối đa 10 bản gần nhất).
+   - `restoreFileVersion()` khôi phục **không phá huỷ**: đẩy bản hiện tại vào `versions[]`, đưa bản được chọn lên làm bản hiện tại với số phiên bản tăng tiếp và gỡ khỏi `versions[]` để không bao giờ trùng `blobId`.
+5. **`validateRecentAccess()`:** Kiểm chứng mảng `recentAccess[]`, tự động loại bỏ `nodeId` của tệp đã xoá, gộp trùng và giữ tối đa `MAX_RECENT_ACCESS = 20` mục mới nhất.
 
 ---
 
@@ -129,5 +151,45 @@ Gói `shares/<shareId>.zks` trên S3 có định dạng:
 - **Tách miền tuyệt đối (Domain Separation):** Dùng chuỗi `info` riêng (`"zkv1/share/enc"`, `"zkv1/share/auth"`, `"zkv1/share/id"`) và `AAD = [0x06]` nên `shareKey` không bao giờ dùng được cho `/api/secret` và không giải mã được `<id>.zkv` hay bất kỳ tệp nào nằm ngoài phạm vi chia sẻ.
 - **Không mã hoá lại dữ liệu gốc:**
   - Với `kind: "file"`: gói `0x06` chứa `(blobId, fileKey, noncePrefix, name, mime, size, chunkSize, totalChunks)` của đúng 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
-  - Với `kind: "folder"`: hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"`), gói thành JSON `nodes[]` bên trong `0x06`; người nhận tải từng khối bằng `GET /api/share/chunk?blobId=<32hex>&index=<n>` (server đối chiếu bảng `share_blobs`).
+  - Với `kind: "folder"`: hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"`, đồng thời loại bỏ hoàn toàn `version` và `versions[]` để người nhận chỉ thấy bản hiện tại), gói thành JSON `nodes[]` bên trong `0x06`; người nhận tải từng khối bằng `GET /api/share/chunk?blobId=<32hex>&index=<n>` (server đối chiếu bảng `share_blobs`).
 - **Tự động đồng bộ thư mục chia sẻ (Live Sync):** `<id>.zkv` (`0x05`) lưu kèm mảng `folderShares: [{ shareId, folderId, shareKey }]` được mã hoá kín. Khi chủ kho tải thêm tệp, sửa `.txt`, đổi tên hay xoá mục bên trong thư mục đang chia sẻ, trình duyệt tự động mã hoá lại gói `0x06` mới bằng `shareKey` đó và gọi `PUT /api/share` để giữ nguyên URL `#s=...` cũ.
+
+---
+
+## 5. Thuật toán So sánh văn bản LCS DP + Myers & Inline Token Diff (`src/diff.js`)
+
+Khi người dùng mở **Lịch sử phiên bản** của tệp văn bản, trình duyệt giải mã hai phiên bản tại máy và chạy `ZKDiff.diffLines(oldText, newText)`:
+
+1. **Cắt tiền tố / hậu tố giống nhau trong $O(\min(N, M))$:** Loại bỏ nhanh các dòng đầu/cuối không đổi trước khi đưa phần lõi `(midA, midB)` vào quy hoạch động.
+2. **Hai chế độ tìm đường đi chỉnh sửa ngắn nhất:**
+   - **LCS Dynamic Programming (`computeLcsOpsDP`):** Khi $|midA| \times |midB| \le 2.500.000$ ô, dùng mảng phẳng `Int32Array` tính chính xác bảng LCS theo độ phức tạp thời gian $O(|midA| \cdot |midB|)$.
+   - **Myers Shortest Edit Script (`computeMyersOps`):** Khi vượt ngưỡng, tự động chuyển sang thuật toán Myers với độ phức tạp $O((|midA| + |midB|) \cdot D)$ ($D$ là khoảng cách chỉnh sửa tối thiểu, giới hạn `MAX_MYERS_D = 2000`).
+3. **Inline Token Diff (`diffLineTokens`) & Side-by-Side:**
+   - Gom các khối `del` và `add` kề nhau thành từng cặp `replace`, tách token Unicode tiếng Việt (`tokenizeLine`), chạy LCS trên token để tô nổi bật đúng từ bị thêm/xoá bên trong dòng.
+   - Tính tỷ lệ tương đồng theo hệ số Dice–LCS:
+     $$\text{similarity} = \frac{2 \times \text{unchanged}}{\text{oldTotal} + \text{newTotal}}$$
+
+---
+
+## 6. Thuật toán Tìm kiếm mờ tiếng Việt & Damerau–Levenshtein (`src/search.js`)
+
+Mọi thao tác tìm kiếm đều chạy 100% trong RAM trình duyệt thông qua `ZKSearch.searchDriveNodes()`:
+
+1. **Chuẩn hoá Unicode NFD & ánh xạ vị trí gốc (`normalizeVietnamese`, `buildNormalizedIndexMap`):** Chuyển `đ/Đ → d`, loại bỏ dấu thanh tiếng Việt và lưu bảng ánh xạ `[start, end]` về chuỗi gốc để tô `<mark class="search-hit">` đúng trên tên có dấu.
+2. **Chấm điểm đa tầng theo từng từ khoá (AND logic):**
+   - Khớp chính xác (`100`) → Khớp tiền tố (`88`) → Khớp chuỗi con (`74–80`).
+   - **Optimal String Alignment / Damerau–Levenshtein (`damerauLevenshtein`):** Hỗ trợ chèn, xoá, thay thế và hoán vị 2 ký tự kề nhau (ngưỡng khoảng cách `1` với từ 4–6 ký tự, `2` với từ ≥ 7 ký tự, ví dụ `"kehocah"` vẫn khớp `"ke-hoach.txt"`).
+   - **Subsequence Fuzzy (`matchSubsequence`):** Khớp chuỗi con không liên tiếp kiểu `Ctrl+P`, thưởng điểm cho đầu từ và chuỗi liên tiếp.
+   - **Khớp đường dẫn / MIME:** Kết hợp tìm theo thư mục cha và bộ lọc loại (`folder`, `text`, `image`, `pdf`, `other`).
+
+---
+
+## 7. Thuật toán Đề xuất Mở gần đây — Exponential Time-Decay Frecency (`src/search.js`)
+
+`ZKSearch.rankRecentlyOpened()` xếp hạng các tệp nên đề xuất ở khu vực **Mở gần đây** bằng điểm **Frecency**:
+
+$$\text{openScore} = \left(70 + 25 \cdot \log_2(1 + \text{openCount})\right) \cdot e^{-\frac{\ln(2) \cdot \Delta t_{\text{open}}}{6\text{ giờ}}}$$
+
+$$\text{editScore} = 30 \cdot e^{-\frac{\ln(2) \cdot \Delta t_{\text{edit}}}{7\text{ ngày}}}, \quad \text{score} = \text{openScore} + \text{editScore}$$
+
+- Danh sách `recentAccess[]` (tối đa `20` mục) được lưu mã hoá kín ngay trong gói Drive Manifest `0x05` (`<id>.zkv`): gắn ké (Piggyback) khi lưu kho, và đồng bộ ngầm sau 10 giây hoặc ngay khi bấm **Đóng kho** khi người dùng chỉ đọc/mở tệp.

@@ -679,7 +679,7 @@ test('bảo mật file tĩnh, CSP chặt và phục vụ thư viện dùng chung
         assert.match(csp, /script-src 'self'/);
         assert.equal(home.headers.get('x-content-type-options'), 'nosniff');
 
-        for (const p of ['/crypto.js', '/keycode.js', '/zip.js', '/app.js', '/style.css']) {
+        for (const p of ['/crypto.js', '/keycode.js', '/zip.js', '/diff.js', '/search.js', '/app.js', '/style.css']) {
             assert.equal((await fetch(s.base + p)).status, 200);
         }
     } finally {
@@ -1076,6 +1076,128 @@ test('Chia sẻ thư mục Read-Only (0x06) + Đồng bộ trực tiếp (PUT /a
             200
         );
         assert.equal((await fetch(`${s.base}/api/share`, { headers: auth(derivedShare.authKeyB64) })).status, 404);
+    } finally {
+        await s.close();
+    }
+});
+
+test('Lịch sử phiên bản tệp: giữ sống khối phiên bản cũ, khôi phục không mất lịch sử & GC dọn đúng bản bị xoá', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+
+        const plainV1 = new TextEncoder().encode('Nội dung bản v1');
+        const plainV2 = new TextEncoder().encode('Nội dung bản v2 đã sửa');
+        const plainV3 = new TextEncoder().encode('Nội dung bản v3 mới nhất');
+
+        const sp1 = await zk.splitAndEncryptBytes(plainV1, { chunkSize: 1024 });
+        const sp2 = await zk.splitAndEncryptBytes(plainV2, { chunkSize: 1024 });
+        const sp3 = await zk.splitAndEncryptBytes(plainV3, { chunkSize: 1024 });
+
+        // Upload khối v1 và khởi tạo kho
+        assert.equal((await fetch(`${s.base}/api/secret/chunk?blobId=${sp1.cipher.blobId}&index=0`, {
+            method: 'PUT',
+            headers: auth(owner.authKeyB64),
+            body: sp1.parts[0]
+        })).status, 201);
+
+        let node = {
+            id: 'n_hist',
+            type: 'file',
+            parentId: 'root',
+            name: 'ke-hoach.txt',
+            mime: 'text/plain',
+            size: sp1.size,
+            blobId: sp1.cipher.blobId,
+            fileKey: sp1.cipher.fileKey,
+            noncePrefix: sp1.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: 1,
+            createdAt: 1000,
+            updatedAt: 1000
+        };
+
+        const d1 = await zk.encryptDriveManifest({ nodes: [node] }, rootKey);
+        assert.equal((await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(d1.authKeyB64, { 'X-ZKV-Blob-Ids': d1.blobIds.join(',') }),
+            body: d1.container
+        })).status, 201);
+
+        // Upload khối v2 và v3 rồi cập nhật lên v2 -> v3
+        for (const sp of [sp2, sp3]) {
+            const putChunk = await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64),
+                body: sp.parts[0]
+            });
+            assert.equal(putChunk.status, 201);
+        }
+
+        // Cập nhật lên v2 rồi v3
+        node = zk.pushFileVersionSnapshot(node, {
+            mime: 'text/plain', size: sp2.size, blobId: sp2.cipher.blobId,
+            fileKey: sp2.cipher.fileKey, noncePrefix: sp2.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1, updatedAt: 2000
+        });
+        node = zk.pushFileVersionSnapshot(node, {
+            mime: 'text/plain', size: sp3.size, blobId: sp3.cipher.blobId,
+            fileKey: sp3.cipher.fileKey, noncePrefix: sp3.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1, updatedAt: 3000
+        });
+        const d3 = await zk.encryptDriveManifest({ nodes: [node] }, rootKey);
+        assert.equal(d3.blobIds.length, 3);
+        assert.equal((await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(d3.authKeyB64, {
+                'X-ZKV-Blob-Ids': d3.blobIds.join(','),
+                'X-ZKV-If-Version': '1'
+            }),
+            body: d3.container
+        })).status, 200);
+
+        // Khôi phục v1 -> thành v4, cả 3 blob vẫn còn trên S3 và đọc giải mã được
+        node = zk.restoreFileVersion(node, sp1.cipher.blobId, { now: 4000 });
+        const d4 = await zk.encryptDriveManifest({ nodes: [node] }, rootKey);
+        assert.equal((await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(d4.authKeyB64, {
+                'X-ZKV-Blob-Ids': d4.blobIds.join(','),
+                'X-ZKV-If-Version': '2'
+            }),
+            body: d4.container
+        })).status, 200);
+
+        for (const sp of [sp1, sp2, sp3]) {
+            assert.equal(s.s3.objects.has(`${owner.id}/${sp.cipher.blobId}/0.part`), true);
+        }
+
+        // Xoá v2 khỏi lịch sử -> server chỉ xoá khối của v2, giữ nguyên v1 (active) và v3
+        node = zk.deleteFileVersion(node, sp2.cipher.blobId);
+        const d5 = await zk.encryptDriveManifest({ nodes: [node] }, rootKey);
+        assert.equal(d5.blobIds.length, 2);
+        assert.equal((await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(d5.authKeyB64, {
+                'X-ZKV-Blob-Ids': d5.blobIds.join(','),
+                'X-ZKV-If-Version': '3'
+            }),
+            body: d5.container
+        })).status, 200);
+
+        assert.equal(s.s3.objects.has(`${owner.id}/${sp2.cipher.blobId}/0.part`), false);
+        assert.equal(s.s3.objects.has(`${owner.id}/${sp1.cipher.blobId}/0.part`), true);
+        assert.equal(s.s3.objects.has(`${owner.id}/${sp3.cipher.blobId}/0.part`), true);
+
+        const chunkV1Res = await fetch(`${s.base}/api/secret/chunk?blobId=${sp1.cipher.blobId}&index=0`, {
+            headers: auth(owner.authKeyB64)
+        });
+        assert.equal(chunkV1Res.status, 200);
+        assert.deepEqual(
+            await zk.decryptAndJoinChunks([new Uint8Array(await chunkV1Res.arrayBuffer())], node),
+            plainV1
+        );
     } finally {
         await s.close();
     }
