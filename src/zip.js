@@ -163,6 +163,100 @@
         return entries;
     }
 
+    function collectSelectedEntries(nodes, selectedIds) {
+        const list = Array.isArray(nodes) ? nodes : [];
+        const selectedSet = new Set(selectedIds || []);
+        if (selectedSet.size === 0) return [];
+
+        const byId = new Map();
+        const byParent = new Map();
+        for (const n of list) {
+            if (!n || (n.type !== 'folder' && n.type !== 'file')) continue;
+            byId.set(n.id, n);
+            const p = n.parentId || DRIVE_ROOT_ID;
+            if (!byParent.has(p)) byParent.set(p, []);
+            byParent.get(p).push(n);
+        }
+
+        const topItems = [];
+        for (const id of selectedSet) {
+            const node = byId.get(id);
+            if (!node) continue;
+            let cursor = node.parentId || DRIVE_ROOT_ID;
+            let hasSelectedAncestor = false;
+            const guard = new Set([node.id]);
+            while (cursor && cursor !== DRIVE_ROOT_ID && !guard.has(cursor)) {
+                if (selectedSet.has(cursor)) {
+                    hasSelectedAncestor = true;
+                    break;
+                }
+                guard.add(cursor);
+                const parentNode = byId.get(cursor);
+                cursor = parentNode ? (parentNode.parentId || DRIVE_ROOT_ID) : DRIVE_ROOT_ID;
+            }
+            if (!hasSelectedAncestor) topItems.push(node);
+        }
+
+        topItems.sort((a, b) => {
+            if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
+            return String(a.name || '').localeCompare(String(b.name || ''), 'vi', { sensitivity: 'base' });
+        });
+
+        const usedNames = new Set();
+        function reserveTopName(rawName, isFolder) {
+            const clean = normalizeZipPath(rawName, false);
+            if (!usedNames.has(clean.toLowerCase())) {
+                usedNames.add(clean.toLowerCase());
+                return clean;
+            }
+            const dot = isFolder ? -1 : clean.lastIndexOf('.');
+            const base = dot > 0 ? clean.slice(0, dot) : clean;
+            const ext = dot > 0 ? clean.slice(dot) : '';
+            let n = 1;
+            while (n < 5000) {
+                const candidate = base + ' (' + n + ')' + ext;
+                if (!usedNames.has(candidate.toLowerCase())) {
+                    usedNames.add(candidate.toLowerCase());
+                    return candidate;
+                }
+                n++;
+            }
+            return clean + '-' + usedNames.size;
+        }
+
+        const entries = [];
+        for (const item of topItems) {
+            if (item.type === 'file') {
+                const unique = reserveTopName(item.name, false);
+                entries.push({
+                    type: 'file',
+                    path: normalizeZipPath(unique, false),
+                    node: item
+                });
+            } else {
+                const uniqueFolder = reserveTopName(item.name, true);
+                const subEntries = collectFolderEntries(list, item.id);
+                if (subEntries.length === 0) {
+                    entries.push({
+                        type: 'dir',
+                        path: normalizeZipPath(uniqueFolder, true),
+                        updatedAt: Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : Date.now()
+                    });
+                } else {
+                    const prefix = normalizeZipPath(uniqueFolder, true);
+                    for (const sub of subEntries) {
+                        entries.push({
+                            ...sub,
+                            path: prefix + sub.path
+                        });
+                    }
+                }
+            }
+        }
+
+        return entries;
+    }
+
     function buildLocalFileHeader(nameBytes, flags, versionNeeded, dosTime, dosDate) {
         const buf = new Uint8Array(30 + nameBytes.length);
         const dv = new DataView(buf.buffer);
@@ -422,6 +516,7 @@
         toDosDateTime,
         normalizeZipPath,
         collectFolderEntries,
+        collectSelectedEntries,
         createStreamingZipWriter
     };
 });

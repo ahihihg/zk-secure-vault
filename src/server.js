@@ -54,7 +54,8 @@ const DEFAULTS = {
     rateMaxPost: 30,
     rateMaxGet: 120,
     rateMaxChunkPut: 1200,
-    rateMaxChunkGet: 2400
+    rateMaxChunkGet: 2400,
+    trustProxy: process.env.TRUST_PROXY === '1'
 };
 
 const SECURITY_HEADERS = {
@@ -89,9 +90,17 @@ const MIN_CONTAINER_BYTES = 1 + 12 + 16; // version (0x05/0x06) + IV (12B) + GCM
 const MIN_CHUNK_PART_BYTES = 1 + 16;     // version (0x04) + GCM tag (16B)
 const MAX_SHARE_MANIFEST_BYTES = 2 * 1024 * 1024;
 const MAX_SHARES_PER_VAULT = 200;
+const MAX_DROP_INFO_BYTES = 64 * 1024;
+const MAX_DROP_ENVELOPE_BYTES = 64 * 1024;
+const MAX_DROPS_PER_VAULT = 100;
+const DEFAULT_DROP_MAX_ITEMS = 100;
+const MAX_DROP_MAX_ITEMS = 500;
 const VERSION_CHUNK_PART = 0x04;
 const VERSION_DRIVE = 0x05;
 const VERSION_SHARE = 0x06;
+const VERSION_DROP_ENVELOPE = 0x07;
+const VERSION_DROP_INFO = 0x08;
+const MIN_DROP_ENVELOPE_BYTES = 1 + 65 + 12 + 16; // 0x07 + ephPub(65B) + IV(12B) + tag(16B)
 const BLOB_ID_RE = /^[0-9a-f]{32}$/;
 const ALLOWED_SHARE_MODES = new Set(['ro']);
 const ALLOWED_SHARE_KINDS = new Set(['file', 'folder']);
@@ -143,6 +152,7 @@ function createServer(options = {}) {
             size        INTEGER NOT NULL,
             created_at  INTEGER NOT NULL,
             expires_at  INTEGER NOT NULL,
+            committed   INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (secret_id, blob_id, chunk_index)
         );
         CREATE INDEX IF NOT EXISTS idx_secret_chunks_expires ON secret_chunks(expires_at);
@@ -167,11 +177,50 @@ function createServer(options = {}) {
             PRIMARY KEY (share_id, blob_id)
         );
         CREATE INDEX IF NOT EXISTS idx_share_blobs_blob ON share_blobs(blob_id);
+
+        CREATE TABLE IF NOT EXISTS drops (
+            drop_id        TEXT PRIMARY KEY,
+            secret_id      TEXT NOT NULL,
+            max_items      INTEGER NOT NULL DEFAULT 100,
+            max_file_bytes INTEGER NOT NULL DEFAULT 0,
+            created_at     INTEGER NOT NULL,
+            expires_at     INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_drops_secret ON drops(secret_id);
+        CREATE INDEX IF NOT EXISTS idx_drops_expires ON drops(expires_at);
+
+        CREATE TABLE IF NOT EXISTS drop_items (
+            item_id     TEXT PRIMARY KEY,
+            drop_id     TEXT NOT NULL,
+            secret_id   TEXT NOT NULL,
+            blob_id     TEXT NOT NULL,
+            size_bytes  INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL,
+            created_at  INTEGER NOT NULL,
+            expires_at  INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_drop_items_secret ON drop_items(secret_id);
+        CREATE INDEX IF NOT EXISTS idx_drop_items_drop ON drop_items(drop_id);
+        CREATE INDEX IF NOT EXISTS idx_drop_items_expires ON drop_items(expires_at);
+
+        CREATE TABLE IF NOT EXISTS drop_blobs (
+            blob_id    TEXT PRIMARY KEY,
+            drop_id    TEXT NOT NULL,
+            secret_id  TEXT NOT NULL,
+            item_id    TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_drop_blobs_secret ON drop_blobs(secret_id);
+        CREATE INDEX IF NOT EXISTS idx_drop_blobs_drop ON drop_blobs(drop_id);
     `);
 
     const shareCols = db.prepare('PRAGMA table_info(shares)').all();
     if (!shareCols.some((c) => c.name === 'kind')) {
         db.exec("ALTER TABLE shares ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'");
+    }
+    const chunkCols = db.prepare('PRAGMA table_info(secret_chunks)').all();
+    if (!chunkCols.some((c) => c.name === 'committed')) {
+        db.exec('ALTER TABLE secret_chunks ADD COLUMN committed INTEGER NOT NULL DEFAULT 1');
     }
     db.exec(`
         INSERT OR IGNORE INTO share_blobs (share_id, blob_id)
@@ -242,10 +291,10 @@ function createServer(options = {}) {
         FROM secret_chunks WHERE secret_id = ? AND blob_id = ? AND (expires_at = 0 OR expires_at > ?)
     `);
     const qRefreshBlobExpiry = db.prepare(
-        'UPDATE secret_chunks SET expires_at = ? WHERE secret_id = ? AND blob_id = ?'
+        'UPDATE secret_chunks SET expires_at = ?, committed = 1 WHERE secret_id = ? AND blob_id = ?'
     );
     const qUpdateAllChunksExpiry = db.prepare(
-        'UPDATE secret_chunks SET expires_at = ? WHERE secret_id = ?'
+        'UPDATE secret_chunks SET expires_at = ? WHERE secret_id = ? AND committed = 1'
     );
     const qAllChunksOfSecret = db.prepare(
         'SELECT blob_id, chunk_index FROM secret_chunks WHERE secret_id = ?'
@@ -288,12 +337,127 @@ function createServer(options = {}) {
     const qListShareBlobs = db.prepare('SELECT blob_id FROM share_blobs WHERE share_id = ? ORDER BY blob_id ASC');
     const qHasShareBlob = db.prepare('SELECT 1 AS ok FROM share_blobs WHERE share_id = ? AND blob_id = ?');
 
+    const qHasAnyChunkForBlob = db.prepare(
+        'SELECT 1 AS ok FROM secret_chunks WHERE secret_id = ? AND blob_id = ? LIMIT 1'
+    );
+    const qGetDrop = db.prepare(
+        'SELECT drop_id, secret_id, max_items, max_file_bytes, created_at, expires_at FROM drops WHERE drop_id = ?'
+    );
+    const qInsertDrop = db.prepare(`
+        INSERT INTO drops (drop_id, secret_id, max_items, max_file_bytes, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const qListDropsBySecret = db.prepare(
+        'SELECT drop_id, secret_id, max_items, max_file_bytes, created_at, expires_at FROM drops WHERE secret_id = ? ORDER BY created_at DESC'
+    );
+    const qCountDropsBySecret = db.prepare('SELECT COUNT(*) AS cnt FROM drops WHERE secret_id = ?');
+    const qDelDrop = db.prepare('DELETE FROM drops WHERE drop_id = ?');
+    const qDelAllDropsOfSecret = db.prepare('DELETE FROM drops WHERE secret_id = ?');
+    const qExpiredDrops = db.prepare(
+        'SELECT drop_id, secret_id FROM drops WHERE expires_at > 0 AND expires_at <= ?'
+    );
+
+    const qCountDropItemsByDrop = db.prepare('SELECT COUNT(*) AS cnt FROM drop_items WHERE drop_id = ?');
+    const qInsertDropItem = db.prepare(`
+        INSERT INTO drop_items (item_id, drop_id, secret_id, blob_id, size_bytes, chunk_count, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const qGetDropItem = db.prepare(
+        'SELECT item_id, drop_id, secret_id, blob_id, size_bytes, chunk_count, created_at, expires_at FROM drop_items WHERE item_id = ?'
+    );
+    const qListDropItemsByDrop = db.prepare(
+        'SELECT item_id, drop_id, secret_id, blob_id, size_bytes, chunk_count, created_at, expires_at FROM drop_items WHERE drop_id = ? ORDER BY created_at ASC'
+    );
+    const qListDropItemsBySecret = db.prepare(
+        'SELECT item_id, drop_id, secret_id, blob_id, size_bytes, chunk_count, created_at, expires_at FROM drop_items WHERE secret_id = ? ORDER BY created_at ASC'
+    );
+    const qDelDropItem = db.prepare('DELETE FROM drop_items WHERE item_id = ?');
+    const qDelDropItemsByDrop = db.prepare('DELETE FROM drop_items WHERE drop_id = ?');
+    const qDelDropItemsBySecret = db.prepare('DELETE FROM drop_items WHERE secret_id = ?');
+
+    const qGetDropBlob = db.prepare(
+        'SELECT blob_id, drop_id, secret_id, item_id, created_at FROM drop_blobs WHERE blob_id = ?'
+    );
+    const qInsertDropBlob = db.prepare(
+        "INSERT INTO drop_blobs (blob_id, drop_id, secret_id, item_id, created_at) VALUES (?, ?, ?, '', ?)"
+    );
+    const qMarkDropBlobSubmitted = db.prepare(
+        'UPDATE drop_blobs SET item_id = ? WHERE blob_id = ? AND drop_id = ?'
+    );
+    const qListDropBlobsByDrop = db.prepare('SELECT blob_id FROM drop_blobs WHERE drop_id = ?');
+    const qListDropBlobsBySecret = db.prepare('SELECT blob_id FROM drop_blobs WHERE secret_id = ?');
+    const qDelDropBlobById = db.prepare('DELETE FROM drop_blobs WHERE blob_id = ?');
+    const qDelDropBlobsByDrop = db.prepare('DELETE FROM drop_blobs WHERE drop_id = ?');
+    const qDelDropBlobsBySecret = db.prepare('DELETE FROM drop_blobs WHERE secret_id = ?');
+    const qStaleDropBlobs = db.prepare(
+        "SELECT blob_id, secret_id FROM drop_blobs WHERE item_id = '' AND created_at <= ?"
+    );
+
     const chunkObjectKey = (secretId, blobId, index) => `${secretId}/${blobId}/${index}.part`;
     const shareObjectKey = (shareId) => `shares/${shareId}.zks`;
+    const dropInfoObjectKey = (dropId) => `drops/${dropId}.zkd`;
+    const dropItemObjectKey = (dropId, itemId) => `drops/${dropId}/items/${itemId}.zke`;
 
     function deleteShareRecords(shareId) {
         qDelShareBlobs.run(shareId);
         qDelShare.run(shareId);
+    }
+
+    async function purgeChunksForBlob(secretId, blobId) {
+        const rows = qAllChunksOfSecret.all(secretId).filter((r) => r.blob_id === blobId);
+        for (const r of rows) {
+            qDelSingleChunk.run(secretId, r.blob_id, r.chunk_index);
+        }
+        if (rows.length > 0) {
+            await Promise.allSettled(
+                rows.map((r) => s3.deleteObject(chunkObjectKey(secretId, r.blob_id, r.chunk_index)))
+            );
+        }
+    }
+
+    async function purgeSingleDrop(dropRow) {
+        const dropId = dropRow.drop_id;
+        const secretId = dropRow.secret_id;
+        const itemRows = qListDropItemsByDrop.all(dropId);
+        const blobRows = qListDropBlobsByDrop.all(dropId);
+
+        qDelDropItemsByDrop.run(dropId);
+        qDelDropBlobsByDrop.run(dropId);
+        qDelDrop.run(dropId);
+
+        const deletes = [s3.deleteObject(dropInfoObjectKey(dropId))];
+        for (const it of itemRows) {
+            deletes.push(s3.deleteObject(dropItemObjectKey(dropId, it.item_id)));
+        }
+        await Promise.allSettled(deletes);
+
+        for (const b of blobRows) {
+            await purgeChunksForBlob(secretId, b.blob_id);
+        }
+    }
+
+    async function purgeAllDropsForSecret(secretId) {
+        const dropRows = qListDropsBySecret.all(secretId);
+        const itemRows = qListDropItemsBySecret.all(secretId);
+        if (dropRows.length === 0 && itemRows.length === 0) {
+            qDelDropBlobsBySecret.run(secretId);
+            return;
+        }
+
+        qDelDropItemsBySecret.run(secretId);
+        qDelDropBlobsBySecret.run(secretId);
+        qDelAllDropsOfSecret.run(secretId);
+
+        const deletes = [];
+        for (const d of dropRows) {
+            deletes.push(s3.deleteObject(dropInfoObjectKey(d.drop_id)));
+        }
+        for (const it of itemRows) {
+            deletes.push(s3.deleteObject(dropItemObjectKey(it.drop_id, it.item_id)));
+        }
+        if (deletes.length > 0) {
+            await Promise.allSettled(deletes);
+        }
     }
 
     async function purgeAllChunksForSecret(secretId) {
@@ -345,7 +509,12 @@ function createServer(options = {}) {
      */
     async function syncAndPurgeVaultBlobs(secretId, keepBlobIds, expiresAt) {
         const keepSet = new Set(keepBlobIds);
-        if (keepSet.size === 0) {
+        const protectedSet = new Set(keepBlobIds);
+        for (const row of qListDropBlobsBySecret.all(secretId)) {
+            protectedSet.add(row.blob_id);
+        }
+
+        if (protectedSet.size === 0) {
             await purgeAllChunksForSecret(secretId);
             await purgeSharesForRemovedBlobs(secretId, keepSet);
             return;
@@ -358,7 +527,7 @@ function createServer(options = {}) {
         await purgeSharesForRemovedBlobs(secretId, keepSet);
 
         const allRows = qAllChunksOfSecret.all(secretId);
-        const toDelete = allRows.filter((r) => !keepSet.has(r.blob_id));
+        const toDelete = allRows.filter((r) => !protectedSet.has(r.blob_id));
         if (toDelete.length === 0) return;
 
         for (const r of toDelete) {
@@ -440,13 +609,33 @@ function createServer(options = {}) {
             .toString('hex');
     }
 
+    function dropIdFromAuthKey(token) {
+        const auth = Buffer.from(token, 'base64url');
+        if (auth.length !== 32) return null;
+        return crypto.createHash('sha256')
+            .update('zkv1/drop/id')
+            .update(auth)
+            .digest()
+            .subarray(0, 16)
+            .toString('hex');
+    }
+
     function tokenFrom(req) {
         const header = req.headers.authorization || '';
         const m = /^Bearer\s+([A-Za-z0-9_-]{43})$/.exec(header);
         return m ? m[1] : null;
     }
 
-    const clientIp = (req) => (req.socket && req.socket.remoteAddress) || 'unknown';
+    function clientIp(req) {
+        if (cfg.trustProxy) {
+            const xff = req.headers['x-forwarded-for'];
+            if (typeof xff === 'string' && xff.trim()) {
+                const first = xff.split(',')[0].trim();
+                if (first) return first;
+            }
+        }
+        return (req.socket && req.socket.remoteAddress) || 'unknown';
+    }
 
     /* ---------------- rate limit theo IP ---------------- */
 
@@ -501,12 +690,54 @@ function createServer(options = {}) {
                     s3.deleteObject(shareObjectKey(sh.share_id)).catch(() => {});
                 }
             }
+            const dropRows = qListDropsBySecret.all(row.id);
+            const dropItemRows = qListDropItemsBySecret.all(row.id);
+            if (dropRows.length > 0 || dropItemRows.length > 0) {
+                qDelDropItemsBySecret.run(row.id);
+                qDelDropBlobsBySecret.run(row.id);
+                qDelAllDropsOfSecret.run(row.id);
+                for (const d of dropRows) {
+                    s3.deleteObject(dropInfoObjectKey(d.drop_id)).catch(() => {});
+                }
+                for (const it of dropItemRows) {
+                    s3.deleteObject(dropItemObjectKey(it.drop_id, it.item_id)).catch(() => {});
+                }
+            } else {
+                qDelDropBlobsBySecret.run(row.id);
+            }
         }
 
         const expiredShares = qExpiredShares.all(current);
         for (const sh of expiredShares) {
             deleteShareRecords(sh.share_id);
             s3.deleteObject(shareObjectKey(sh.share_id)).catch(() => {});
+        }
+
+        const expiredDrops = qExpiredDrops.all(current);
+        for (const dr of expiredDrops) {
+            const items = qListDropItemsByDrop.all(dr.drop_id);
+            const blobs = qListDropBlobsByDrop.all(dr.drop_id);
+            qDelDropItemsByDrop.run(dr.drop_id);
+            qDelDropBlobsByDrop.run(dr.drop_id);
+            qDelDrop.run(dr.drop_id);
+            s3.deleteObject(dropInfoObjectKey(dr.drop_id)).catch(() => {});
+            for (const it of items) {
+                s3.deleteObject(dropItemObjectKey(dr.drop_id, it.item_id)).catch(() => {});
+            }
+            const secretChunks = blobs.length > 0 ? qAllChunksOfSecret.all(dr.secret_id) : [];
+            const blobSet = new Set(blobs.map((b) => b.blob_id));
+            for (const ch of secretChunks) {
+                if (blobSet.has(ch.blob_id)) {
+                    qDelSingleChunk.run(dr.secret_id, ch.blob_id, ch.chunk_index);
+                    s3.deleteObject(chunkObjectKey(dr.secret_id, ch.blob_id, ch.chunk_index)).catch(() => {});
+                }
+            }
+        }
+
+        const staleThreshold = current - cfg.orphanChunkTtlSeconds * 1000;
+        const staleBlobs = qStaleDropBlobs.all(staleThreshold);
+        for (const sb of staleBlobs) {
+            qDelDropBlobById.run(sb.blob_id);
         }
 
         const orphanChunks = qExpiredChunks.all(current);
@@ -724,6 +955,7 @@ function createServer(options = {}) {
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             await purgeAllSharesForSecret(id);
+            await purgeAllDropsForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -770,6 +1002,7 @@ function createServer(options = {}) {
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             await purgeAllSharesForSecret(id);
+            await purgeAllDropsForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -847,6 +1080,7 @@ function createServer(options = {}) {
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             await purgeAllSharesForSecret(id);
+            await purgeAllDropsForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -903,12 +1137,14 @@ function createServer(options = {}) {
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             await purgeAllSharesForSecret(id);
+            await purgeAllDropsForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
         await s3.deleteObject(id + '.zkv');
         await purgeAllChunksForSecret(id);
         await purgeAllSharesForSecret(id);
+        await purgeAllDropsForSecret(id);
         qDelVaultMeta.run(id);
         qDel.run(id);
         return json(res, 200, { ok: true, id });
@@ -1021,6 +1257,7 @@ function createServer(options = {}) {
             await s3.deleteObject(id + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(id);
             await purgeAllSharesForSecret(id);
+            await purgeAllDropsForSecret(id);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -1149,6 +1386,7 @@ function createServer(options = {}) {
             await s3.deleteObject(secretId + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(secretId);
             await purgeAllSharesForSecret(secretId);
+            await purgeAllDropsForSecret(secretId);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -1247,6 +1485,7 @@ function createServer(options = {}) {
             await s3.deleteObject(secretId + '.zkv').catch(() => {});
             await purgeAllChunksForSecret(secretId);
             await purgeAllSharesForSecret(secretId);
+            await purgeAllDropsForSecret(secretId);
             return fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
         }
 
@@ -1391,6 +1630,27 @@ function createServer(options = {}) {
         return json(res, 200, { ok: true, shareId });
     }
 
+    async function handleDeleteAllShares(req, res) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const token = tokenFrom(req);
+        if (!token) return fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization.');
+        const secretId = idFromAuthKey(token);
+        if (!secretId) return fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
+
+        const current = now();
+        const secretRow = qGet.get(secretId);
+        if (!secretRow || isExpiredAt(secretRow.expires_at, current)) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này.');
+        }
+
+        const existing = qSharesOfSecret.all(secretId);
+        await purgeAllSharesForSecret(secretId);
+        return json(res, 200, { ok: true, revokedCount: existing.length });
+    }
+
     async function resolveActiveShareForRecipient(req, res) {
         const token = tokenFrom(req);
         if (!token) {
@@ -1528,7 +1788,470 @@ function createServer(options = {}) {
         return undefined;
     }
 
-    /* ---------------- file tĩnh ---------------- */
+    /* ---------------- API Hòm nhận tệp Zero-Knowledge (/api/drop*) ---------------- */
+
+    async function resolveActiveVaultForOwnerDrop(req, res) {
+        const token = tokenFrom(req);
+        if (!token) {
+            fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization.');
+            return null;
+        }
+        const secretId = idFromAuthKey(token);
+        if (!secretId) {
+            fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
+            return null;
+        }
+        const current = now();
+        const secretRow = qGet.get(secretId);
+        if (!secretRow) {
+            fail(res, 404, 'NOT_FOUND', 'Không tìm thấy kho lưu trữ với key này.');
+            return null;
+        }
+        if (isExpiredAt(secretRow.expires_at, current)) {
+            qDel.run(secretId);
+            qDelVaultMeta.run(secretId);
+            await s3.deleteObject(secretId + '.zkv').catch(() => {});
+            await purgeAllChunksForSecret(secretId);
+            await purgeAllSharesForSecret(secretId);
+            await purgeAllDropsForSecret(secretId);
+            fail(res, 404, 'EXPIRED', 'Kho lưu trữ đã hết hạn và bị xoá khỏi server.');
+            return null;
+        }
+        return { secretId, secretRow, current };
+    }
+
+    async function resolveActiveDropForUploader(req, res) {
+        const token = tokenFrom(req);
+        if (!token) {
+            fail(res, 401, 'UNAUTHORIZED', 'Thiếu hoặc sai header Authorization của hòm nhận tệp.');
+            return null;
+        }
+        const dropId = dropIdFromAuthKey(token);
+        if (!dropId) {
+            fail(res, 401, 'UNAUTHORIZED', 'dropAuthKey không hợp lệ.');
+            return null;
+        }
+
+        const current = now();
+        const dropRow = qGetDrop.get(dropId);
+        if (!dropRow) {
+            fail(res, 404, 'NOT_FOUND', 'Hòm nhận tệp không tồn tại hoặc đã bị thu hồi.');
+            return null;
+        }
+        if (isExpiredAt(dropRow.expires_at, current)) {
+            await purgeSingleDrop(dropRow);
+            fail(res, 404, 'EXPIRED', 'Hòm nhận tệp đã hết hạn.');
+            return null;
+        }
+
+        const secretRow = qGet.get(dropRow.secret_id);
+        if (!secretRow || isExpiredAt(secretRow.expires_at, current)) {
+            await purgeSingleDrop(dropRow);
+            fail(res, 404, 'EXPIRED', 'Kho chứa hòm nhận tệp không còn tồn tại hoặc đã hết hạn.');
+            return null;
+        }
+
+        let effectiveExpiresAt = 0;
+        if (dropRow.expires_at > 0 && secretRow.expires_at > 0) {
+            effectiveExpiresAt = Math.min(dropRow.expires_at, secretRow.expires_at);
+        } else {
+            effectiveExpiresAt = dropRow.expires_at || secretRow.expires_at || 0;
+        }
+
+        const effectiveMaxFileBytes = dropRow.max_file_bytes > 0
+            ? Math.min(dropRow.max_file_bytes, cfg.maxTotalBytes)
+            : cfg.maxTotalBytes;
+        const pendingCount = qCountDropItemsByDrop.get(dropId).cnt;
+
+        return {
+            dropRow,
+            secretRow,
+            effectiveExpiresAt,
+            effectiveMaxFileBytes,
+            pendingCount,
+            current
+        };
+    }
+
+    async function handleCreateDrop(req, res) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveVaultForOwnerDrop(req, res);
+        if (!resolved) return undefined;
+        const { secretId, current } = resolved;
+
+        const dropId = String(req.headers['x-zkv-drop-id'] || '').trim();
+        if (!BLOB_ID_RE.test(dropId)) {
+            return fail(res, 400, 'BAD_DROP_ID', 'Header X-ZKV-Drop-Id phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        let ttlSeconds = 0;
+        if (req.headers['x-zkv-ttl'] !== undefined) {
+            const parsedTtl = parseTtlSeconds(req.headers['x-zkv-ttl']);
+            if (!parsedTtl.ok) return fail(res, 400, parsedTtl.error, parsedTtl.message);
+            ttlSeconds = parsedTtl.ttlSeconds;
+        }
+
+        let maxItems = DEFAULT_DROP_MAX_ITEMS;
+        if (req.headers['x-zkv-drop-max-items'] !== undefined) {
+            const rawMaxItems = String(req.headers['x-zkv-drop-max-items']).trim();
+            if (!/^\d+$/.test(rawMaxItems)) {
+                return fail(res, 400, 'BAD_DROP_LIMIT', 'X-ZKV-Drop-Max-Items phải là số nguyên dương.');
+            }
+            maxItems = Number(rawMaxItems);
+            if (!Number.isSafeInteger(maxItems) || maxItems < 1 || maxItems > MAX_DROP_MAX_ITEMS) {
+                return fail(res, 400, 'BAD_DROP_LIMIT', 'X-ZKV-Drop-Max-Items phải nằm trong khoảng 1..' + MAX_DROP_MAX_ITEMS + '.');
+            }
+        }
+
+        let maxFileBytes = 0;
+        if (req.headers['x-zkv-drop-max-file-bytes'] !== undefined) {
+            const rawMaxBytes = String(req.headers['x-zkv-drop-max-file-bytes']).trim();
+            if (!/^\d+$/.test(rawMaxBytes)) {
+                return fail(res, 400, 'BAD_DROP_LIMIT', 'X-ZKV-Drop-Max-File-Bytes phải là số nguyên không âm.');
+            }
+            maxFileBytes = Number(rawMaxBytes);
+            if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 0 || maxFileBytes > cfg.maxTotalBytes) {
+                return fail(res, 400, 'BAD_DROP_LIMIT', 'X-ZKV-Drop-Max-File-Bytes vượt giới hạn tối đa của hệ thống.');
+            }
+        }
+
+        let body;
+        try {
+            body = await readBody(req, MAX_DROP_INFO_BYTES);
+        } catch (err) {
+            return sendPayloadTooLarge(req, res, err.message);
+        }
+
+        if (body.length < MIN_CONTAINER_BYTES || body[0] !== VERSION_DROP_INFO) {
+            return fail(res, 400, 'BAD_DROP_CONTAINER', 'Gói Drop Info không hợp lệ (cần byte đầu 0x08 và thẻ GCM).');
+        }
+
+        if (qGetDrop.get(dropId)) {
+            return fail(res, 409, 'DROP_EXISTS', 'Mã hòm nhận tệp này đã tồn tại.');
+        }
+
+        const activeCount = qCountDropsBySecret.get(secretId).cnt;
+        if (activeCount >= MAX_DROPS_PER_VAULT) {
+            return fail(res, 400, 'TOO_MANY_DROPS', 'Kho đã đạt giới hạn tối đa ' + MAX_DROPS_PER_VAULT + ' hòm nhận tệp.');
+        }
+
+        const expiresAt = computeExpiresAt(ttlSeconds, current);
+        await s3.putObject(dropInfoObjectKey(dropId), body);
+        qInsertDrop.run(dropId, secretId, maxItems, maxFileBytes, current, expiresAt);
+
+        return json(res, 201, {
+            ok: true,
+            dropId,
+            maxItems,
+            maxFileBytes,
+            createdAt: current,
+            expiresAt,
+            ttlSeconds
+        });
+    }
+
+    async function handleListDrops(req, res) {
+        if (limited(clientIp(req), 'get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveVaultForOwnerDrop(req, res);
+        if (!resolved) return undefined;
+        const { secretId, current } = resolved;
+
+        const rows = qListDropsBySecret.all(secretId);
+        const active = [];
+        for (const r of rows) {
+            if (isExpiredAt(r.expires_at, current)) {
+                await purgeSingleDrop(r);
+                continue;
+            }
+            const pendingCount = qCountDropItemsByDrop.get(r.drop_id).cnt;
+            active.push({
+                dropId: r.drop_id,
+                maxItems: r.max_items,
+                maxFileBytes: r.max_file_bytes,
+                pendingCount,
+                createdAt: r.created_at,
+                expiresAt: r.expires_at
+            });
+        }
+
+        return json(res, 200, { ok: true, drops: active });
+    }
+
+    async function handleDeleteDrop(req, res, urlObj) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveVaultForOwnerDrop(req, res);
+        if (!resolved) return undefined;
+        const { secretId } = resolved;
+
+        const dropId = (urlObj.searchParams.get('dropId') || '').trim();
+        if (!BLOB_ID_RE.test(dropId)) {
+            return fail(res, 400, 'BAD_DROP_ID', 'Tham số dropId phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        const dropRow = qGetDrop.get(dropId);
+        if (!dropRow || dropRow.secret_id !== secretId) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy hòm nhận tệp này trong kho của bạn.');
+        }
+
+        await purgeSingleDrop(dropRow);
+        return json(res, 200, { ok: true, dropId });
+    }
+
+    async function handleListDropItems(req, res, urlObj) {
+        if (limited(clientIp(req), 'get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveVaultForOwnerDrop(req, res);
+        if (!resolved) return undefined;
+        const { secretId, current } = resolved;
+
+        const filterDropId = (urlObj.searchParams.get('dropId') || '').trim();
+        if (filterDropId && !BLOB_ID_RE.test(filterDropId)) {
+            return fail(res, 400, 'BAD_DROP_ID', 'Tham số dropId không hợp lệ.');
+        }
+
+        const dropRows = qListDropsBySecret.all(secretId);
+        const activeDropIds = new Set();
+        for (const d of dropRows) {
+            if (isExpiredAt(d.expires_at, current)) {
+                await purgeSingleDrop(d);
+            } else {
+                activeDropIds.add(d.drop_id);
+            }
+        }
+
+        const itemRows = filterDropId
+            ? qListDropItemsByDrop.all(filterDropId)
+            : qListDropItemsBySecret.all(secretId);
+
+        const eligible = itemRows.filter((it) =>
+            it.secret_id === secretId &&
+            activeDropIds.has(it.drop_id) &&
+            !isExpiredAt(it.expires_at, current)
+        );
+
+        const loaded = await Promise.all(eligible.map(async (it) => {
+            const envBuf = await s3.getObject(dropItemObjectKey(it.drop_id, it.item_id));
+            if (!envBuf) return null;
+            return {
+                itemId: it.item_id,
+                dropId: it.drop_id,
+                blobId: it.blob_id,
+                sizeBytes: it.size_bytes,
+                chunkCount: it.chunk_count,
+                createdAt: it.created_at,
+                expiresAt: it.expires_at,
+                envelopeB64: Buffer.from(envBuf).toString('base64url')
+            };
+        }));
+
+        return json(res, 200, { ok: true, items: loaded.filter(Boolean) });
+    }
+
+    async function handleDeleteDropItem(req, res, urlObj) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveVaultForOwnerDrop(req, res);
+        if (!resolved) return undefined;
+        const { secretId } = resolved;
+
+        const itemId = (urlObj.searchParams.get('itemId') || '').trim();
+        if (!BLOB_ID_RE.test(itemId)) {
+            return fail(res, 400, 'BAD_DROP_ITEM_ID', 'Tham số itemId phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        const itemRow = qGetDropItem.get(itemId);
+        if (!itemRow || itemRow.secret_id !== secretId) {
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy tệp chờ duyệt này trong kho của bạn.');
+        }
+
+        const keepBlob = urlObj.searchParams.get('keepBlob') === '1';
+        qDelDropItem.run(itemId);
+        qDelDropBlobById.run(itemRow.blob_id);
+        await s3.deleteObject(dropItemObjectKey(itemRow.drop_id, itemId)).catch(() => {});
+
+        if (!keepBlob) {
+            await purgeChunksForBlob(secretId, itemRow.blob_id);
+        }
+
+        return json(res, 200, { ok: true, itemId, keptBlob: keepBlob });
+    }
+
+    async function handleGetDropInfo(req, res) {
+        if (limited(clientIp(req), 'get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveDropForUploader(req, res);
+        if (!resolved) return undefined;
+        const { dropRow, effectiveExpiresAt, effectiveMaxFileBytes, pendingCount } = resolved;
+
+        const body = await s3.getObject(dropInfoObjectKey(dropRow.drop_id));
+        if (!body) {
+            await purgeSingleDrop(dropRow);
+            return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy gói thông tin hòm nhận tệp trên MinIO.');
+        }
+
+        const remainingItems = Math.max(0, dropRow.max_items - pendingCount);
+        res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': body.length,
+            'Cache-Control': 'no-store',
+            'X-ZKV-Drop-Expires': String(effectiveExpiresAt),
+            'X-ZKV-Drop-Max-File-Bytes': String(effectiveMaxFileBytes),
+            'X-ZKV-Drop-Max-Items': String(dropRow.max_items),
+            'X-ZKV-Drop-Remaining-Items': String(remainingItems)
+        });
+        res.end(body);
+        return undefined;
+    }
+
+    async function handlePutDropChunk(req, res, urlObj) {
+        if (limited(clientIp(req), 'chunk_put')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Tốc độ tải khối quá nhanh. Thử lại sau giây lát.');
+        }
+
+        const resolved = await resolveActiveDropForUploader(req, res);
+        if (!resolved) return undefined;
+        const { dropRow, effectiveMaxFileBytes, pendingCount, current } = resolved;
+
+        if (pendingCount >= dropRow.max_items) {
+            return fail(res, 403, 'DROP_FULL', 'Hòm nhận tệp đã đầy, không thể nhận thêm tệp lúc này.');
+        }
+
+        const parsed = parseChunkParams(urlObj, true);
+        if (parsed.error) return fail(res, 400, parsed.error, parsed.message);
+
+        let body;
+        try {
+            body = await readBody(req, cfg.maxChunkBytes);
+        } catch (err) {
+            return sendPayloadTooLarge(req, res, err.message);
+        }
+
+        if (body.length < MIN_CHUNK_PART_BYTES || body[0] !== VERSION_CHUNK_PART) {
+            return fail(res, 400, 'BAD_CHUNK', 'Gói khối dữ liệu không hợp lệ (cần byte đầu 0x04 và thẻ GCM).');
+        }
+
+        const secretId = dropRow.secret_id;
+        const existingDropBlob = qGetDropBlob.get(parsed.blobId);
+        if (existingDropBlob) {
+            if (existingDropBlob.drop_id !== dropRow.drop_id || existingDropBlob.item_id !== '') {
+                return fail(res, 409, 'BLOB_CONFLICT', 'Mã blobId này đã thuộc về một tệp khác và không thể ghi đè.');
+            }
+        } else {
+            if (qHasAnyChunkForBlob.get(secretId, parsed.blobId)) {
+                return fail(res, 409, 'BLOB_CONFLICT', 'Mã blobId trùng với tệp đã có trong kho và không thể ghi đè.');
+            }
+        }
+
+        const otherSum = qSumBlobOtherChunks.get(secretId, parsed.blobId, parsed.index).total;
+        if (otherSum + body.length > effectiveMaxFileBytes) {
+            return fail(
+                res,
+                413,
+                'PAYLOAD_TOO_LARGE',
+                'Tổng dung lượng các khối của tệp vượt quá giới hạn ' + Math.round(effectiveMaxFileBytes / (1024 * 1024)) + ' MB.'
+            );
+        }
+
+        const vaultOtherSum = qSumVaultOtherChunks.get(secretId, parsed.blobId, parsed.index).total;
+        if (vaultOtherSum + body.length > cfg.maxVaultBytes) {
+            return fail(
+                res,
+                413,
+                'PAYLOAD_TOO_LARGE',
+                'Tổng dung lượng toàn bộ kho vượt quá giới hạn ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB.'
+            );
+        }
+
+        if (!existingDropBlob) {
+            qInsertDropBlob.run(parsed.blobId, dropRow.drop_id, secretId, current);
+        }
+
+        const orphanExpiresAt = current + cfg.orphanChunkTtlSeconds * 1000;
+        await s3.putObject(chunkObjectKey(secretId, parsed.blobId, parsed.index), body);
+        qPutChunk.run(secretId, parsed.blobId, parsed.index, body.length, current, orphanExpiresAt);
+
+        return json(res, 201, {
+            ok: true,
+            blobId: parsed.blobId,
+            index: parsed.index,
+            size: body.length
+        });
+    }
+
+    async function handleSubmitDropItem(req, res) {
+        if (limited(clientIp(req), 'post')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Bạn gửi quá nhiều yêu cầu. Thử lại sau một phút.');
+        }
+
+        const resolved = await resolveActiveDropForUploader(req, res);
+        if (!resolved) return undefined;
+        const { dropRow, effectiveExpiresAt, effectiveMaxFileBytes, pendingCount, current } = resolved;
+
+        if (pendingCount >= dropRow.max_items) {
+            return fail(res, 403, 'DROP_FULL', 'Hòm nhận tệp đã đầy, không thể nộp thêm tệp.');
+        }
+
+        const blobId = String(req.headers['x-zkv-blob-id'] || '').trim();
+        if (!BLOB_ID_RE.test(blobId)) {
+            return fail(res, 400, 'BAD_BLOB_ID', 'Header X-ZKV-Blob-Id phải gồm đúng 32 ký tự hex chữ thường.');
+        }
+
+        const secretId = dropRow.secret_id;
+        const dropBlobRow = qGetDropBlob.get(blobId);
+        if (!dropBlobRow || dropBlobRow.drop_id !== dropRow.drop_id || dropBlobRow.secret_id !== secretId || dropBlobRow.item_id !== '') {
+            return fail(res, 400, 'BAD_BLOB_ID', 'Tệp chưa có dữ liệu hợp lệ trên hòm nhận hoặc đã được nộp trước đó.');
+        }
+
+        let body;
+        try {
+            body = await readBody(req, MAX_DROP_ENVELOPE_BYTES);
+        } catch (err) {
+            return sendPayloadTooLarge(req, res, err.message);
+        }
+
+        if (body.length < MIN_DROP_ENVELOPE_BYTES || body[0] !== VERSION_DROP_ENVELOPE) {
+            return fail(res, 400, 'BAD_DROP_ENVELOPE', 'Phong bì hòm nhận tệp không hợp lệ (cần byte đầu 0x07).');
+        }
+
+        const stats = qCheckBlobContinuity.get(secretId, blobId, current);
+        if (!stats || stats.cnt === 0 || stats.min_idx !== 0 || stats.max_idx !== stats.cnt - 1) {
+            return fail(res, 400, 'INCOMPLETE_CHUNKS', 'Chưa tải lên đủ và liên tục các khối dữ liệu cho tệp này.');
+        }
+        if (stats.total > effectiveMaxFileBytes) {
+            return fail(res, 413, 'PAYLOAD_TOO_LARGE', 'Kích thước tệp vượt quá giới hạn của hòm nhận tệp.');
+        }
+
+        const itemId = crypto.randomBytes(16).toString('hex');
+        await s3.putObject(dropItemObjectKey(dropRow.drop_id, itemId), body);
+        qInsertDropItem.run(itemId, dropRow.drop_id, secretId, blobId, stats.total, stats.cnt, current, effectiveExpiresAt);
+        qMarkDropBlobSubmitted.run(itemId, blobId, dropRow.drop_id);
+        qRefreshBlobExpiry.run(effectiveExpiresAt, secretId, blobId);
+
+        return json(res, 201, {
+            ok: true,
+            itemId,
+            blobId,
+            chunkCount: stats.cnt,
+            sizeBytes: stats.total,
+            createdAt: current
+        });
+    }
 
     const SOURCE_ASSETS = new Map([
         ['/crypto.js', path.join(__dirname, 'crypto.js')],
@@ -1540,17 +2263,33 @@ function createServer(options = {}) {
 
     function resolveStatic(pathname) {
         const alias = SOURCE_ASSETS.get(pathname);
-        if (alias) return alias;
+        if (alias) return { file: alias };
 
-        const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
-        const file = path.resolve(publicDir, rel);
-        return file.startsWith(path.resolve(publicDir)) ? file : null;
+        let decoded;
+        try {
+            decoded = decodeURIComponent(pathname);
+        } catch {
+            return { error: 'BAD_URL' };
+        }
+        const rel = pathname === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+        const rootDir = path.resolve(publicDir);
+        const file = path.resolve(rootDir, rel);
+        if (file !== rootDir && !file.startsWith(rootDir + path.sep)) {
+            return { error: 'FORBIDDEN' };
+        }
+        return { file };
     }
 
     async function serveStatic(req, res, pathname) {
-        const file = resolveStatic(pathname);
-        if (!file) return fail(res, 403, 'FORBIDDEN', 'Đường dẫn không hợp lệ.');
+        const resolved = resolveStatic(pathname);
+        if (resolved.error === 'BAD_URL') {
+            return fail(res, 400, 'BAD_REQUEST', 'Đường dẫn URL không hợp lệ.');
+        }
+        if (resolved.error === 'FORBIDDEN' || !resolved.file) {
+            return fail(res, 403, 'FORBIDDEN', 'Đường dẫn không hợp lệ.');
+        }
 
+        const file = resolved.file;
         let stat;
         try {
             stat = await fsp.stat(file);
@@ -1565,6 +2304,10 @@ function createServer(options = {}) {
             'Content-Length': stat.size,
             'Cache-Control': 'no-cache'
         });
+        if (req.method === 'HEAD') {
+            res.end();
+            return undefined;
+        }
         fs.createReadStream(file).pipe(res);
         return undefined;
     }
@@ -1624,12 +2367,45 @@ function createServer(options = {}) {
             }
             if (pathname === '/api/shares') {
                 if (req.method === 'GET') return await handleListShares(req, res, urlObj);
-                res.setHeader('Allow', 'GET');
+                if (req.method === 'DELETE') return await handleDeleteAllShares(req, res);
+                res.setHeader('Allow', 'GET, DELETE');
                 return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
             }
             if (pathname === '/api/share/chunk') {
                 if (req.method === 'GET') return await handleGetShareChunk(req, res, urlObj);
                 res.setHeader('Allow', 'GET');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/drop') {
+                if (req.method === 'POST') return await handleCreateDrop(req, res);
+                if (req.method === 'GET') return await handleGetDropInfo(req, res);
+                if (req.method === 'DELETE') return await handleDeleteDrop(req, res, urlObj);
+                res.setHeader('Allow', 'GET, POST, DELETE');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/drops') {
+                if (req.method === 'GET') return await handleListDrops(req, res);
+                res.setHeader('Allow', 'GET');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/drop/chunk') {
+                if (req.method === 'PUT') return await handlePutDropChunk(req, res, urlObj);
+                res.setHeader('Allow', 'PUT');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/drop/submit') {
+                if (req.method === 'POST') return await handleSubmitDropItem(req, res);
+                res.setHeader('Allow', 'POST');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/drop/items') {
+                if (req.method === 'GET') return await handleListDropItems(req, res, urlObj);
+                res.setHeader('Allow', 'GET');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
+            }
+            if (pathname === '/api/drop/item') {
+                if (req.method === 'DELETE') return await handleDeleteDropItem(req, res, urlObj);
+                res.setHeader('Allow', 'DELETE');
                 return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
             }
             if (pathname.startsWith('/api/')) {

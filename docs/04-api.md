@@ -29,9 +29,23 @@ Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
 | `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file` \| `folder`), `X-ZKV-Blob-Id` / `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* | Gói Share Manifest (`0x06`, ≤ 2 MB) | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục |
 | `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind`, `X-ZKV-Blob-Ids` | Gói Share Manifest (`0x06`, ≤ 2 MB) | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=...`) |
 | `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>&kind=file\|folder`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực của kho / của 1 tệp |
+| `DELETE` | `/api/shares` | `vaultAuthKey` | — | — | Thu hồi toàn bộ liên kết chia sẻ đang hoạt động của kho |
 | `DELETE` | `/api/share` | `vaultAuthKey` | `?shareId=<32hex>` | — | Thu hồi ngay 1 liên kết chia sẻ |
 | `GET` | `/api/share` | `shareAuthKey` | — | — | Người nhận tải gói `shares/<shareId>.zks` (`0x06`) kèm `X-ZKV-Share-Kind` |
 | `GET` | `/api/share/chunk` | `shareAuthKey` | `?index=<n>` *(thêm `&blobId=<32hex>` khi chia sẻ thư mục)* | — | Người nhận tải khối `.part` chỉ đọc trong phạm vi tệp/thư mục được chia sẻ |
+
+### 3. API Hòm nhận tệp Zero-Knowledge (`#d=...`)
+
+| Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
+|---|---|---|---|---|---|
+| `POST` | `/api/drop` | `vaultAuthKey` | `X-ZKV-Drop-Id` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Drop-Max-Items`, `X-ZKV-Drop-Max-File-Bytes`)* | Gói Drop Info (`0x08`, ≤ 64 KB) | Tạo Hòm nhận tệp chỉ gửi lên |
+| `GET` | `/api/drops` | `vaultAuthKey` | — | — | Liệt kê Hòm nhận tệp đang hoạt động & số tệp chờ duyệt |
+| `DELETE` | `/api/drop` | `vaultAuthKey` | `?dropId=<32hex>` | — | Thu hồi Hòm nhận tệp và xoá mọi tệp còn chờ duyệt |
+| `GET` | `/api/drop/items` | `vaultAuthKey` | *(tuỳ chọn `?dropId=<32hex>`)* | — | Tải danh sách phong bì `0x07` (`envelopeB64`) đang chờ chủ kho duyệt |
+| `DELETE` | `/api/drop/item` | `vaultAuthKey` | `?itemId=<32hex>` *(thêm `&keepBlob=1` khi đã nhập vào kho)* | — | Xác nhận đã nhập (`keepBlob=1`) hoặc từ chối xoá sạch khối (`keepBlob` vắng mặt) |
+| `GET` | `/api/drop` | `dropAuthKey` | — | — | Người gửi tải gói `drops/<dropId>.zkd` (`0x08`) kèm hạn mức & số lượt còn lại |
+| `PUT` | `/api/drop/chunk` | `dropAuthKey` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` (`0x04`) | Người gửi tải khối `≤ 4 MB` (chặn ghi đè `blobId` bằng `409 BLOB_CONFLICT`) |
+| `POST` | `/api/drop/submit` | `dropAuthKey` | `X-ZKV-Blob-Id` | Phong bì ECIES (`0x07`, ≤ 64 KB) | Chốt nộp phong bì `0x07` sau khi đủ các khối liên tục `0..N-1` |
 | `GET` | `/api/health` | — | — | — | Trạng thái hệ thống & cấu hình `maxFileBytes`, `maxVaultBytes` |
 
 ---
@@ -97,9 +111,10 @@ Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
 | `400` | `BAD_CHUNK_INDEX` | Tham số `index` không hợp lệ (`0..9999`) |
 | `400` | `BAD_CHUNK` | Gói `.part` ngắn hơn 17 byte hoặc byte đầu khác `0x04` |
 | `400` | `INCOMPLETE_CHUNKS` | Chốt Manifest khi có tệp chưa tải lên đủ liên tục các khối `0..N-1` |
-| `400` | `TOO_MANY_FILES` / `TOO_MANY_SHARES` | Kho vượt quá 2.000 tệp hoặc 200 liên kết chia sẻ |
-| `401` | `UNAUTHORIZED` | Thiếu hoặc sai `Authorization: Bearer <authKey / shareAuthKey>` |
-| `404` | `NOT_FOUND` / `EXPIRED` | Không tìm thấy kho/khối/liên kết chia sẻ hoặc đã hết hạn / đã thu hồi |
-| `409` | `VERSION_CONFLICT` | Xung đột phiên bản khi 2 tab/máy cùng sửa kho |
+| `400` | `TOO_MANY_FILES` / `TOO_MANY_SHARES` / `TOO_MANY_DROPS` | Kho vượt quá 2.000 tệp, 200 liên kết chia sẻ hoặc 100 hòm nhận tệp |
+| `401` | `UNAUTHORIZED` | Thiếu hoặc sai `Authorization: Bearer <authKey / shareAuthKey / dropAuthKey>` |
+| `403` | `DROP_FULL` | Hòm nhận tệp đã đạt số lượng tệp chờ duyệt tối đa |
+| `404` | `NOT_FOUND` / `EXPIRED` | Không tìm thấy kho/khối/liên kết chia sẻ/hòm nhận hoặc đã hết hạn / đã thu hồi |
+| `409` | `VERSION_CONFLICT` / `BLOB_CONFLICT` | Xung đột phiên bản kho hoặc ghi đè `blobId` đã tồn tại từ hòm nhận |
 | `413` | `PAYLOAD_TOO_LARGE` | Vượt hạn mức khối (8 MB), gói chia sẻ (64 KB), tệp (2 GB) hoặc cả kho (5 GB) |
 | `429` | `RATE_LIMITED` | Gửi quá giới hạn tần suất theo IP |

@@ -38,6 +38,11 @@
  *      +---------+-----------+-----------------------------------+----------+
  *      Mã hoá bằng `shareEncKey` dẫn xuất tách miền từ `shareKey` trong URL
  *      fragment `#s=...` (AAD = [0x06]), không liên hệ với kho gốc.
+ *
+ *   D) Hòm nhận tệp Zero-Knowledge (VERSION_DROP_ENVELOPE = 0x07, VERSION_DROP_INFO = 0x08):
+ *      - `drops/<dropId>.zkd` (0x08): metadata hiển thị + publicKey P-256 mã hoá bởi `dropToken` (`#d=...`)
+ *      - `drops/<dropId>/items/<itemId>.zke` (0x07): phong bì ECIES ECDH P-256 + HKDF-SHA256 + AES-256-GCM
+ *        chỉ giải mã được bằng `privKey` cất trong Bản đồ Kho (`folderDrops[]`).
  */
 (function (root, factory) {
     const api = factory();
@@ -49,19 +54,24 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
     'use strict';
 
-    const VERSION_CHUNK_PART = 0x04; // gói nhị phân của từng khối tệp ≤ 4 MB (.part)
-    const VERSION_DRIVE = 0x05;      // gói nhị phân của Bản đồ Kho (Drive Manifest <id>.zkv)
-    const VERSION_SHARE = 0x06;      // gói nhị phân của Bản đồ Chia sẻ tệp (Share Manifest shares/<shareId>.zks)
+    const VERSION_CHUNK_PART = 0x04;    // gói nhị phân của từng khối tệp ≤ 4 MB (.part)
+    const VERSION_DRIVE = 0x05;         // gói nhị phân của Bản đồ Kho (Drive Manifest <id>.zkv)
+    const VERSION_SHARE = 0x06;         // gói nhị phân của Bản đồ Chia sẻ tệp (Share Manifest shares/<shareId>.zks)
+    const VERSION_DROP_ENVELOPE = 0x07; // phong bì ECIES ECDH P-256 gửi tệp vào Hòm nhận tệp (.zke)
+    const VERSION_DROP_INFO = 0x08;     // gói thông tin Hòm nhận tệp (drops/<dropId>.zkd)
     const DRIVE_ROOT_ID = 'root';
 
     const KEY_BYTES = 32;            // AES-256 (256 bit)
     const IV_BYTES = 12;             // 96 bit — kích thước nonce chuẩn của AES-GCM
     const NONCE_PREFIX_BYTES = 8;    // 8B tiền tố ngẫu nhiên + 4B chỉ số khối = 12B IV
     const TAG_BYTES = 16;            // thẻ xác thực GCM 128 bit
+    const ECDH_PUB_BYTES = 65;       // khoá công khai ECDH P-256 uncompressed (0x04 || X || Y)
     const HEADER_BYTES = 1 + IV_BYTES;
     const MIN_CONTAINER_BYTES = HEADER_BYTES + TAG_BYTES; // 29 byte
     const MIN_CHUNK_PART_BYTES = 1 + TAG_BYTES;           // 17 byte
+    const MIN_DROP_ENVELOPE_BYTES = 1 + ECDH_PUB_BYTES + IV_BYTES + TAG_BYTES; // 94 byte
     const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;          // 4 MB bản rõ mỗi khối
+    const DEFAULT_TRASH_RETENTION_MS = 30 * 24 * 3600 * 1000; // giữ tệp trong Thùng rác tối đa 30 ngày
 
     const HKDF_INFO_ENC = 'zkv1/enc';
     const HKDF_INFO_AUTH = 'zkv1/auth';
@@ -69,6 +79,10 @@
     const HKDF_INFO_SHARE_ENC = 'zkv1/share/enc';
     const HKDF_INFO_SHARE_AUTH = 'zkv1/share/auth';
     const SHARE_ID_DOMAIN = 'zkv1/share/id';
+    const HKDF_INFO_DROP_INFO = 'zkv1/drop/info';
+    const HKDF_INFO_DROP_AUTH = 'zkv1/drop/auth';
+    const DROP_ID_DOMAIN = 'zkv1/drop/id';
+    const HKDF_INFO_DROP_ENVELOPE = 'zkv1/drop/envelope';
     const BLOB_ID_RE = /^[0-9a-f]{32}$/;
     const SHARE_MODES = new Set(['ro', 'rw']);
     const MAX_FILE_VERSIONS = 10;
@@ -721,6 +735,168 @@
         return cleanBindings;
     }
 
+    function validateFolderDropBindings(rawDrops, cleanNodes) {
+        if (rawDrops == null) return [];
+        if (!Array.isArray(rawDrops)) {
+            throw new VaultError('Danh sách folderDrops trong Drive Manifest phải là một mảng.', 'BAD_MANIFEST');
+        }
+
+        const validFolderIds = new Set([DRIVE_ROOT_ID]);
+        for (const n of cleanNodes) {
+            if (n && n.type === 'folder') validFolderIds.add(n.id);
+        }
+
+        const seenDropIds = new Set();
+        const cleanDrops = [];
+        const nowTs = Date.now();
+
+        for (const entry of rawDrops) {
+            if (!entry || typeof entry !== 'object') {
+                throw new VaultError('Phần tử folderDrops không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const dropId = String(entry.dropId || '').trim();
+            if (!BLOB_ID_RE.test(dropId)) {
+                throw new VaultError('dropId trong folderDrops không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const dropToken = bytesToBase64Url(normalizeDropTokenBytes(entry.dropToken));
+            const pubKey = bytesToBase64Url(normalizeDropPubKeyBytes(entry.pubKey));
+            const privKey = bytesToBase64Url(normalizeDropPrivKeyBytes(entry.privKey));
+            const folderId = entry.folderId ? String(entry.folderId).trim() : DRIVE_ROOT_ID;
+            if (!validFolderIds.has(folderId)) {
+                continue;
+            }
+            if (seenDropIds.has(dropId)) continue;
+            seenDropIds.add(dropId);
+
+            const title = typeof entry.title === 'string' ? entry.title.trim() : '';
+            if (!title || title.length > 120) {
+                throw new VaultError('Tiêu đề hòm nhận tệp trong folderDrops không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const description = typeof entry.description === 'string'
+                ? entry.description.trim().slice(0, 500)
+                : '';
+            const createdAt = Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : nowTs;
+
+            cleanDrops.push({ dropId, folderId, dropToken, pubKey, privKey, title, description, createdAt });
+        }
+
+        return cleanDrops;
+    }
+
+    function validateFileShareBindings(rawFileShares, cleanNodes) {
+        if (rawFileShares == null) return [];
+        if (!Array.isArray(rawFileShares)) {
+            throw new VaultError('Danh sách fileShares trong Drive Manifest phải là một mảng.', 'BAD_MANIFEST');
+        }
+
+        const validBlobIds = new Set();
+        for (const n of cleanNodes) {
+            if (n && n.type === 'file' && n.blobId) validBlobIds.add(n.blobId);
+        }
+
+        const seenShareIds = new Set();
+        const cleanFileShares = [];
+        const nowTs = Date.now();
+
+        for (const entry of rawFileShares) {
+            if (!entry || typeof entry !== 'object') {
+                throw new VaultError('Phần tử fileShares không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const shareId = String(entry.shareId || '').trim();
+            if (!BLOB_ID_RE.test(shareId)) {
+                throw new VaultError('shareId trong fileShares không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const blobId = String(entry.blobId || '').trim();
+            if (!BLOB_ID_RE.test(blobId)) {
+                throw new VaultError('blobId trong fileShares không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const shareKey = bytesToBase64Url(normalizeShareKeyBytes(entry.shareKey));
+            if (!validBlobIds.has(blobId)) {
+                continue;
+            }
+            if (seenShareIds.has(shareId)) continue;
+            seenShareIds.add(shareId);
+
+            const nodeId = entry.nodeId ? String(entry.nodeId).trim().slice(0, 64) : '';
+            const createdAt = Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : nowTs;
+            cleanFileShares.push({ shareId, blobId, nodeId, shareKey, createdAt });
+        }
+
+        return cleanFileShares;
+    }
+
+    async function validateDriveTrash(rawTrash) {
+        if (rawTrash == null) return { trash: [], trashBlobIds: [] };
+        if (!Array.isArray(rawTrash)) {
+            throw new VaultError('Danh sách trash trong Drive Manifest phải là một mảng.', 'BAD_MANIFEST');
+        }
+
+        const seenEntryIds = new Set();
+        const cleanTrash = [];
+        const trashBlobIdSet = new Set();
+        const nowTs = Date.now();
+
+        for (const entry of rawTrash) {
+            if (!entry || typeof entry !== 'object') {
+                throw new VaultError('Phần tử trash không hợp lệ.', 'BAD_MANIFEST');
+            }
+            const id = String(entry.id || '').trim();
+            if (!id || id.length > 64) {
+                throw new VaultError('ID mục trong Thùng rác không hợp lệ.', 'BAD_MANIFEST');
+            }
+            if (seenEntryIds.has(id)) continue;
+
+            const rootNodeId = String(entry.rootNodeId || '').trim();
+            if (!rootNodeId || rootNodeId === DRIVE_ROOT_ID || rootNodeId.length > 64) {
+                throw new VaultError('rootNodeId trong Thùng rác không hợp lệ.', 'BAD_MANIFEST');
+            }
+
+            const { nodes, blobIds } = await validateDriveNodes(entry.nodes);
+            if (nodes.length === 0 || !nodes.some((n) => n.id === rootNodeId)) {
+                throw new VaultError('Cây thư mục con trong Thùng rác không chứa rootNodeId hợp lệ.', 'BAD_MANIFEST');
+            }
+
+            const deletedAt = Number.isFinite(Number(entry.deletedAt)) ? Number(entry.deletedAt) : nowTs;
+            const purgeAt = Number.isFinite(Number(entry.purgeAt)) && Number(entry.purgeAt) >= 0
+                ? Number(entry.purgeAt)
+                : (deletedAt + DEFAULT_TRASH_RETENTION_MS);
+            const originalParentId = entry.originalParentId ? String(entry.originalParentId).trim().slice(0, 64) : DRIVE_ROOT_ID;
+            const originalPath = typeof entry.originalPath === 'string' && entry.originalPath.trim()
+                ? entry.originalPath.trim().slice(0, 512)
+                : 'Kho gốc';
+
+            seenEntryIds.add(id);
+            for (const b of blobIds) trashBlobIdSet.add(b);
+
+            cleanTrash.push({
+                id,
+                deletedAt,
+                purgeAt,
+                originalParentId: originalParentId || DRIVE_ROOT_ID,
+                originalPath,
+                rootNodeId,
+                nodes
+            });
+        }
+
+        return { trash: cleanTrash, trashBlobIds: Array.from(trashBlobIdSet) };
+    }
+
+    function purgeExpiredTrashEntries(trash, nowMs) {
+        const list = Array.isArray(trash) ? trash : [];
+        const current = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+        const activeTrash = [];
+        const expiredTrash = [];
+        for (const entry of list) {
+            if (entry && Number(entry.purgeAt) > 0 && Number(entry.purgeAt) <= current) {
+                expiredTrash.push(entry);
+            } else if (entry) {
+                activeTrash.push(entry);
+            }
+        }
+        return { activeTrash, expiredTrash };
+    }
+
     function validateRecentAccess(rawRecent, cleanNodes) {
         if (rawRecent == null) return [];
         if (!Array.isArray(rawRecent)) {
@@ -773,7 +949,11 @@
             : Date.now();
         const { nodes, blobIds } = await validateDriveNodes(drivePayload.nodes || []);
         const folderShares = validateFolderShareBindings(drivePayload.folderShares, nodes);
+        const fileShares = validateFileShareBindings(drivePayload.fileShares, nodes);
+        const folderDrops = validateFolderDropBindings(drivePayload.folderDrops, nodes);
+        const { trash, trashBlobIds } = await validateDriveTrash(drivePayload.trash);
         const recentAccess = validateRecentAccess(drivePayload.recentAccess, nodes);
+        const allBlobIds = Array.from(new Set([...blobIds, ...trashBlobIds]));
 
         const payloadObj = {
             schema: 1,
@@ -782,6 +962,15 @@
         };
         if (folderShares.length > 0) {
             payloadObj.folderShares = folderShares;
+        }
+        if (fileShares.length > 0) {
+            payloadObj.fileShares = fileShares;
+        }
+        if (folderDrops.length > 0) {
+            payloadObj.folderDrops = folderDrops;
+        }
+        if (trash.length > 0) {
+            payloadObj.trash = trash;
         }
         if (recentAccess.length > 0) {
             payloadObj.recentAccess = recentAccess;
@@ -812,8 +1001,13 @@
             container,
             authKeyB64: derived.authKeyB64,
             id: derived.id,
-            blobIds,
+            blobIds: allBlobIds,
+            activeBlobIds: blobIds,
+            trashBlobIds,
             folderShares,
+            fileShares,
+            folderDrops,
+            trash,
             recentAccess
         };
     }
@@ -867,13 +1061,22 @@
 
         const { nodes, blobIds } = await validateDriveNodes(parsed.nodes);
         const folderShares = validateFolderShareBindings(parsed.folderShares, nodes);
+        const fileShares = validateFileShareBindings(parsed.fileShares, nodes);
+        const folderDrops = validateFolderDropBindings(parsed.folderDrops, nodes);
+        const { trash, trashBlobIds } = await validateDriveTrash(parsed.trash);
         const recentAccess = validateRecentAccess(parsed.recentAccess, nodes);
+        const allBlobIds = Array.from(new Set([...blobIds, ...trashBlobIds]));
 
         return {
             updatedAt: Number(parsed.updatedAt || 0),
             nodes,
-            blobIds,
+            blobIds: allBlobIds,
+            activeBlobIds: blobIds,
+            trashBlobIds,
             folderShares,
+            fileShares,
+            folderDrops,
+            trash,
             recentAccess
         };
     }
@@ -1124,6 +1327,419 @@
         return validateSharePayload(parsed);
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Hòm nhận tệp Zero-Knowledge (ECDH P-256 ECIES: 0x07 & 0x08)         */
+    /* ------------------------------------------------------------------ */
+
+    function normalizeDropTokenBytes(dropToken) {
+        const keyBytes = typeof dropToken === 'string'
+            ? base64UrlToBytes(dropToken)
+            : toBytes(dropToken, 'dropToken');
+        if (keyBytes.length !== KEY_BYTES) {
+            throw new VaultError('dropToken phải dài đúng ' + KEY_BYTES + ' byte.', 'BAD_KEY');
+        }
+        return keyBytes;
+    }
+
+    function normalizeDropPubKeyBytes(pubKey) {
+        const pubBytes = typeof pubKey === 'string'
+            ? base64UrlToBytes(pubKey)
+            : toBytes(pubKey, 'pubKey');
+        if (pubBytes.length !== ECDH_PUB_BYTES || pubBytes[0] !== 0x04) {
+            throw new VaultError('Khoá công khai ECDH P-256 phải dài đúng 65 byte (uncompressed 0x04).', 'BAD_KEY');
+        }
+        return pubBytes;
+    }
+
+    function normalizeDropPrivKeyBytes(privKey) {
+        const privBytes = typeof privKey === 'string'
+            ? base64UrlToBytes(privKey)
+            : toBytes(privKey, 'privKey');
+        if (privBytes.length < 64) {
+            throw new VaultError('Khoá bí mật ECDH P-256 (PKCS#8) không hợp lệ.', 'BAD_KEY');
+        }
+        return privBytes;
+    }
+
+    /**
+     * Sinh cặp khoá bất đối xứng ECDH P-256 dùng cho Hòm nhận tệp.
+     * - `pubKeyB64`: gắn công khai trong gói Drop Info (`0x08`) cho người gửi mã hoá tệp.
+     * - `privKeyB64`: cất kín trong Bản đồ Kho (`0x05`), chỉ chủ kho mở được phong bì gửi đến.
+     */
+    async function generateDropKeyPair() {
+        const c = subtle();
+        const kp = await c.subtle.generateKey(
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            ['deriveBits']
+        );
+        const pubKeyBytes = new Uint8Array(await c.subtle.exportKey('raw', kp.publicKey));
+        if (pubKeyBytes.length !== ECDH_PUB_BYTES || pubKeyBytes[0] !== 0x04) {
+            throw new VaultError('Không thể xuất khoá công khai ECDH P-256.', 'BAD_KEY');
+        }
+        const privKeyBytes = new Uint8Array(await c.subtle.exportKey('pkcs8', kp.privateKey));
+        return {
+            pubKeyBytes,
+            privKeyBytes,
+            pubKeyB64: bytesToBase64Url(pubKeyBytes),
+            privKeyB64: bytesToBase64Url(privKeyBytes)
+        };
+    }
+
+    /**
+     * Dẫn xuất khoá tách miền cho Hòm nhận tệp từ `dropToken` trong URL `#d=...`.
+     */
+    async function deriveDropKeys(dropToken) {
+        const c = subtle();
+        const keyBytes = normalizeDropTokenBytes(dropToken);
+
+        const hkdfKey = await c.subtle.importKey('raw', keyBytes, 'HKDF', false, ['deriveBits']);
+        const derive = (info) => c.subtle.deriveBits(
+            {
+                name: 'HKDF',
+                hash: 'SHA-256',
+                salt: new Uint8Array(0),
+                info: new TextEncoder().encode(info)
+            },
+            hkdfKey,
+            KEY_BYTES * 8
+        );
+
+        const [infoBits, authBits] = await Promise.all([
+            derive(HKDF_INFO_DROP_INFO),
+            derive(HKDF_INFO_DROP_AUTH)
+        ]);
+
+        const authKey = new Uint8Array(authBits);
+        const infoEncKey = await c.subtle.importKey(
+            'raw',
+            new Uint8Array(infoBits),
+            { name: 'AES-GCM' },
+            false,
+            ['encrypt', 'decrypt']
+        );
+
+        const digest = await c.subtle.digest(
+            'SHA-256',
+            concatBytes([new TextEncoder().encode(DROP_ID_DOMAIN), authKey])
+        );
+        const dropId = toHex(new Uint8Array(digest).slice(0, 16));
+
+        return {
+            infoEncKey,
+            authKey,
+            authKeyB64: bytesToBase64Url(authKey),
+            dropId,
+            dropTokenB64: bytesToBase64Url(keyBytes)
+        };
+    }
+
+    async function validateDropInfoPayload(raw) {
+        if (!raw || typeof raw !== 'object') {
+            throw new VaultError('Dữ liệu Drop Info không hợp lệ.', 'BAD_DROP_INFO');
+        }
+        const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+        if (!title || title.length > 120) {
+            throw new VaultError('Tiêu đề hòm nhận tệp phải dài từ 1 đến 120 ký tự.', 'BAD_DROP_INFO');
+        }
+        const description = raw.description == null ? '' : String(raw.description).trim();
+        if (description.length > 500) {
+            throw new VaultError('Mô tả hòm nhận tệp không vượt quá 500 ký tự.', 'BAD_DROP_INFO');
+        }
+        const pubBytes = normalizeDropPubKeyBytes(raw.pubKey);
+        const c = subtle();
+        try {
+            await c.subtle.importKey('raw', pubBytes, { name: 'ECDH', namedCurve: 'P-256' }, true, []);
+        } catch {
+            throw new VaultError('Khoá công khai ECDH P-256 không hợp lệ.', 'BAD_KEY');
+        }
+        const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
+        return {
+            schema: 1,
+            title,
+            description,
+            pubKey: bytesToBase64Url(pubBytes),
+            createdAt
+        };
+    }
+
+    /**
+     * Mã hoá gói Drop Info (`0x08`) lưu tại `drops/<dropId>.zkd`.
+     */
+    async function encryptDropInfo(dropInfoPayload, dropToken) {
+        const clean = await validateDropInfoPayload(dropInfoPayload);
+        const c = subtle();
+        const derived = await deriveDropKeys(dropToken);
+        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
+        const plaintext = new TextEncoder().encode(JSON.stringify(clean));
+
+        const sealed = new Uint8Array(await c.subtle.encrypt(
+            {
+                name: 'AES-GCM',
+                iv,
+                additionalData: Uint8Array.of(VERSION_DROP_INFO),
+                tagLength: TAG_BYTES * 8
+            },
+            derived.infoEncKey,
+            plaintext
+        ));
+
+        const container = new Uint8Array(HEADER_BYTES + sealed.length);
+        container[0] = VERSION_DROP_INFO;
+        container.set(iv, 1);
+        container.set(sealed, HEADER_BYTES);
+
+        return {
+            container,
+            dropId: derived.dropId,
+            authKeyB64: derived.authKeyB64,
+            dropTokenB64: derived.dropTokenB64
+        };
+    }
+
+    /**
+     * Giải mã gói Drop Info (`0x08`) tại trình duyệt người gửi bằng `dropToken` trong `#d=...`.
+     */
+    async function decryptDropInfo(container, dropToken) {
+        const raw = toBytes(container, 'Dữ liệu hòm nhận tệp');
+        if (raw.length < MIN_CONTAINER_BYTES) {
+            throw new VaultError('Gói thông tin hòm nhận tệp quá ngắn.', 'BAD_CONTAINER');
+        }
+        if (raw[0] !== VERSION_DROP_INFO) {
+            throw new VaultError(
+                'Phiên bản gói hòm nhận tệp không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
+                'BAD_VERSION'
+            );
+        }
+
+        const c = subtle();
+        const derived = await deriveDropKeys(dropToken);
+        const iv = raw.slice(1, HEADER_BYTES);
+        const sealed = raw.slice(HEADER_BYTES);
+
+        let plainBuf;
+        try {
+            plainBuf = await c.subtle.decrypt(
+                {
+                    name: 'AES-GCM',
+                    iv,
+                    additionalData: Uint8Array.of(VERSION_DROP_INFO),
+                    tagLength: TAG_BYTES * 8
+                },
+                derived.infoEncKey,
+                sealed
+            );
+        } catch {
+            throw new VaultError('Liên kết hòm nhận tệp sai khoá hoặc dữ liệu đã bị thay đổi.', 'AUTH_FAILED');
+        }
+
+        let parsed;
+        try {
+            parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+        } catch {
+            throw new VaultError('Drop Info JSON sau giải mã không hợp lệ.', 'BAD_CONTAINER');
+        }
+
+        const clean = await validateDropInfoPayload(parsed);
+        return {
+            title: clean.title,
+            description: clean.description,
+            pubKey: clean.pubKey,
+            createdAt: clean.createdAt
+        };
+    }
+
+    async function validateDropEnvelopePayload(raw) {
+        if (!raw || typeof raw !== 'object') {
+            throw new VaultError('Dữ liệu phong bì hòm nhận tệp không hợp lệ.', 'BAD_DROP_ENVELOPE');
+        }
+        const name = sanitizeNodeName(raw.name);
+        const mime = String(raw.mime || 'application/octet-stream');
+        const size = Number(raw.size);
+        if (!Number.isSafeInteger(size) || size < 0) {
+            throw new VaultError('Kích thước tệp trong phong bì không hợp lệ.', 'BAD_DROP_ENVELOPE');
+        }
+        const chunkSize = raw.chunkSize == null ? DEFAULT_CHUNK_BYTES : Number(raw.chunkSize);
+        const expectedChunks = countChunksForSize(size, chunkSize);
+        const totalChunks = Number(raw.totalChunks);
+        if (totalChunks !== expectedChunks) {
+            throw new VaultError('totalChunks trong phong bì không khớp với kích thước tệp.', 'BAD_DROP_ENVELOPE');
+        }
+
+        await createFileCipher({
+            fileKey: raw.fileKey,
+            blobId: raw.blobId,
+            noncePrefix: raw.noncePrefix,
+            chunkSize
+        });
+
+        const note = raw.note == null ? '' : String(raw.note).trim();
+        if (note.length > 500) {
+            throw new VaultError('Ghi chú gửi kèm không vượt quá 500 ký tự.', 'BAD_DROP_ENVELOPE');
+        }
+        const submittedAt = Number.isFinite(Number(raw.submittedAt)) ? Number(raw.submittedAt) : Date.now();
+
+        return {
+            schema: 1,
+            name,
+            mime,
+            size,
+            blobId: String(raw.blobId),
+            fileKey: String(raw.fileKey),
+            noncePrefix: String(raw.noncePrefix),
+            chunkSize,
+            totalChunks,
+            note,
+            submittedAt
+        };
+    }
+
+    async function deriveEnvelopeAesKey(sharedBits, ephPubBytes, recipientPubBytes) {
+        const c = subtle();
+        const ikm = await c.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+        return c.subtle.deriveKey(
+            {
+                name: 'HKDF',
+                hash: 'SHA-256',
+                salt: concatBytes([ephPubBytes, recipientPubBytes]),
+                info: new TextEncoder().encode(HKDF_INFO_DROP_ENVELOPE)
+            },
+            ikm,
+            { name: 'AES-GCM', length: KEY_BYTES * 8 },
+            false,
+            ['encrypt', 'decrypt']
+        );
+    }
+
+    /**
+     * Mã hoá phong bì nộp tệp (`0x07`) bằng ECIES (ECDH P-256 + HKDF-SHA256 + AES-256-GCM).
+     * Chỉ người giữ `recipientPrivKey` (chủ kho) mới giải mã được phong bì này.
+     */
+    async function encryptDropEnvelope(payload, recipientPubKey) {
+        const clean = await validateDropEnvelopePayload(payload);
+        const c = subtle();
+        const recipientPubBytes = normalizeDropPubKeyBytes(recipientPubKey);
+
+        let recipientPubCryptoKey;
+        try {
+            recipientPubCryptoKey = await c.subtle.importKey(
+                'raw',
+                recipientPubBytes,
+                { name: 'ECDH', namedCurve: 'P-256' },
+                false,
+                []
+            );
+        } catch {
+            throw new VaultError('Khoá công khai của chủ kho không hợp lệ.', 'BAD_KEY');
+        }
+
+        const ephPair = await c.subtle.generateKey(
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            ['deriveBits']
+        );
+        const ephPubBytes = new Uint8Array(await c.subtle.exportKey('raw', ephPair.publicKey));
+        const sharedBits = await c.subtle.deriveBits(
+            { name: 'ECDH', public: recipientPubCryptoKey },
+            ephPair.privateKey,
+            KEY_BYTES * 8
+        );
+
+        const envelopeKey = await deriveEnvelopeAesKey(sharedBits, ephPubBytes, recipientPubBytes);
+        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
+        const aad = concatBytes([Uint8Array.of(VERSION_DROP_ENVELOPE), ephPubBytes, recipientPubBytes]);
+        const plaintext = new TextEncoder().encode(JSON.stringify(clean));
+
+        const sealed = new Uint8Array(await c.subtle.encrypt(
+            {
+                name: 'AES-GCM',
+                iv,
+                additionalData: aad,
+                tagLength: TAG_BYTES * 8
+            },
+            envelopeKey,
+            plaintext
+        ));
+
+        const container = concatBytes([
+            Uint8Array.of(VERSION_DROP_ENVELOPE),
+            ephPubBytes,
+            iv,
+            sealed
+        ]);
+
+        return {
+            container,
+            blobId: clean.blobId
+        };
+    }
+
+    /**
+     * Giải mã phong bì nộp tệp (`0x07`) tại máy chủ kho bằng cặp khoá ECDH P-256 lưu trong kho.
+     */
+    async function decryptDropEnvelope(container, recipientPrivKey, recipientPubKey) {
+        const raw = toBytes(container, 'Phong bì hòm nhận tệp');
+        if (raw.length < MIN_DROP_ENVELOPE_BYTES) {
+            throw new VaultError('Phong bì hòm nhận tệp quá ngắn.', 'BAD_CONTAINER');
+        }
+        if (raw[0] !== VERSION_DROP_ENVELOPE) {
+            throw new VaultError(
+                'Phiên bản phong bì hòm nhận tệp không hỗ trợ: 0x' + raw[0].toString(16).padStart(2, '0') + '.',
+                'BAD_VERSION'
+            );
+        }
+
+        const c = subtle();
+        const recipientPubBytes = normalizeDropPubKeyBytes(recipientPubKey);
+        const recipientPrivBytes = normalizeDropPrivKeyBytes(recipientPrivKey);
+        const ephPubBytes = raw.slice(1, 1 + ECDH_PUB_BYTES);
+        const iv = raw.slice(1 + ECDH_PUB_BYTES, 1 + ECDH_PUB_BYTES + IV_BYTES);
+        const sealed = raw.slice(1 + ECDH_PUB_BYTES + IV_BYTES);
+
+        let ephPubKey;
+        let privCryptoKey;
+        try {
+            [ephPubKey, privCryptoKey] = await Promise.all([
+                c.subtle.importKey('raw', ephPubBytes, { name: 'ECDH', namedCurve: 'P-256' }, false, []),
+                c.subtle.importKey('pkcs8', recipientPrivBytes, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits'])
+            ]);
+        } catch {
+            throw new VaultError('Không thể giải mã phong bì hòm nhận tệp (sai khoá hoặc dữ liệu bị thay đổi).', 'AUTH_FAILED');
+        }
+
+        let plainBuf;
+        try {
+            const sharedBits = await c.subtle.deriveBits(
+                { name: 'ECDH', public: ephPubKey },
+                privCryptoKey,
+                KEY_BYTES * 8
+            );
+            const envelopeKey = await deriveEnvelopeAesKey(sharedBits, ephPubBytes, recipientPubBytes);
+            const aad = concatBytes([Uint8Array.of(VERSION_DROP_ENVELOPE), ephPubBytes, recipientPubBytes]);
+            plainBuf = await c.subtle.decrypt(
+                {
+                    name: 'AES-GCM',
+                    iv,
+                    additionalData: aad,
+                    tagLength: TAG_BYTES * 8
+                },
+                envelopeKey,
+                sealed
+            );
+        } catch {
+            throw new VaultError('Không thể giải mã phong bì hòm nhận tệp (sai khoá hoặc dữ liệu bị thay đổi).', 'AUTH_FAILED');
+        }
+
+        let parsed;
+        try {
+            parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+        } catch {
+            throw new VaultError('Drop Envelope JSON sau giải mã không hợp lệ.', 'BAD_CONTAINER');
+        }
+
+        return validateDropEnvelopePayload(parsed);
+    }
+
     function buildFileSnapshot(fileNode, savedAt) {
         const ver = Number.isInteger(fileNode.version) && fileNode.version >= 1 ? fileNode.version : 1;
         return {
@@ -1230,14 +1846,19 @@
         VERSION_CHUNK_PART,
         VERSION_DRIVE,
         VERSION_SHARE,
+        VERSION_DROP_ENVELOPE,
+        VERSION_DROP_INFO,
         DRIVE_ROOT_ID,
         KEY_BYTES,
         IV_BYTES,
         NONCE_PREFIX_BYTES,
         TAG_BYTES,
+        ECDH_PUB_BYTES,
         MIN_CONTAINER_BYTES,
         MIN_CHUNK_PART_BYTES,
+        MIN_DROP_ENVELOPE_BYTES,
         DEFAULT_CHUNK_BYTES,
+        DEFAULT_TRASH_RETENTION_MS,
         MAX_FILE_VERSIONS,
         MAX_RECENT_ACCESS,
         VaultError,
@@ -1246,12 +1867,15 @@
         sanitizeNodeName,
         collectSubtreeIds,
         buildFolderShareSubtree,
+        purgeExpiredTrashEntries,
         validateDriveNodes,
         pushFileVersionSnapshot,
         restoreFileVersion,
         deleteFileVersion,
         deriveKeys,
         deriveShareKeys,
+        generateDropKeyPair,
+        deriveDropKeys,
         createFileCipher,
         countChunksForSize,
         encryptChunk,
@@ -1260,6 +1884,10 @@
         decryptDriveManifest,
         encryptShareManifest,
         decryptShareManifest,
+        encryptDropInfo,
+        decryptDropInfo,
+        encryptDropEnvelope,
+        decryptDropEnvelope,
         splitAndEncryptBytes,
         decryptAndJoinChunks,
         bytesToBase64Url,

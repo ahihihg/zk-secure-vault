@@ -167,3 +167,32 @@ test('collectFolderEntries & normalizeZipPath: trích xuất đúng cây con, gi
     assert.throws(() => zkZip.normalizeZipPath('../escape.txt', false));
     assert.throws(() => zkZip.normalizeZipPath('a\\b.txt', false));
 });
+
+test('collectSelectedEntries: gộp nhiều tệp/thư mục, khử trùng thư mục con và đổi tên trùng cấp gốc', () => {
+    const nodes = [
+        { id: 'f_work', type: 'folder', parentId: 'root', name: 'Công việc' },
+        { id: 'f_sub', type: 'folder', parentId: 'f_work', name: 'Báo cáo' },
+        { id: 'f_empty', type: 'folder', parentId: 'root', name: 'Trống' },
+        { id: 'n_in', type: 'file', parentId: 'f_sub', name: 'ke-hoach.txt', size: 10 },
+        { id: 'n_dup1', type: 'file', parentId: 'f_work', name: 'readme.txt', size: 12 },
+        { id: 'n_dup2', type: 'file', parentId: 'root', name: 'readme.txt', size: 15 },
+        { id: 'n_other', type: 'file', parentId: 'root', name: 'bo-qua.txt', size: 20 }
+    ];
+
+    const entries = zkZip.collectSelectedEntries(nodes, ['f_work', 'f_sub', 'f_empty', 'n_dup1', 'n_dup2']);
+    assert.deepEqual(
+        entries.map((e) => ({ type: e.type, path: e.path })),
+        [
+            { type: 'file', path: 'Công việc/Báo cáo/ke-hoach.txt' },
+            { type: 'file', path: 'Công việc/readme.txt' },
+            { type: 'dir', path: 'Trống/' },
+            { type: 'file', path: 'readme.txt' }
+        ]
+    );
+
+    const dupTop = zkZip.collectSelectedEntries(nodes, ['n_dup1', 'n_dup2']);
+    assert.deepEqual(
+        dupTop.map((e) => e.path),
+        ['readme.txt', 'readme (1).txt']
+    );
+});

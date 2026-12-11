@@ -620,3 +620,239 @@ test('encryptDriveManifest / decryptDriveManifest lưu recentAccess kín, lọc 
     assert.equal(dec.recentAccess[0].nodeId, 'n_file_25');
     assert.equal(dec.recentAccess[0].openCount, 42);
 });
+
+test('deriveDropKeys tách miền và encryptDropInfo / decryptDropInfo (0x08)', async () => {
+    const token = zk.randomKey();
+    const dVault = await zk.deriveKeys(token);
+    const dShare = await zk.deriveShareKeys(token);
+    const dDrop = await zk.deriveDropKeys(token);
+
+    assert.notEqual(dDrop.dropId, dVault.id);
+    assert.notEqual(dDrop.dropId, dShare.shareId);
+    assert.notEqual(dDrop.authKeyB64, dVault.authKeyB64);
+    assert.notEqual(dDrop.authKeyB64, dShare.authKeyB64);
+
+    const kp = await zk.generateDropKeyPair();
+    assert.equal(kp.pubKeyBytes.length, zk.ECDH_PUB_BYTES);
+    assert.equal(kp.pubKeyBytes[0], 0x04);
+
+    const sealed = await zk.encryptDropInfo({
+        title: 'Nộp hồ sơ ứng viên 2026',
+        description: 'Chỉ chủ kho giải mã được tệp gửi lên.',
+        pubKey: kp.pubKeyB64
+    }, token);
+    assert.equal(sealed.container[0], zk.VERSION_DROP_INFO);
+    assert.equal(sealed.dropId, dDrop.dropId);
+
+    const textView = new TextDecoder('latin1').decode(sealed.container);
+    assert.equal(textView.includes('Nộp hồ sơ'), false);
+
+    const opened = await zk.decryptDropInfo(sealed.container, sealed.dropTokenB64);
+    assert.equal(opened.title, 'Nộp hồ sơ ứng viên 2026');
+    assert.equal(opened.description, 'Chỉ chủ kho giải mã được tệp gửi lên.');
+    assert.equal(opened.pubKey, kp.pubKeyB64);
+
+    const flipped = new Uint8Array(sealed.container);
+    flipped[18] ^= 0x01;
+    await assert.rejects(() => zk.decryptDropInfo(flipped, token), (e) => e.code === 'AUTH_FAILED');
+    await assert.rejects(() => zk.decryptDropInfo(sealed.container, zk.randomKey()), (e) => e.code === 'AUTH_FAILED');
+});
+
+test('encryptDropEnvelope / decryptDropEnvelope ECIES P-256 (0x07) & folderDrops trong Drive Manifest (0x05)', async () => {
+    const kp = await zk.generateDropKeyPair();
+    const wrongKp = await zk.generateDropKeyPair();
+
+    const fileBytes = new TextEncoder().encode('Hồ sơ bí mật tiếng Việt');
+    const split = await zk.splitAndEncryptBytes(fileBytes, { chunkSize: 1024 });
+
+    const envPayload = {
+        name: 'ho-so-ứng-viên.txt',
+        mime: 'text/plain',
+        size: split.size,
+        blobId: split.cipher.blobId,
+        fileKey: split.cipher.fileKey,
+        noncePrefix: split.cipher.noncePrefix,
+        chunkSize: 1024,
+        totalChunks: 1,
+        note: 'Ứng viên Nguyễn Văn A'
+    };
+
+    const env1 = await zk.encryptDropEnvelope(envPayload, kp.pubKeyB64);
+    const env2 = await zk.encryptDropEnvelope(envPayload, kp.pubKeyB64);
+    assert.equal(env1.container[0], zk.VERSION_DROP_ENVELOPE);
+    assert.ok(env1.container.length >= zk.MIN_DROP_ENVELOPE_BYTES);
+    assert.notDeepEqual(env1.container.slice(1, 66), env2.container.slice(1, 66));
+
+    const dec = await zk.decryptDropEnvelope(env1.container, kp.privKeyB64, kp.pubKeyB64);
+    assert.equal(dec.name, 'ho-so-ứng-viên.txt');
+    assert.equal(dec.blobId, split.cipher.blobId);
+    assert.equal(dec.fileKey, split.cipher.fileKey);
+    assert.equal(dec.note, 'Ứng viên Nguyễn Văn A');
+
+    const emptyCipher = await zk.createFileCipher({ chunkSize: 1024 });
+    const emptyEnv = await zk.encryptDropEnvelope({
+        name: 'rong.bin',
+        size: 0,
+        blobId: emptyCipher.blobId,
+        fileKey: emptyCipher.fileKey,
+        noncePrefix: emptyCipher.noncePrefix,
+        chunkSize: 1024,
+        totalChunks: 1
+    }, kp.pubKeyB64);
+    const decEmpty = await zk.decryptDropEnvelope(emptyEnv.container, kp.privKeyB64, kp.pubKeyB64);
+    assert.equal(decEmpty.size, 0);
+
+    await assert.rejects(
+        () => zk.decryptDropEnvelope(env1.container, wrongKp.privKeyB64, kp.pubKeyB64),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+    await assert.rejects(
+        () => zk.decryptDropEnvelope(env1.container, kp.privKeyB64, wrongKp.pubKeyB64),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+    const badEph = new Uint8Array(env1.container);
+    badEph[5] ^= 0xff;
+    await assert.rejects(
+        () => zk.decryptDropEnvelope(badEph, kp.privKeyB64, kp.pubKeyB64),
+        (e) => e.code === 'AUTH_FAILED'
+    );
+
+    const rootKey = zk.randomKey();
+    const dropRoot = await zk.deriveDropKeys(zk.randomKey());
+    const dropSub = await zk.deriveDropKeys(zk.randomKey());
+    const dropGone = await zk.deriveDropKeys(zk.randomKey());
+
+    const sealedDrive = await zk.encryptDriveManifest({
+        nodes: [{ id: 'f_inbox', type: 'folder', parentId: 'root', name: 'Nhận bài' }],
+        folderDrops: [
+            {
+                dropId: dropRoot.dropId,
+                folderId: 'root',
+                dropToken: dropRoot.dropTokenB64,
+                pubKey: kp.pubKeyB64,
+                privKey: kp.privKeyB64,
+                title: 'Hòm gốc',
+                description: ''
+            },
+            {
+                dropId: dropSub.dropId,
+                folderId: 'f_inbox',
+                dropToken: dropSub.dropTokenB64,
+                pubKey: kp.pubKeyB64,
+                privKey: kp.privKeyB64,
+                title: 'Hòm thư mục con',
+                description: 'Nộp trước thứ 6'
+            },
+            {
+                dropId: dropGone.dropId,
+                folderId: 'f_deleted',
+                dropToken: dropGone.dropTokenB64,
+                pubKey: kp.pubKeyB64,
+                privKey: kp.privKeyB64,
+                title: 'Thư mục không tồn tại',
+                description: ''
+            }
+        ]
+    }, rootKey);
+
+    assert.equal(sealedDrive.folderDrops.length, 2);
+    const decDrive = await zk.decryptDriveManifest(sealedDrive.container, rootKey);
+    assert.equal(decDrive.folderDrops.length, 2);
+    assert.equal(decDrive.folderDrops.some((d) => d.dropId === dropRoot.dropId && d.folderId === 'root'), true);
+    assert.equal(decDrive.folderDrops.some((d) => d.dropId === dropSub.dropId && d.folderId === 'f_inbox'), true);
+});
+
+test('encryptDriveManifest / decryptDriveManifest lưu fileShares, trash[] (kèm versions) & purgeExpiredTrashEntries', async () => {
+    const rootKey = zk.randomKey();
+    const sActive = await zk.splitAndEncryptBytes(new TextEncoder().encode('Đang dùng'), { chunkSize: 1024 });
+    const sTrashOld = await zk.splitAndEncryptBytes(new TextEncoder().encode('Trong thùng rác v1'), { chunkSize: 1024 });
+    const sTrash = await zk.splitAndEncryptBytes(new TextEncoder().encode('Trong thùng rác v2'), { chunkSize: 1024 });
+
+    let trashedFile = {
+        id: 'n_trash', type: 'file', parentId: 'f_old', name: 'rac.txt',
+        mime: 'text/plain', size: sTrashOld.size, blobId: sTrashOld.cipher.blobId,
+        fileKey: sTrashOld.cipher.fileKey, noncePrefix: sTrashOld.cipher.noncePrefix,
+        chunkSize: 1024, totalChunks: 1, createdAt: 1000, updatedAt: 1000
+    };
+    trashedFile = zk.pushFileVersionSnapshot(trashedFile, {
+        mime: 'text/plain', size: sTrash.size, blobId: sTrash.cipher.blobId,
+        fileKey: sTrash.cipher.fileKey, noncePrefix: sTrash.cipher.noncePrefix,
+        chunkSize: 1024, totalChunks: 1, updatedAt: 2000
+    });
+
+    const shareKey1 = zk.randomKey();
+    const d1 = await zk.deriveShareKeys(shareKey1);
+    const shareKeyRemoved = zk.randomKey();
+    const dRemoved = await zk.deriveShareKeys(shareKeyRemoved);
+    const fakeRemovedBlob = '0123456789abcdef0123456789abcdef';
+
+    const nowTs = 10_000_000;
+    const sealed = await zk.encryptDriveManifest({
+        nodes: [{
+            id: 'n_active', type: 'file', parentId: 'root', name: 'active.txt',
+            mime: 'text/plain', size: sActive.size, blobId: sActive.cipher.blobId,
+            fileKey: sActive.cipher.fileKey, noncePrefix: sActive.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        }],
+        fileShares: [
+            {
+                shareId: d1.shareId,
+                blobId: sActive.cipher.blobId,
+                nodeId: 'n_active',
+                shareKey: zk.bytesToBase64Url(shareKey1),
+                createdAt: nowTs
+            },
+            {
+                shareId: dRemoved.shareId,
+                blobId: fakeRemovedBlob,
+                nodeId: 'n_gone',
+                shareKey: zk.bytesToBase64Url(shareKeyRemoved),
+                createdAt: nowTs
+            }
+        ],
+        trash: [
+            {
+                id: 't_keep',
+                deletedAt: nowTs - 1000,
+                purgeAt: nowTs + 60_000,
+                originalParentId: 'root',
+                originalPath: 'Kho gốc',
+                rootNodeId: 'f_old',
+                nodes: [
+                    { id: 'f_old', type: 'folder', parentId: 'root', name: 'Thư mục cũ' },
+                    trashedFile
+                ]
+            },
+            {
+                id: 't_expired',
+                deletedAt: nowTs - 100_000,
+                purgeAt: nowTs - 1,
+                originalParentId: 'root',
+                originalPath: 'Kho gốc',
+                rootNodeId: 'f_old_2',
+                nodes: [{ id: 'f_old_2', type: 'folder', parentId: 'root', name: 'Hết hạn' }]
+            }
+        ]
+    }, rootKey);
+
+    assert.equal(sealed.fileShares.length, 1);
+    assert.equal(sealed.fileShares[0].shareId, d1.shareId);
+    assert.deepEqual(sealed.activeBlobIds, [sActive.cipher.blobId]);
+    assert.equal(sealed.trashBlobIds.includes(sTrash.cipher.blobId), true);
+    assert.equal(sealed.trashBlobIds.includes(sTrashOld.cipher.blobId), true);
+    // blobIds phải chứa cả tệp đang hoạt động lẫn tệp (cùng lịch sử versions) trong Thùng rác
+    assert.equal(sealed.blobIds.includes(sActive.cipher.blobId), true);
+    assert.equal(sealed.blobIds.includes(sTrash.cipher.blobId), true);
+    assert.equal(sealed.blobIds.includes(sTrashOld.cipher.blobId), true);
+
+    const dec = await zk.decryptDriveManifest(sealed.container, rootKey);
+    assert.equal(dec.fileShares.length, 1);
+    assert.equal(dec.trash.length, 2);
+    assert.equal(dec.trash[0].originalPath, 'Kho gốc');
+
+    const { activeTrash, expiredTrash } = zk.purgeExpiredTrashEntries(dec.trash, nowTs);
+    assert.equal(activeTrash.length, 1);
+    assert.equal(activeTrash[0].id, 't_keep');
+    assert.equal(expiredTrash.length, 1);
+    assert.equal(expiredTrash[0].id, 't_expired');
+});

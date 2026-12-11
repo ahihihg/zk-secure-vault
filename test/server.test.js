@@ -1202,3 +1202,576 @@ test('Lịch sử phiên bản tệp: giữ sống khối phiên bản cũ, khô
         await s.close();
     }
 });
+
+test('Hòm nhận tệp Zero-Knowledge (0x07/0x08): gửi ẩn danh nhiều khối, bảo vệ khối chờ, cách ly quyền & thu hồi', async () => {
+    let clock = 5_000_000;
+    const s = await startServer({ now: () => clock });
+    try {
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+
+        // 1. Chủ kho tạo kho có sẵn 1 tệp + 1 thư mục đích cho Hòm nhận tệp
+        const existingBytes = new TextEncoder().encode('Tệp riêng tư của chủ kho');
+        const existingSplit = await zk.splitAndEncryptBytes(existingBytes, { chunkSize: 1024 });
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${existingSplit.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64),
+                body: existingSplit.parts[0]
+            })).status,
+            201
+        );
+
+        const kp = await zk.generateDropKeyPair();
+        const dropToken = zk.randomKey();
+        const dropDerived = await zk.deriveDropKeys(dropToken);
+        const dropInfoSealed = await zk.encryptDropInfo({
+            title: 'Hòm nộp bài tập',
+            description: 'Gửi qua kênh mã hoá một chiều',
+            pubKey: kp.pubKeyB64,
+            createdAt: clock
+        }, dropToken);
+
+        const initNodes = [
+            { id: 'f_drop', type: 'folder', parentId: 'root', name: 'Bài nộp' },
+            {
+                id: 'n_priv', type: 'file', parentId: 'root', name: 'rieng-tu.txt',
+                mime: 'text/plain', size: existingSplit.size, blobId: existingSplit.cipher.blobId,
+                fileKey: existingSplit.cipher.fileKey, noncePrefix: existingSplit.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }
+        ];
+        const drive0 = await zk.encryptDriveManifest({
+            nodes: initNodes,
+            folderDrops: [{
+                dropId: dropInfoSealed.dropId,
+                folderId: 'f_drop',
+                dropToken: dropInfoSealed.dropTokenB64,
+                pubKey: kp.pubKeyB64,
+                privKey: kp.privKeyB64,
+                title: 'Hòm nộp bài tập',
+                description: 'Gửi qua kênh mã hoá một chiều',
+                createdAt: clock
+            }]
+        }, rootKey);
+
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, { 'X-ZKV-Blob-Ids': drive0.blobIds.join(',') }),
+                body: drive0.container
+            })).status,
+            201
+        );
+
+        const createDropRes = await fetch(`${s.base}/api/drop`, {
+            method: 'POST',
+            headers: auth(owner.authKeyB64, {
+                'X-ZKV-Drop-Id': dropInfoSealed.dropId,
+                'X-ZKV-TTL': '3600',
+                'X-ZKV-Drop-Max-Items': '10'
+            }),
+            body: dropInfoSealed.container
+        });
+        assert.equal(createDropRes.status, 201);
+
+        const listDrops = await (await fetch(`${s.base}/api/drops`, { headers: auth(owner.authKeyB64) })).json();
+        assert.equal(listDrops.drops.length, 1);
+        assert.equal(listDrops.drops[0].dropId, dropInfoSealed.dropId);
+
+        // 2. Người gửi mở link #d=... -> lấy thông tin 0x08 & kiểm tra cách ly quyền tuyệt đối
+        const getDropRes = await fetch(`${s.base}/api/drop`, { headers: auth(dropDerived.authKeyB64) });
+        assert.equal(getDropRes.status, 200);
+        assert.equal(getDropRes.headers.get('x-zkv-drop-remaining-items'), '10');
+        const openedDropInfo = await zk.decryptDropInfo(new Uint8Array(await getDropRes.arrayBuffer()), dropToken);
+        assert.equal(openedDropInfo.title, 'Hòm nộp bài tập');
+
+        assert.equal((await fetch(`${s.base}/api/secret`, { headers: auth(dropDerived.authKeyB64) })).status, 404);
+        assert.equal((await fetch(`${s.base}/api/drop/items`, { headers: auth(dropDerived.authKeyB64) })).status, 404);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${existingSplit.cipher.blobId}&index=0`, {
+                headers: auth(dropDerived.authKeyB64)
+            })).status,
+            404
+        );
+
+        // Chặn ghi đè blobId đang thuộc kho chủ
+        assert.equal(
+            (await fetch(`${s.base}/api/drop/chunk?blobId=${existingSplit.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(dropDerived.authKeyB64),
+                body: existingSplit.parts[0]
+            })).status,
+            409
+        );
+
+        // 3. Người gửi tải lên tệp đa khối (2.500 byte = 3 khối) + nộp phong bì 0x07
+        const submitBytes1 = new Uint8Array(2500);
+        for (let i = 0; i < submitBytes1.length; i++) submitBytes1[i] = (i * 19 + 5) & 0xff;
+        const dropSplit1 = await zk.splitAndEncryptBytes(submitBytes1, { chunkSize: 1024 });
+        for (let idx = 0; idx < dropSplit1.parts.length; idx++) {
+            const cRes = await fetch(`${s.base}/api/drop/chunk?blobId=${dropSplit1.cipher.blobId}&index=${idx}`, {
+                method: 'PUT',
+                headers: auth(dropDerived.authKeyB64),
+                body: dropSplit1.parts[idx]
+            });
+            assert.equal(cRes.status, 201);
+        }
+
+        const env1 = await zk.encryptDropEnvelope({
+            name: 'bai-nop-1.bin',
+            mime: 'application/octet-stream',
+            size: submitBytes1.length,
+            blobId: dropSplit1.cipher.blobId,
+            fileKey: dropSplit1.cipher.fileKey,
+            noncePrefix: dropSplit1.cipher.noncePrefix,
+            chunkSize: 1024,
+            totalChunks: dropSplit1.parts.length,
+            note: 'Sinh viên 01',
+            submittedAt: clock
+        }, openedDropInfo.pubKey);
+
+        const subRes1 = await fetch(`${s.base}/api/drop/submit`, {
+            method: 'POST',
+            headers: auth(dropDerived.authKeyB64, { 'X-ZKV-Blob-Id': dropSplit1.cipher.blobId }),
+            body: env1.container
+        });
+        assert.equal(subRes1.status, 201);
+        const subJson1 = await subRes1.json();
+
+        assert.equal(
+            (await fetch(`${s.base}/api/drop/chunk?blobId=${dropSplit1.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(dropDerived.authKeyB64),
+                body: dropSplit1.parts[0]
+            })).status,
+            409
+        );
+
+        // 4. Chủ kho sửa kho (chưa nhập dropSplit1) -> server KHÔNG được xoá nhầm các khối đang chờ của dropSplit1!
+        const driveEdit = await zk.encryptDriveManifest({
+            nodes: initNodes.concat([{ id: 'f_extra', type: 'folder', parentId: 'root', name: 'Ghi chú thêm' }]),
+            folderDrops: drive0.folderDrops
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Blob-Ids': existingSplit.cipher.blobId,
+                    'X-ZKV-If-Version': '1'
+                }),
+                body: driveEdit.container
+            })).status,
+            200
+        );
+
+        // 5. Chủ kho lấy danh sách chờ, giải mã phong bì 0x07, nhập vào Drive Manifest & keepBlob=1
+        const itemsRes = await fetch(`${s.base}/api/drop/items`, { headers: auth(owner.authKeyB64) });
+        assert.equal(itemsRes.status, 200);
+        const itemsJson = await itemsRes.json();
+        assert.equal(itemsJson.items.length, 1);
+        assert.equal(itemsJson.items[0].itemId, subJson1.itemId);
+
+        const decEnv1 = await zk.decryptDropEnvelope(
+            zk.base64UrlToBytes(itemsJson.items[0].envelopeB64),
+            kp.privKeyB64,
+            kp.pubKeyB64
+        );
+        assert.equal(decEnv1.name, 'bai-nop-1.bin');
+        assert.equal(decEnv1.note, 'Sinh viên 01');
+
+        const driveImported = await zk.encryptDriveManifest({
+            nodes: initNodes.concat([{
+                id: 'n_drop_1', type: 'file', parentId: 'f_drop', name: decEnv1.name,
+                mime: decEnv1.mime, size: decEnv1.size, blobId: decEnv1.blobId,
+                fileKey: decEnv1.fileKey, noncePrefix: decEnv1.noncePrefix,
+                chunkSize: decEnv1.chunkSize, totalChunks: decEnv1.totalChunks
+            }]),
+            folderDrops: drive0.folderDrops
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Blob-Ids': driveImported.blobIds.join(','),
+                    'X-ZKV-If-Version': '2'
+                }),
+                body: driveImported.container
+            })).status,
+            200
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/drop/item?itemId=${subJson1.itemId}&keepBlob=1`, {
+                method: 'DELETE',
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+
+        const downloadedParts = [];
+        for (let idx = 0; idx < 3; idx++) {
+            const pRes = await fetch(`${s.base}/api/secret/chunk?blobId=${decEnv1.blobId}&index=${idx}`, {
+                headers: auth(owner.authKeyB64)
+            });
+            assert.equal(pRes.status, 200);
+            downloadedParts.push(new Uint8Array(await pRes.arrayBuffer()));
+        }
+        const joined1 = await zk.decryptAndJoinChunks(downloadedParts, decEnv1);
+        assert.deepEqual(joined1, submitBytes1);
+
+        // 6. Người gửi gửi thêm tệp thứ 2 -> Chủ kho Từ chối (xoá cả khối dữ liệu)
+        const submitBytes2 = new TextEncoder().encode('Tệp rác cần từ chối');
+        const dropSplit2 = await zk.splitAndEncryptBytes(submitBytes2, { chunkSize: 1024 });
+        assert.equal(
+            (await fetch(`${s.base}/api/drop/chunk?blobId=${dropSplit2.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(dropDerived.authKeyB64),
+                body: dropSplit2.parts[0]
+            })).status,
+            201
+        );
+        const env2 = await zk.encryptDropEnvelope({
+            name: 'spam.txt', size: submitBytes2.length, blobId: dropSplit2.cipher.blobId,
+            fileKey: dropSplit2.cipher.fileKey, noncePrefix: dropSplit2.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        }, kp.pubKeyB64);
+        const subJson2 = await (await fetch(`${s.base}/api/drop/submit`, {
+            method: 'POST',
+            headers: auth(dropDerived.authKeyB64, { 'X-ZKV-Blob-Id': dropSplit2.cipher.blobId }),
+            body: env2.container
+        })).json();
+
+        assert.equal(
+            (await fetch(`${s.base}/api/drop/item?itemId=${subJson2.itemId}`, {
+                method: 'DELETE',
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+        const chunks2 = await (await fetch(`${s.base}/api/secret/chunks?blobId=${dropSplit2.cipher.blobId}`, {
+            headers: auth(owner.authKeyB64)
+        })).json();
+        assert.deepEqual(chunks2.uploadedIndices, []);
+
+        // 7. Người gửi gửi tệp thứ 3 -> Chủ kho Thu hồi Hòm nhận -> dọn tệp chờ, giữ nguyên tệp 1 đã nhập
+        const dropSplit3 = await zk.splitAndEncryptBytes(new TextEncoder().encode('Tệp chờ khi thu hồi'), { chunkSize: 1024 });
+        assert.equal(
+            (await fetch(`${s.base}/api/drop/chunk?blobId=${dropSplit3.cipher.blobId}&index=0`, {
+                method: 'PUT',
+                headers: auth(dropDerived.authKeyB64),
+                body: dropSplit3.parts[0]
+            })).status,
+            201
+        );
+        const env3 = await zk.encryptDropEnvelope({
+            name: 'cho-duyet.txt', size: 22, blobId: dropSplit3.cipher.blobId,
+            fileKey: dropSplit3.cipher.fileKey, noncePrefix: dropSplit3.cipher.noncePrefix,
+            chunkSize: 1024, totalChunks: 1
+        }, kp.pubKeyB64);
+        await fetch(`${s.base}/api/drop/submit`, {
+            method: 'POST',
+            headers: auth(dropDerived.authKeyB64, { 'X-ZKV-Blob-Id': dropSplit3.cipher.blobId }),
+            body: env3.container
+        });
+
+        assert.equal(
+            (await fetch(`${s.base}/api/drop?dropId=${dropInfoSealed.dropId}`, {
+                method: 'DELETE',
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+        assert.equal((await fetch(`${s.base}/api/drop`, { headers: auth(dropDerived.authKeyB64) })).status, 404);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${dropSplit3.cipher.blobId}&index=0`, {
+                method: 'GET',
+                headers: auth(owner.authKeyB64)
+            })).status,
+            404
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${decEnv1.blobId}&index=0`, {
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+    } finally {
+        await s.close();
+    }
+});
+
+test('Quản lý chia sẻ tập trung (DELETE /api/shares) & Vòng đời Thùng rác (giữ khối khi Soft Delete, dọn sạch khi Empty Trash)', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+
+        const f1Bytes = new TextEncoder().encode('Tệp 1');
+        const split1 = await zk.splitAndEncryptBytes(f1Bytes, { chunkSize: 1024 });
+        const f2Bytes = new TextEncoder().encode('Tệp 2');
+        const split2 = await zk.splitAndEncryptBytes(f2Bytes, { chunkSize: 1024 });
+
+        for (const sp of [split1, split2]) {
+            assert.equal(
+                (await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                    method: 'PUT',
+                    headers: auth(owner.authKeyB64),
+                    body: sp.parts[0]
+                })).status,
+                201
+            );
+        }
+
+        const drive1 = await zk.encryptDriveManifest({
+            nodes: [
+                { id: 'f_dir', type: 'folder', parentId: 'root', name: 'Thư mục' },
+                {
+                    id: 'n_1', type: 'file', parentId: 'root', name: 'tep1.txt',
+                    mime: 'text/plain', size: split1.size, blobId: split1.cipher.blobId,
+                    fileKey: split1.cipher.fileKey, noncePrefix: split1.cipher.noncePrefix,
+                    chunkSize: 1024, totalChunks: 1
+                },
+                {
+                    id: 'n_2', type: 'file', parentId: 'f_dir', name: 'tep2.txt',
+                    mime: 'text/plain', size: split2.size, blobId: split2.cipher.blobId,
+                    fileKey: split2.cipher.fileKey, noncePrefix: split2.cipher.noncePrefix,
+                    chunkSize: 1024, totalChunks: 1
+                }
+            ]
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, { 'X-ZKV-Blob-Ids': drive1.blobIds.join(',') }),
+                body: drive1.container
+            })).status,
+            201
+        );
+
+        const kFile = zk.randomKey();
+        const sFile = await zk.encryptShareManifest({
+            kind: 'file', mode: 'ro', nodeId: 'n_1', name: 'tep1.txt', mime: 'text/plain',
+            size: split1.size, blobId: split1.cipher.blobId, fileKey: split1.cipher.fileKey,
+            noncePrefix: split1.cipher.noncePrefix, chunkSize: 1024, totalChunks: 1
+        }, kFile);
+        assert.equal(
+            (await fetch(`${s.base}/api/share`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Share-Id': sFile.shareId,
+                    'X-ZKV-Share-Kind': 'file',
+                    'X-ZKV-Blob-Id': split1.cipher.blobId
+                }),
+                body: sFile.container
+            })).status,
+            201
+        );
+
+        const kDir = zk.randomKey();
+        const sDir = await zk.encryptShareManifest({
+            kind: 'folder', mode: 'ro', rootFolderId: 'f_dir', name: 'Thư mục',
+            nodes: [{
+                id: 'n_2', type: 'file', parentId: 'root', name: 'tep2.txt',
+                mime: 'text/plain', size: split2.size, blobId: split2.cipher.blobId,
+                fileKey: split2.cipher.fileKey, noncePrefix: split2.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, kDir);
+        assert.equal(
+            (await fetch(`${s.base}/api/share`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Share-Id': sDir.shareId,
+                    'X-ZKV-Share-Kind': 'folder',
+                    'X-ZKV-Blob-Ids': split2.cipher.blobId
+                }),
+                body: sDir.container
+            })).status,
+            201
+        );
+
+        const delAll = await fetch(`${s.base}/api/shares`, {
+            method: 'DELETE',
+            headers: auth(owner.authKeyB64)
+        });
+        assert.equal(delAll.status, 200);
+        const delJson = await delAll.json();
+        assert.equal(delJson.revokedCount, 2);
+        const listAfter = await (await fetch(`${s.base}/api/shares`, { headers: auth(owner.authKeyB64) })).json();
+        assert.deepEqual(listAfter.shares, []);
+
+        const driveTrashed = await zk.encryptDriveManifest({
+            nodes: [
+                { id: 'f_dir', type: 'folder', parentId: 'root', name: 'Thư mục' },
+                {
+                    id: 'n_2', type: 'file', parentId: 'f_dir', name: 'tep2.txt',
+                    mime: 'text/plain', size: split2.size, blobId: split2.cipher.blobId,
+                    fileKey: split2.cipher.fileKey, noncePrefix: split2.cipher.noncePrefix,
+                    chunkSize: 1024, totalChunks: 1
+                }
+            ],
+            trash: [{
+                id: 't_1',
+                deletedAt: 1000,
+                purgeAt: 9_999_999_999,
+                originalParentId: 'root',
+                originalPath: 'Kho gốc',
+                rootNodeId: 'n_1',
+                nodes: [{
+                    id: 'n_1', type: 'file', parentId: 'root', name: 'tep1.txt',
+                    mime: 'text/plain', size: split1.size, blobId: split1.cipher.blobId,
+                    fileKey: split1.cipher.fileKey, noncePrefix: split1.cipher.noncePrefix,
+                    chunkSize: 1024, totalChunks: 1
+                }]
+            }]
+        }, rootKey);
+        assert.equal(driveTrashed.blobIds.length, 2);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Blob-Ids': driveTrashed.blobIds.join(','),
+                    'X-ZKV-If-Version': '1'
+                }),
+                body: driveTrashed.container
+            })).status,
+            200
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${split1.cipher.blobId}&index=0`, {
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+
+        const driveEmptied = await zk.encryptDriveManifest({
+            nodes: [
+                { id: 'f_dir', type: 'folder', parentId: 'root', name: 'Thư mục' },
+                {
+                    id: 'n_2', type: 'file', parentId: 'f_dir', name: 'tep2.txt',
+                    mime: 'text/plain', size: split2.size, blobId: split2.cipher.blobId,
+                    fileKey: split2.cipher.fileKey, noncePrefix: split2.cipher.noncePrefix,
+                    chunkSize: 1024, totalChunks: 1
+                }
+            ],
+            trash: []
+        }, rootKey);
+        assert.equal(driveEmptied.blobIds.length, 1);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Blob-Ids': driveEmptied.blobIds.join(','),
+                    'X-ZKV-If-Version': '2'
+                }),
+                body: driveEmptied.container
+            })).status,
+            200
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${split1.cipher.blobId}&index=0`, {
+                headers: auth(owner.authKeyB64)
+            })).status,
+            404
+        );
+    } finally {
+        await s.close();
+    }
+});
+
+test('Hardening audit: HEAD tĩnh, URL lỗi mã hoá 400, PATCH expiry không gia hạn khối mồ côi & TRUST_PROXY', async () => {
+    let clock = 2_000_000;
+    const s = await startServer({ now: () => clock });
+    try {
+        const headRes = await fetch(s.base + '/', { method: 'HEAD' });
+        assert.equal(headRes.status, 200);
+        assert.ok(Number(headRes.headers.get('content-length')) > 0);
+        assert.equal((await headRes.text()).length, 0);
+
+        const badUri = await fetch(s.base + '/%E0%A4%A');
+        assert.equal(badUri.status, 400);
+
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+        const committedSplit = await zk.splitAndEncryptBytes(new TextEncoder().encode('Đã gắn'), { chunkSize: 1024 });
+        const orphanSplit = await zk.splitAndEncryptBytes(new TextEncoder().encode('Tải dở'), { chunkSize: 1024 });
+
+        for (const sp of [committedSplit, orphanSplit]) {
+            assert.equal(
+                (await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                    method: 'PUT',
+                    headers: auth(owner.authKeyB64),
+                    body: sp.parts[0]
+                })).status,
+                201
+            );
+        }
+
+        const drive = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_c', type: 'file', parentId: 'root', name: 'attached.txt',
+                mime: 'text/plain', size: committedSplit.size, blobId: committedSplit.cipher.blobId,
+                fileKey: committedSplit.cipher.fileKey, noncePrefix: committedSplit.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Blob-Ids': committedSplit.cipher.blobId,
+                    'X-ZKV-TTL': '3600'
+                }),
+                body: drive.container
+            })).status,
+            201
+        );
+
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/expiry`, {
+                method: 'PATCH',
+                headers: auth(owner.authKeyB64, { 'X-ZKV-TTL': '0' })
+            })).status,
+            200
+        );
+
+        clock += 25 * 3600 * 1000;
+        s.vault.sweepExpired();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${orphanSplit.cipher.blobId}&index=0`, {
+                headers: auth(owner.authKeyB64)
+            })).status,
+            404
+        );
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${committedSplit.cipher.blobId}&index=0`, {
+                headers: auth(owner.authKeyB64)
+            })).status,
+            200
+        );
+    } finally {
+        await s.close();
+    }
+
+    const sProxy = await startServer({ trustProxy: true, rateMaxPost: 1 });
+    try {
+        const res1 = await fetch(`${sProxy.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '203.0.113.10' }
+        });
+        assert.equal(res1.status, 401);
+        const res2 = await fetch(`${sProxy.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '203.0.113.10' }
+        });
+        assert.equal(res2.status, 429);
+        const resOtherIp = await fetch(`${sProxy.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '203.0.113.20' }
+        });
+        assert.equal(resOtherIp.status, 401);
+    } finally {
+        await sProxy.close();
+    }
+});

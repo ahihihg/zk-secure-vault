@@ -21,7 +21,8 @@ const DEFAULTS = {
     bucket: process.env.S3_BUCKET || 'zk-vault',
     region: process.env.S3_REGION || 'us-east-1',
     accessKey: process.env.S3_ACCESS_KEY || process.env.MINIO_ROOT_USER || 'minioadmin',
-    secretKey: process.env.S3_SECRET_KEY || process.env.MINIO_ROOT_PASSWORD || 'minioadmin'
+    secretKey: process.env.S3_SECRET_KEY || process.env.MINIO_ROOT_PASSWORD || 'minioadmin',
+    requestTimeoutMs: Number(process.env.S3_TIMEOUT_MS || 30000)
 };
 
 function sha256Hex(data) {
@@ -115,15 +116,22 @@ function createS3Client(options = {}) {
         return { url, headers };
     }
 
+    function requestSignal() {
+        if (cfg.requestTimeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+            return AbortSignal.timeout(cfg.requestTimeoutMs);
+        }
+        return undefined;
+    }
+
     /** Kiểm tra và tự động tạo bucket trên MinIO nếu chưa tồn tại. */
     async function ensureBucket() {
         const headReq = signRequest('HEAD', '');
-        const headRes = await fetch(headReq.url, { method: 'HEAD', headers: headReq.headers });
+        const headRes = await fetch(headReq.url, { method: 'HEAD', headers: headReq.headers, signal: requestSignal() });
         if (headRes.status === 200) return true;
 
         if (headRes.status === 404) {
             const putReq = signRequest('PUT', '');
-            const putRes = await fetch(putReq.url, { method: 'PUT', headers: putReq.headers });
+            const putRes = await fetch(putReq.url, { method: 'PUT', headers: putReq.headers, signal: requestSignal() });
             if (putRes.status === 200 || putRes.status === 409) return true;
             throw new Error(`Không thể tạo bucket "${cfg.bucket}" trên MinIO (HTTP ${putRes.status}).`);
         }
@@ -138,7 +146,8 @@ function createS3Client(options = {}) {
         const res = await fetch(req.url, {
             method: 'PUT',
             headers: req.headers,
-            body: buf
+            body: buf,
+            signal: requestSignal()
         });
         if (!res.ok) {
             const text = await res.text().catch(() => '');
@@ -152,7 +161,8 @@ function createS3Client(options = {}) {
         const req = signRequest('GET', objectKey);
         const res = await fetch(req.url, {
             method: 'GET',
-            headers: req.headers
+            headers: req.headers,
+            signal: requestSignal()
         });
         if (res.status === 404) return null;
         if (!res.ok) {
@@ -166,7 +176,8 @@ function createS3Client(options = {}) {
         const req = signRequest('DELETE', objectKey);
         const res = await fetch(req.url, {
             method: 'DELETE',
-            headers: req.headers
+            headers: req.headers,
+            signal: requestSignal()
         });
         if (res.status === 204 || res.status === 200 || res.status === 404) return true;
         throw new Error(`MinIO DELETE thất bại (HTTP ${res.status}).`);

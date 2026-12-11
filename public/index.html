@@ -159,6 +159,32 @@
                 <div class="rail-tree-section">
                     <div class="rail-section-label">Thư mục</div>
                     <nav class="rail-tree" id="driveFolderTree" aria-label="Cây thư mục kho"></nav>
+
+                    <div class="rail-section-label rail-manage-label">Quản lý</div>
+                    <div class="rail-manage-nav">
+                        <button class="tree-item rail-manage-btn" id="driveShareDashBtn" type="button">
+                            <span class="tree-item-left">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                                </svg>
+                                <span class="tree-item-name">Liên kết chia sẻ</span>
+                            </span>
+                            <span class="tree-item-count" id="driveShareDashCount" hidden>0</span>
+                        </button>
+                        <button class="tree-item rail-manage-btn" id="driveTrashNavBtn" type="button">
+                            <span class="tree-item-left">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="3 6 5 6 21 6"/>
+                                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                                    <path d="M10 11v6"/>
+                                    <path d="M14 11v6"/>
+                                </svg>
+                                <span class="tree-item-name">Thùng rác</span>
+                            </span>
+                            <span class="tree-item-count" id="driveTrashCount" hidden>0</span>
+                        </button>
+                    </div>
                 </div>
 
                 <div class="rail-footer">
@@ -219,7 +245,19 @@
                     <div class="content-header">
                         <nav class="breadcrumb" id="driveBreadcrumb" aria-label="Đường dẫn thư mục"></nav>
                         <div class="toolbar-btns">
-                            <div class="view-toggle" role="group" aria-label="Chế độ hiển thị">
+                            <div class="trash-toolbar-btns" id="trashToolbar" hidden>
+                                <button class="btn btn-ghost btn-sm" id="trashRestoreAllBtn" type="button">Khôi phục tất cả</button>
+                                <button class="btn btn-danger btn-sm" id="trashEmptyBtn" type="button">Dọn thùng rác</button>
+                            </div>
+                            <button class="btn btn-ghost btn-sm" id="driveDropBoxBtn" type="button" title="Tạo hoặc quản lý Hòm nhận tệp (người ngoài chỉ gửi lên, không xem kho)">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/>
+                                    <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
+                                </svg>
+                                Hòm nhận tệp
+                                <span class="drop-badge-count" id="driveDropBadge" hidden>0</span>
+                            </button>
+                            <div class="view-toggle" id="driveViewToggle" role="group" aria-label="Chế độ hiển thị">
                                 <button class="view-toggle-btn is-active" id="viewGridBtn" type="button" title="Hiển thị dạng khối (Lưới)" aria-label="Hiển thị dạng khối" aria-pressed="true">
                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                                         <rect x="3" y="3" width="7" height="7" rx="1"/>
@@ -259,6 +297,18 @@
 
                     <div id="workspaceFeedbackMount"></div>
 
+                    <!-- Thanh thông báo & duyệt tệp gửi vào Hòm nhận tệp -->
+                    <div class="drop-inbox-banner" id="dropInboxBanner" hidden>
+                        <span class="drop-inbox-summary" id="dropInboxSummary"></span>
+                        <div class="drop-inbox-actions">
+                            <button class="btn btn-ghost btn-sm" id="dropInboxToggleBtn" type="button">Xem &amp; duyệt</button>
+                            <button class="btn btn-primary btn-sm" id="dropInboxImportAllBtn" type="button">Nhập tất cả</button>
+                        </div>
+                    </div>
+                    <div class="drop-inbox-panel" id="dropInboxPanel" hidden>
+                        <div class="drop-inbox-list" id="dropInboxList"></div>
+                    </div>
+
                     <div class="filter-bar" id="driveFilterBar">
                         <div class="filter-chips" role="group" aria-label="Lọc theo loại mục">
                             <button class="filter-chip is-active" type="button" data-filter="all">Tất cả</button>
@@ -268,7 +318,13 @@
                             <button class="filter-chip" type="button" data-filter="pdf">PDF</button>
                             <button class="filter-chip" type="button" data-filter="other">Khác</button>
                         </div>
-                        <span class="search-summary" id="searchResultSummary" hidden></span>
+                        <div class="filter-bar-right">
+                            <span class="search-summary" id="searchResultSummary" hidden></span>
+                            <label class="filter-select-all" id="driveSelectAllWrap">
+                                <input type="checkbox" id="driveSelectAllCb" class="drive-checkbox" aria-label="Chọn tất cả mục đang hiển thị">
+                                <span>Chọn tất cả</span>
+                            </label>
+                        </div>
                     </div>
 
                     <!-- Thanh thao tác nhanh: Tạo thư mục / Đổi tên / Di chuyển -->
@@ -327,6 +383,19 @@
                         </div>
                         <div class="recent-grid" id="recentList"></div>
                     </section>
+
+                    <!-- Thanh thao tác hàng loạt khi chọn nhiều mục -->
+                    <div class="batch-action-bar" id="batchActionBar" hidden>
+                        <span class="batch-count" id="batchSelectedCount">Đã chọn 0 mục</span>
+                        <div class="batch-actions">
+                            <button class="btn btn-primary btn-sm" id="batchZipBtn" type="button">Tải .zip</button>
+                            <button class="btn btn-ghost btn-sm" id="batchMoveBtn" type="button">Di chuyển</button>
+                            <button class="btn btn-ghost btn-sm danger" id="batchDeleteBtn" type="button">Chuyển vào thùng rác</button>
+                            <button class="btn-key-quiet" id="batchClearBtn" type="button">Bỏ chọn</button>
+                        </div>
+                    </div>
+
+                    <div class="trash-notice-bar" id="trashNoticeBar" hidden>Các mục trong Thùng rác được giữ tối đa 30 ngày trước khi tự động dọn vĩnh viễn.</div>
 
                     <!-- Danh sách / Lưới khối Thư mục & Tệp tin (hỗ trợ Kéo & Thả tệp trực tiếp) -->
                     <div class="drive-surface is-grid-view" id="driveSurface">
@@ -479,6 +548,174 @@
             </div>
         </section>
 
+        <!-- ================= MÀN HÌNH GỬI TỆP VÀO HÒM NHẬN (#d=...) ================= -->
+        <section class="share-stage" id="dropStage" hidden>
+            <div class="share-wrap">
+                <header class="share-topbar">
+                    <div class="brand-inline">
+                        <svg class="brand-glyph" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="4" y="11" width="16" height="10" rx="2"/>
+                            <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+                        </svg>
+                        <span class="rail-title">ZK-Vault</span>
+                        <span class="share-mode-pill is-sync" id="dropViewModeBadge">Hòm nhận tệp · Chỉ gửi lên</span>
+                    </div>
+                    <div class="topbar-controls">
+                        <button class="btn-icon-quiet theme-toggle-btn" id="themeToggleDrop" type="button" title="Chuyển chế độ Sáng / Tối" aria-label="Chuyển chế độ Sáng hoặc Tối">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                            </svg>
+                        </button>
+                        <button class="btn btn-ghost btn-sm" id="dropGoHomeBtn" type="button">Về trang chủ</button>
+                    </div>
+                </header>
+
+                <div class="share-card">
+                    <div class="share-card-head">
+                        <div class="preview-file-info">
+                            <span class="drive-icon is-folder" id="dropViewIconBadge" aria-hidden="true"></span>
+                            <div class="preview-title-wrap">
+                                <h2 class="preview-title" id="dropViewTitle">Đang mở hòm nhận tệp…</h2>
+                                <div class="preview-meta" id="dropViewMeta"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="share-card-body drop-stage-body" id="dropViewBody">
+                        <div class="preview-loading" id="dropViewLoading" hidden>
+                            <span class="spinner preview-spinner"></span>
+                            <p class="preview-loading-text" id="dropViewLoadingText">Đang tải thông tin hòm nhận tệp…</p>
+                        </div>
+
+                        <div class="preview-error" id="dropViewError" hidden>
+                            <p class="preview-error-text" id="dropViewErrorText"></p>
+                        </div>
+
+                        <div class="drop-form-wrap" id="dropViewForm" hidden>
+                            <p class="drop-desc-text" id="dropViewDesc" hidden></p>
+
+                            <div class="drop-form-field">
+                                <label class="field-label" for="dropSenderNoteInput">Ghi chú kèm theo (tuỳ chọn):</label>
+                                <input type="text" id="dropSenderNoteInput" class="text-input" maxlength="500"
+                                    placeholder="Ví dụ: Họ tên người gửi hoặc mã hồ sơ…">
+                            </div>
+
+                            <div class="drop-upload-zone" id="dropUploadZone" tabindex="0" role="button" aria-label="Kéo thả hoặc chọn tệp gửi vào hòm nhận">
+                                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                    <polyline points="17 8 12 3 7 8"/>
+                                    <line x1="12" y1="3" x2="12" y2="15"/>
+                                </svg>
+                                <p class="drop-upload-title">Kéo thả tệp vào đây hoặc bấm để chọn tệp gửi vào hòm nhận</p>
+                                <p class="drop-upload-hint">Tệp được mã hoá ngay trên trình duyệt bằng khoá công khai của chủ kho — không ai khác đọc được.</p>
+                                <label class="btn btn-primary btn-sm file-btn" for="dropFileInput">Chọn tệp để gửi</label>
+                                <input type="file" id="dropFileInput" multiple hidden>
+                            </div>
+
+                            <progress class="progress" id="dropUploadProgress" value="0" max="100" hidden></progress>
+                            <p class="msg" id="dropUploadStatus" hidden></p>
+
+                            <div class="drop-sent-section" id="dropSentSection" hidden>
+                                <div class="share-list-head">
+                                    <span class="inline-label">Đã gửi trong phiên này (đã khoá — không thể mở lại)</span>
+                                </div>
+                                <div class="drop-sent-list" id="dropSentList"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <footer class="preview-footer">
+                        <span class="preview-shortcuts" id="dropViewExpiryNote"></span>
+                    </footer>
+                </div>
+            </div>
+        </section>
+
+        <!-- ================= HỘP THOẠI TẠO & QUẢN LÝ HÒM NHẬN TỆP ================= -->
+        <div class="preview-modal" id="dropModal" role="dialog" aria-modal="true" aria-labelledby="dropModalTitle" hidden>
+            <div class="preview-backdrop" id="dropModalBackdrop"></div>
+            <div class="share-dialog">
+                <header class="preview-header">
+                    <div class="preview-file-info">
+                        <span class="drive-icon is-folder" id="dropModalIconBadge" aria-hidden="true"></span>
+                        <div class="preview-title-wrap">
+                            <h2 class="preview-title" id="dropModalTitle">Hòm nhận tệp Zero-Knowledge</h2>
+                            <div class="preview-meta" id="dropModalMeta">Người có liên kết chỉ có thể mã hoá gửi tệp vào thư mục đích, không xem được kho.</div>
+                        </div>
+                    </div>
+                    <button class="btn-icon-quiet preview-close-btn" id="dropModalCloseBtn" type="button" title="Đóng (Esc)" aria-label="Đóng hộp thoại hòm nhận tệp">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18"/>
+                            <line x1="6" y1="6" x2="18" y2="18"/>
+                        </svg>
+                    </button>
+                </header>
+
+                <div class="share-dialog-body">
+                    <div class="share-section">
+                        <div class="drop-form-grid">
+                            <div class="drop-form-field">
+                                <label class="field-label" for="dropTargetFolderSelect">Thư mục nhận tệp:</label>
+                                <select id="dropTargetFolderSelect" class="select-input"></select>
+                            </div>
+                            <div class="drop-form-field">
+                                <label class="field-label" for="dropTitleInput">Tiêu đề hòm nhận tệp:</label>
+                                <input type="text" id="dropTitleInput" class="text-input" maxlength="120"
+                                    placeholder="Ví dụ: Nộp hồ sơ ứng viên">
+                            </div>
+                            <div class="drop-form-field">
+                                <label class="field-label" for="dropDescInput">Hướng dẫn ngắn cho người gửi (tuỳ chọn):</label>
+                                <input type="text" id="dropDescInput" class="text-input" maxlength="500"
+                                    placeholder="Ví dụ: Vui lòng gửi CV dạng PDF và ghi rõ họ tên…">
+                            </div>
+                        </div>
+
+                        <div class="share-create-row">
+                            <div class="ttl-controls">
+                                <label class="inline-label" for="dropTtlSelect">Hạn liên kết:</label>
+                                <select id="dropTtlSelect" class="select-input ttl-select">
+                                    <option value="0" selected>Không tự huỷ</option>
+                                    <option value="3600">Sau 1 giờ</option>
+                                    <option value="86400">Sau 24 giờ</option>
+                                    <option value="604800">Sau 7 ngày</option>
+                                    <option value="2592000">Sau 30 ngày</option>
+                                    <option value="custom">Tuỳ chỉnh…</option>
+                                </select>
+                                <div class="ttl-custom" id="dropTtlCustom" hidden>
+                                    <input type="number" id="dropTtlValue" class="text-input ttl-num-input" min="1" max="3650" value="12" aria-label="Số lượng thời gian hòm nhận">
+                                    <select id="dropTtlUnit" class="select-input ttl-unit-select" aria-label="Đơn vị thời gian hòm nhận">
+                                        <option value="60">phút</option>
+                                        <option value="3600" selected>giờ</option>
+                                        <option value="86400">ngày</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <button class="btn btn-primary btn-sm" id="createDropLinkBtn" type="button">Tạo liên kết nhận tệp</button>
+                        </div>
+
+                        <p class="msg err" id="dropModalMsg" hidden></p>
+
+                        <div class="share-result-box" id="dropResultBox" hidden>
+                            <label class="field-label" for="dropLinkOutput">Liên kết nhận tệp (chỉ gửi lên):</label>
+                            <div class="share-link-row">
+                                <input type="text" id="dropLinkOutput" class="key-input share-link-input" readonly>
+                                <button class="btn btn-primary btn-sm" id="copyDropLinkBtn" type="button">Copy link</button>
+                                <a class="btn btn-ghost btn-sm" id="openDropLinkBtn" href="#" target="_blank" rel="noopener noreferrer">Mở thử</a>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="share-section share-list-section">
+                        <div class="share-list-head">
+                            <span class="inline-label">Hòm nhận tệp đang hoạt động</span>
+                            <span class="hint" id="dropListCount"></span>
+                        </div>
+                        <div class="share-active-list" id="dropActiveList"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- ================= HỘP THOẠI TẠO & QUẢN LÝ CHIA SẺ TỆP ================= -->
         <div class="preview-modal" id="shareModal" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" hidden>
             <div class="preview-backdrop" id="shareModalBackdrop"></div>
@@ -543,6 +780,46 @@
                         </div>
                         <div class="share-active-list" id="shareActiveList"></div>
                     </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ================= TRUNG TÂM QUẢN LÝ LIÊN KẾT CHIA SẺ ================= -->
+        <div class="preview-modal" id="shareDashboardModal" role="dialog" aria-modal="true" aria-labelledby="shareDashTitle" hidden>
+            <div class="preview-backdrop" id="shareDashBackdrop"></div>
+            <div class="share-dialog">
+                <header class="preview-header">
+                    <div class="preview-file-info">
+                        <span class="drive-icon is-folder" id="shareDashIconBadge" aria-hidden="true"></span>
+                        <div class="preview-title-wrap">
+                            <h2 class="preview-title" id="shareDashTitle">Trung tâm quản lý chia sẻ</h2>
+                            <div class="preview-meta">Xem nhanh hạn dùng, sao chép hoặc thu hồi mọi liên kết chia sẻ trong kho.</div>
+                        </div>
+                    </div>
+                    <button class="btn-icon-quiet preview-close-btn" id="shareDashCloseBtn" type="button" title="Đóng (Esc)" aria-label="Đóng trung tâm quản lý chia sẻ">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18"/>
+                            <line x1="6" y1="6" x2="18" y2="18"/>
+                        </svg>
+                    </button>
+                </header>
+
+                <div class="share-dialog-body">
+                    <div class="share-dash-toolbar">
+                        <div class="share-dash-tabs" role="tablist" aria-label="Lọc loại chia sẻ">
+                            <button class="btn btn-ghost btn-xs share-dash-tab is-active" data-filter="all" type="button">Tất cả</button>
+                            <button class="btn btn-ghost btn-xs share-dash-tab" data-filter="file" type="button">Tệp</button>
+                            <button class="btn btn-ghost btn-xs share-dash-tab" data-filter="folder" type="button">Thư mục</button>
+                        </div>
+                        <div class="share-dash-right">
+                            <span class="hint" id="shareDashCount"></span>
+                            <button class="btn btn-danger btn-xs" id="shareDashRevokeAllBtn" type="button" disabled>Thu hồi tất cả</button>
+                        </div>
+                    </div>
+
+                    <p class="msg err" id="shareDashMsg" hidden></p>
+
+                    <div class="share-active-list share-dash-list" id="shareDashList"></div>
                 </div>
             </div>
         </div>

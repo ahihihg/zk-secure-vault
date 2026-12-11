@@ -1,6 +1,6 @@
 # 02 — Thuật toán Mật mã & Cây Thư mục
 
-Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã và thuật toán xử lý của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256, 3 định dạng gói nhị phân (`0x04`, `0x05`, `0x06`) đến thuật toán So sánh khác biệt LCS/Myers Diff, Tìm kiếm mờ Damerau–Levenshtein và Xếp hạng Mở gần đây (Frecency).
+Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã và thuật toán xử lý của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256, 5 định dạng gói nhị phân (`0x04`, `0x05`, `0x06`, `0x07`, `0x08`) đến thuật toán So sánh khác biệt LCS/Myers Diff, Tìm kiếm mờ Damerau–Levenshtein và Xếp hạng Mở gần đây (Frecency).
 
 ## 1. Dẫn xuất khoá từ Master Key `K` (HKDF-SHA256)
 
@@ -153,6 +153,22 @@ Gói `shares/<shareId>.zks` trên S3 có định dạng:
   - Với `kind: "file"`: gói `0x06` chứa `(blobId, fileKey, noncePrefix, name, mime, size, chunkSize, totalChunks)` của đúng 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
   - Với `kind: "folder"`: hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"`, đồng thời loại bỏ hoàn toàn `version` và `versions[]` để người nhận chỉ thấy bản hiện tại), gói thành JSON `nodes[]` bên trong `0x06`; người nhận tải từng khối bằng `GET /api/share/chunk?blobId=<32hex>&index=<n>` (server đối chiếu bảng `share_blobs`).
 - **Tự động đồng bộ thư mục chia sẻ (Live Sync):** `<id>.zkv` (`0x05`) lưu kèm mảng `folderShares: [{ shareId, folderId, shareKey }]` được mã hoá kín. Khi chủ kho tải thêm tệp, sửa `.txt`, đổi tên hay xoá mục bên trong thư mục đang chia sẻ, trình duyệt tự động mã hoá lại gói `0x06` mới bằng `shareKey` đó và gọi `PUT /api/share` để giữ nguyên URL `#s=...` cũ.
+
+---
+
+## 5. Hòm nhận tệp Zero-Knowledge (`VERSION_DROP_ENVELOPE = 0x07` & `VERSION_DROP_INFO = 0x08`)
+
+Cho phép chủ kho tạo liên kết `#d=<dropToken>` (kèm alias `#drop=`) trỏ tới một thư mục đích. Người ngoài có link chỉ có thể mã hoá gửi tệp vào, không đọc được kho hay các tệp của người khác gửi trước đó.
+
+1. **Tạo cặp khoá bất đối xứng ECDH P-256:** Chủ kho sinh `(pubKey, privKey)` — `privKey` (PKCS#8) lưu kín trong mảng `folderDrops` của `<id>.zkv` (`0x05`), còn `dropToken` dẫn xuất tách miền tương tự Share:
+   - `HKDF-SHA256(dropToken, "zkv1/drop/info")` → mã hoá gói **Drop Info (`0x08`)** tại `drops/<dropId>.zkd` chứa `{ title, description, pubKey }`.
+   - `HKDF-SHA256(dropToken, "zkv1/drop/auth")` → `dropAuthKey` (`Bearer` cho người gửi gọi `GET /api/drop`, `PUT /api/drop/chunk`, `POST /api/drop/submit`) và `dropId = SHA-256("zkv1/drop/id" ‖ dropAuthKey)[0..15]`.
+2. **Gửi tệp bằng ECIES (`0x07`):** Với mỗi tệp gửi lên, trình duyệt người gửi mã hoá các khối `≤ 4 MB` (`0x04`) bằng `(fileKey, blobId, noncePrefix)` ngẫu nhiên, rồi sinh cặp khoá tạm ECDH P-256 `(ephPub, ephPriv)` để niêm phong phong bì `drops/<dropId>/items/<itemId>.zke`:
+   ```
+   [0x07 (1B)] ‖ [ephPub (65B)] ‖ [IV (12B)] ‖ [AES-GCM(tên tệp, fileKey, blobId, ghi chú)] ‖ [Tag (16B)]
+   ```
+   Trong đó `envelopeKey = HKDF-SHA256(ECDH(ephPriv, pubKey), salt = ephPub ‖ pubKey, info = "zkv1/drop/envelope")` và `AAD = 0x07 ‖ ephPub ‖ pubKey`.
+3. **Chủ kho duyệt & nhập `O(1)`:** Khi mở kho, trình duyệt chủ kho dùng `privKey` giải mã từng phong bì `0x07`, gắn metadata tệp vào Drive Manifest (`PUT /api/secret` — không cần tải lại các khối `.part`), rồi xác nhận `DELETE /api/drop/item?itemId=...&keepBlob=1`. Nếu từ chối, server xoá sạch cả phong bì lẫn các khối `.part`.
 
 ---
 

@@ -114,7 +114,7 @@ function createMemoryS3() {
 
 (async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkv-e2e-'));
-    const vault = createServer({ dataDir, s3: createMemoryS3() });
+    const vault = createServer({ dataDir, s3: createMemoryS3(), rateMaxPost: 400 });
     await new Promise((r) => vault.server.listen(0, '127.0.0.1', r));
     const origin = 'http://127.0.0.1:' + vault.server.address().port;
 
@@ -851,10 +851,330 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`!document.getElementById('recentSection').hidden && /lich-su-test\\.txt/.test(document.getElementById('recentList').textContent) && /Vừa mở/.test(document.getElementById('recentList').textContent)`),
             'Mở gần đây tự động khôi phục từ Drive Manifest 0x05 theo đúng key');
 
-        // Xoá toàn bộ kho
+        // Hòm nhận tệp Zero-Knowledge (ECDH P-256 ECIES #d=...)
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewFolderBtn').click();
+            document.getElementById('driveActionInput').value = 'Hòm nộp hồ sơ';
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('driveActionPanel').hidden && /Hòm nộp hồ sơ/.test(document.getElementById('driveList').textContent)`),
+            'tạo thư mục đích "Hòm nộp hồ sơ" cho Hòm nhận tệp');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveDropBoxBtn').click();
+            const sel = document.getElementById('dropTargetFolderSelect');
+            const opt = Array.from(sel.options).find((o) => o.textContent.includes('Hòm nộp hồ sơ'));
+            if (opt) sel.value = opt.value;
+            document.getElementById('dropTitleInput').value = 'Hòm nhận CV';
+            document.getElementById('dropDescInput').value = 'Gửi tệp qua kênh mã hoá một chiều';
+            document.getElementById('createDropLinkBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('dropResultBox').hidden && /^https?:\\/\\/.*#d=[A-Za-z0-9_-]{43}$/.test(document.getElementById('dropLinkOutput').value)`),
+            'chủ kho tạo liên kết Hòm nhận tệp (#d=...) thành công');
+
+        const dropLink = await tab2.cdp.eval(`document.getElementById('dropLinkOutput').value`);
+        await tab2.cdp.eval(`document.getElementById('dropModalCloseBtn').click()`);
+
+        const tab6 = await openTab(dropLink);
+        tabs.push(tab6.ws);
+        await tab6.cdp.eval(`window.__cspViolations = []; window.addEventListener('securitypolicyviolation', e => window.__cspViolations.push(e.violatedDirective));`);
+
+        check(await tab6.cdp.waitFor(`!document.getElementById('dropStage').hidden && !document.getElementById('dropViewForm').hidden && document.getElementById('driveWorkspace').hidden`),
+            'người gửi mở link #d=... thấy giao diện Hòm nhận tệp cách ly hoàn toàn');
+        check(await tab6.cdp.eval(`document.getElementById('dropViewTitle').textContent === 'Hòm nhận CV' && document.getElementById('dropViewDesc').textContent === 'Gửi tệp qua kênh mã hoá một chiều'`),
+            'giải mã đúng tiêu đề và hướng dẫn của Hòm nhận tệp');
+
+        await tab6.cdp.eval(`(function(){
+            document.getElementById('dropSenderNoteInput').value = 'Ứng viên Trần Văn B';
+            const dt = new DataTransfer();
+            dt.items.add(new File(['Nội dung CV bí mật gửi qua Hòm nhận tệp Zero-Knowledge!'], 'cv-ung-vien.txt', { type: 'text/plain' }));
+            const input = document.getElementById('dropFileInput');
+            input.files = dt.files;
+            input.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab6.cdp.waitFor(`!document.getElementById('dropSentSection').hidden && /cv-ung-vien\\.txt/.test(document.getElementById('dropSentList').textContent)`, 10000),
+            'người gửi mã hoá và nộp tệp cv-ung-vien.txt vào hòm nhận thành công');
+
+        await tab2.cdp.eval(`document.getElementById('driveReloadBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('dropInboxBanner').hidden && /1 tệp mới/.test(document.getElementById('dropInboxSummary').textContent)`, 10000),
+            'chủ kho mở lại kho tự động phát hiện tệp chờ trong Hòm nhận tệp');
+
+        await tab2.cdp.eval(`document.getElementById('dropInboxToggleBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('dropInboxPanel').hidden && /cv-ung-vien\\.txt/.test(document.getElementById('dropInboxList').textContent) && /Ứng viên Trần Văn B/.test(document.getElementById('dropInboxList').textContent)`),
+            'chủ kho giải mã phong bì 0x07 thấy đúng tên tệp và ghi chú người gửi');
+
+        await tab2.cdp.eval(`document.querySelector('#dropInboxList .drop-import-one-btn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('dropInboxBanner').hidden`),
+            'chủ kho bấm Nhập vào kho thành công');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Hòm nộp hồ sơ'));
+            row.querySelector('.drive-name-btn.is-folder').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`/cv-ung-vien\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tệp đã nhập nằm đúng trong thư mục đích "Hòm nộp hồ sơ"');
+
+        await tab2.cdp.eval(`document.querySelector('#driveList .drive-name-btn:not(.is-folder)').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden && /Hòm nhận tệp Zero-Knowledge/.test(document.getElementById('noteContentInput').value)`),
+            'chủ kho giải mã đọc nguyên vẹn nội dung cv-ung-vien.txt');
+        await tab2.cdp.eval(`document.getElementById('noteCancelBtn').click()`);
+
+        await tab6.cdp.eval(`(function(){
+            document.getElementById('dropSenderNoteInput').value = '';
+            const dt = new DataTransfer();
+            dt.items.add(new File(['Tệp spam'], 'spam.txt', { type: 'text/plain' }));
+            const input = document.getElementById('dropFileInput');
+            input.files = dt.files;
+            input.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab6.cdp.waitFor(`/spam\\.txt/.test(document.getElementById('dropSentList').textContent)`, 10000),
+            'người gửi nộp thêm tệp thứ 2 (spam.txt) để kiểm thử từ chối');
+
+        await tab2.cdp.eval(`document.getElementById('driveReloadBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('dropInboxBanner').hidden`, 10000),
+            'chủ kho nhận được thông báo tệp spam.txt đang chờ duyệt');
+        await tab2.cdp.eval(`document.getElementById('dropInboxToggleBtn').click()`);
+        await tab2.cdp.eval(`document.querySelector('#dropInboxList .drop-reject-one-btn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('dropInboxBanner').hidden && !/spam\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'chủ kho bấm Từ chối xoá sạch tệp chờ và không thêm vào kho');
+
+        await tab2.cdp.eval(`document.getElementById('driveDropBoxBtn').click()`);
+        check(await tab2.cdp.waitFor(`document.querySelector('#dropActiveList .revoke-drop-btn') !== null`),
+            'hộp thoại quản lý hiển thị liên kết hòm nhận tệp đang hoạt động');
+        await tab2.cdp.eval(`document.querySelector('#dropActiveList .revoke-drop-btn').click()`);
+        check(await tab2.cdp.waitFor(`document.querySelector('#dropActiveList .revoke-drop-btn') === null`),
+            'chủ kho thu hồi liên kết Hòm nhận tệp thành công');
+        await tab2.cdp.eval(`document.getElementById('dropModalCloseBtn').click()`);
+
+        await tab6.cdp.send('Page.reload', { ignoreCache: true });
+        await sleep(900);
+        check(await tab6.cdp.waitFor(`!document.getElementById('dropViewError').hidden && /thu hồi|không tồn tại/i.test(document.getElementById('dropViewErrorText').textContent)`),
+            'liên kết Hòm nhận tệp sau khi thu hồi bị chặn mở lại');
+
+        // Thùng rác (Trash / Soft Delete) & Khôi phục
+        await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'xoa-thu.txt';
+            document.getElementById('noteContentInput').value = 'Dữ liệu cần khôi phục từ thùng rác!';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /xoa-thu\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tạo tệp xoa-thu.txt để kiểm thử Thùng rác');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('xoa-thu.txt'));
+            row.querySelector('button.danger').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!/xoa-thu\\.txt/.test(document.getElementById('driveList').textContent) && !document.getElementById('driveTrashCount').hidden`),
+            'chuyển xoa-thu.txt vào Thùng rác (mềm)');
+
+        await tab2.cdp.eval(`document.getElementById('driveTrashNavBtn').click()`);
+        check(await tab2.cdp.waitFor(`/Thùng rác/.test(document.getElementById('driveBreadcrumb').textContent) && /xoa-thu\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'mở Thùng rác hiển thị đúng tệp đã xoá mềm');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('xoa-thu.txt'));
+            row.querySelector('.trash-restore-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!/xoa-thu\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'bấm Khôi phục tệp xoa-thu.txt khỏi Thùng rác');
+
+        await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+        check(await tab2.cdp.waitFor(`/xoa-thu\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tệp xoa-thu.txt xuất hiện trở lại trong Drive sau khi khôi phục');
+
+        await tab2.cdp.eval(`document.getElementById('driveTrashNavBtn').click()`);
+        await tab2.cdp.eval(`document.getElementById('trashEmptyBtn').click()`);
+        check(await tab2.cdp.eval(`document.getElementById('trashEmptyBtn').classList.contains('is-confirm-armed') && !document.getElementById('driveTrashCount').hidden`),
+            'bấm Dọn thùng rác lần 1 bật xác nhận 2 bước, chưa xoá ngay');
+        await tab2.cdp.eval(`document.getElementById('trashEmptyBtn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('driveTrashCount').hidden && /Thùng rác đang trống/.test(document.getElementById('driveList').textContent)`),
+            'dọn sạch Thùng rác sau lần bấm xác nhận thứ 2');
+        await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+
+        // Chọn nhiều mục (Multi-Select) & Thao tác hàng loạt
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewFolderBtn').click();
+            document.getElementById('driveActionInput').value = 'Đích hàng loạt';
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('driveActionPanel').hidden && /Đích hàng loạt/.test(document.getElementById('driveList').textContent)`),
+            'tạo thư mục "Đích hàng loạt" cho kiểm thử multi-select');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'chon-1.txt';
+            document.getElementById('noteContentInput').value = 'Tệp chọn 1';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /chon-1\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tạo chon-1.txt cho multi-select');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('driveNewNoteBtn').click();
+            document.getElementById('noteNameInput').value = 'chon-2.txt';
+            document.getElementById('noteContentInput').value = 'Tệp chọn 2';
+            document.getElementById('noteSaveBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('noteEditorPanel').hidden && /chon-2\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'tạo chon-2.txt cho multi-select');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            for (const name of ['chon-1.txt', 'chon-2.txt']) {
+                const row = rows.find((r) => r.textContent.includes(name));
+                const cb = row.querySelector('.drive-row-cb');
+                cb.checked = true;
+                cb.dispatchEvent(new Event('change'));
+            }
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('batchActionBar').hidden && /Đã chọn 2 mục/.test(document.getElementById('batchSelectedCount').textContent)`),
+            'tick chọn 2 tệp hiện thanh thao tác hàng loạt');
+
+        await tab2.cdp.eval(`(function(){
+            window.__batchZipChunks = [];
+            window.showSaveFilePicker = async function(opts) {
+                window.__batchZipName = (opts && opts.suggestedName) || '';
+                window.__batchZipClosed = false;
+                window.__batchZipChunks = [];
+                return {
+                    async createWritable() {
+                        return {
+                            async write(data) {
+                                const u8 = data instanceof Uint8Array ? data : new Uint8Array(data);
+                                window.__batchZipChunks.push(u8.slice());
+                            },
+                            async close() { window.__batchZipClosed = true; },
+                            async abort() { window.__batchZipClosed = false; }
+                        };
+                    }
+                };
+            };
+            document.getElementById('batchZipBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`window.__batchZipClosed === true && window.__batchZipName === 'ZK-Vault-Selected.zip'`, 10000),
+            'tải gộp 2 mục đã chọn thành tệp .zip qua showSaveFilePicker');
+
+        const batchZipValid = await tab2.cdp.eval(`(function(){
+            const total = window.__batchZipChunks.reduce((s, c) => s + c.byteLength, 0);
+            const all = new Uint8Array(total);
+            let p = 0;
+            for (const c of window.__batchZipChunks) { all.set(c, p); p += c.byteLength; }
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(all);
+            return all[0] === 0x50 && all[1] === 0x4b && text.includes('chon-1.txt') && text.includes('chon-2.txt') && text.includes('Tệp chọn 1');
+        })()`);
+        check(batchZipValid, 'tệp .zip hàng loạt đúng chuẩn PKZIP và chứa đủ 2 tệp đã giải mã');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('batchMoveBtn').click();
+            const sel = document.getElementById('driveMoveSelect');
+            const opt = Array.from(sel.options).find((o) => o.textContent.includes('Đích hàng loạt'));
+            if (opt) sel.value = opt.value;
+            document.getElementById('driveActionConfirm').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('driveActionPanel').hidden && !/chon-1\\.txt/.test(document.getElementById('driveList').textContent) && document.getElementById('batchActionBar').hidden`),
+            'di chuyển hàng loạt 2 tệp vào thư mục "Đích hàng loạt"');
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Đích hàng loạt'));
+            row.querySelector('.drive-name-btn.is-folder').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`/chon-1\\.txt/.test(document.getElementById('driveList').textContent) && /chon-2\\.txt/.test(document.getElementById('driveList').textContent)`),
+            'thư mục đích chứa đủ cả 2 tệp vừa di chuyển hàng loạt');
+
+        await tab2.cdp.eval(`(function(){
+            const allCb = document.getElementById('driveSelectAllCb');
+            allCb.checked = true;
+            allCb.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab2.cdp.waitFor(`/Đã chọn 2 mục/.test(document.getElementById('batchSelectedCount').textContent)`),
+            'checkbox Chọn tất cả hoạt động chính xác trên giao diện khối & danh sách');
+        await tab2.cdp.eval(`document.getElementById('batchDeleteBtn').click()`);
+        check(await tab2.cdp.waitFor(`!/chon-1\\.txt/.test(document.getElementById('driveList').textContent) && !document.getElementById('driveTrashCount').hidden`),
+            'chuyển hàng loạt 2 tệp đã chọn vào Thùng rác');
+
+        await tab2.cdp.eval(`document.querySelector('#driveBreadcrumb .crumb-btn').click()`);
+
+        // Trung tâm quản lý chia sẻ (Share Dashboard)
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('anh-mau.png'));
+            row.querySelector('.share-item-btn').click();
+        })()`);
+        await tab2.cdp.waitFor(`!document.getElementById('shareModal').hidden`);
+        await tab2.cdp.eval(`document.getElementById('createShareLinkBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareResultBox').hidden`),
+            'tạo liên kết chia sẻ tệp anh-mau.png cho Share Dashboard');
+        const dashTestFileLink = await tab2.cdp.eval(`document.getElementById('shareLinkOutput').value`);
+        await tab2.cdp.eval(`document.getElementById('shareModalCloseBtn').click()`);
+
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('Đích hàng loạt'));
+            row.querySelector('.share-item-btn').click();
+        })()`);
+        await tab2.cdp.waitFor(`!document.getElementById('shareModal').hidden`);
+        await tab2.cdp.eval(`document.getElementById('createShareLinkBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareResultBox').hidden`),
+            'tạo liên kết chia sẻ thư mục "Đích hàng loạt" cho Share Dashboard');
+        await tab2.cdp.eval(`document.getElementById('shareModalCloseBtn').click()`);
+
+        await tab2.cdp.eval(`document.getElementById('driveShareDashBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareDashboardModal').hidden && /anh-mau\\.png/.test(document.getElementById('shareDashList').textContent) && /Đích hàng loạt/.test(document.getElementById('shareDashList').textContent)`),
+            'Trung tâm quản lý chia sẻ liệt kê đủ cả liên kết tệp và thư mục kèm tên giải mã');
+
+        await tab2.cdp.eval(`document.querySelector('.share-dash-tab[data-filter="folder"]').click()`);
+        check(await tab2.cdp.waitFor(`!/anh-mau\\.png/.test(document.getElementById('shareDashList').textContent) && /Đích hàng loạt/.test(document.getElementById('shareDashList').textContent)`),
+            'bộ lọc Thư mục trên Share Dashboard hoạt động chính xác');
+
+        await tab2.cdp.eval(`document.querySelector('.share-dash-tab[data-filter="all"]').click()`);
+        await tab2.cdp.waitFor(`/anh-mau\\.png/.test(document.getElementById('shareDashList').textContent)`);
+        await tab2.cdp.eval(`document.getElementById('shareDashRevokeAllBtn').click()`);
+        check(await tab2.cdp.eval(`document.getElementById('shareDashRevokeAllBtn').classList.contains('is-confirm-armed') && !document.getElementById('driveShareDashCount').hidden`),
+            'bấm Thu hồi tất cả lần 1 bật xác nhận 2 bước');
+        await tab2.cdp.eval(`document.getElementById('shareDashRevokeAllBtn').click()`);
+        check(await tab2.cdp.waitFor(`/chưa có liên kết chia sẻ/i.test(document.getElementById('shareDashList').textContent) && document.getElementById('driveShareDashCount').hidden`),
+            'bấm Thu hồi tất cả lần 2 thu hồi sạch mọi liên kết trên server và Drive Manifest');
+        await tab2.cdp.eval(`document.getElementById('shareDashCloseBtn').click()`);
+
+        await tab5.cdp.send('Page.navigate', { url: dashTestFileLink });
+        await sleep(800);
+        check(await tab5.cdp.waitFor(`!document.getElementById('shareViewError').hidden`),
+            'liên kết chia sẻ sau khi Thu hồi tất cả bị chặn hoàn toàn');
+
+        // Fallback tải tệp qua Blob khi trình duyệt không có showSaveFilePicker
+        await tab2.cdp.eval(`(function(){
+            window.__origPicker = window.showSaveFilePicker;
+            window.showSaveFilePicker = undefined;
+            window.__origCreateObjUrl = URL.createObjectURL.bind(URL);
+            window.__fallbackDownloadedBlob = null;
+            URL.createObjectURL = function(blob) {
+                window.__fallbackDownloadedBlob = blob;
+                return window.__origCreateObjUrl(blob);
+            };
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const row = rows.find((r) => r.textContent.includes('anh-mau.png'));
+            row.querySelector('.download-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`window.__fallbackDownloadedBlob instanceof Blob && window.__fallbackDownloadedBlob.size > 50`, 10000),
+            'trình duyệt không hỗ trợ showSaveFilePicker tự fallback sang tải Blob an toàn');
+        await tab2.cdp.eval(`(function(){
+            window.showSaveFilePicker = window.__origPicker;
+            URL.createObjectURL = window.__origCreateObjUrl;
+        })()`);
+
+        // Xoá toàn bộ kho (xác nhận 2 bước)
+        await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);
+        check(await tab2.cdp.eval(`document.getElementById('delVaultBtn').classList.contains('is-confirm-armed') && !document.getElementById('driveWorkspace').hidden`),
+            'bấm Xoá toàn bộ kho lần 1 bật xác nhận 2 bước, không xoá nhầm ngay');
         await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden`),
-            'xoá toàn bộ kho thành công và đóng không gian làm việc');
+            'xoá toàn bộ kho thành công sau lần bấm xác nhận thứ 2 và đóng không gian làm việc');
 
         // Thử nhập key sai / key đã xoá
         await tab2.cdp.eval(`(function(){
@@ -865,13 +1185,14 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
             'key của kho đã xoá không còn mở lại được nữa');
 
-        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors);
+        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors, tab6.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');
 
         const cspViolations = (await cdp.eval(`window.__cspViolations || []`))
             .concat(await tab2.cdp.eval(`window.__cspViolations || []`))
             .concat(await tab3.cdp.eval(`window.__cspViolations || []`))
-            .concat(await tab5.cdp.eval(`window.__cspViolations || []`));
+            .concat(await tab5.cdp.eval(`window.__cspViolations || []`))
+            .concat(await tab6.cdp.eval(`window.__cspViolations || []`));
         check(cspViolations.length === 0, 'không có vi phạm CSP', cspViolations.join('; '));
 
         console.log(fails ? '\n' + fails + ' kiểm tra THẤT BẠI' : '\nTất cả kiểm tra đều đạt');

@@ -1,0 +1,14 @@
+{
+  "name": "zk-secure-vault",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-Knowledge Encrypted Cloud Drive with Streaming Chunks, Versioning/Diff, Fuzzy Search, Share Dashboard, Drop Box, Multi-Select, Trash & Streaming ZIP",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/keycode.test.js test/crypto.test.js test/zip.test.js test/diff.test.js test/search.test.js test/server.test.js",
+    "test:e2e": "node test/e2e.cjs"
+  }
+}

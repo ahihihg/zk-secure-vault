@@ -2612,3 +2612,448 @@ body.modal-open {
         transition-duration: 0.01ms !important;
     }
 }
+
+/* ---------- Hòm nhận tệp Zero-Knowledge (#d=... & Inbox) ---------- */
+
+.drop-badge-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--bg);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+}
+
+.drop-inbox-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    flex-wrap: wrap;
+}
+
+.drop-inbox-summary {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.drop-inbox-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.drop-inbox-panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+.drop-inbox-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.drop-inbox-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    flex-wrap: wrap;
+}
+
+.drop-inbox-row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 260px;
+}
+
+.drop-inbox-row-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+    word-break: break-word;
+}
+
+.drop-inbox-row-meta {
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.drop-inbox-row-note {
+    font-size: 12.5px;
+    color: var(--ink);
+    opacity: 0.88;
+    word-break: break-word;
+}
+
+.drop-inbox-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+
+.drop-form-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.drop-form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.drop-form-field .text-input,
+.drop-form-field .select-input {
+    width: 100%;
+}
+
+.drop-stage-body {
+    align-items: stretch;
+    justify-content: flex-start;
+    padding: 22px 24px;
+    overflow: auto;
+    background: var(--card);
+}
+
+.drop-form-wrap {
+    width: 100%;
+    max-width: 680px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.drop-desc-text {
+    margin: 0;
+    padding: 11px 14px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--ink);
+}
+
+.drop-upload-zone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 28px 20px;
+    border-radius: 12px;
+    border: 1.5px dashed var(--line-strong);
+    background: var(--surface);
+    text-align: center;
+    color: var(--muted);
+    cursor: pointer;
+    transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.drop-upload-zone:hover,
+.drop-upload-zone:focus-visible,
+.drop-upload-zone.is-dragover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--ink);
+    outline: none;
+}
+
+.drop-upload-title {
+    margin: 2px 0 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.drop-upload-hint {
+    margin: 0 0 6px;
+    font-size: 12.5px;
+    color: var(--muted);
+    max-width: 460px;
+    line-height: 1.5;
+}
+
+.drop-sent-section {
+    border-top: 1px solid var(--line);
+    padding-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.drop-sent-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.drop-sent-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-size: 13px;
+}
+
+.drop-sent-name {
+    font-weight: 600;
+    color: var(--ink);
+    word-break: break-word;
+}
+
+.drop-sent-meta {
+    font-size: 12px;
+    color: var(--muted);
+    flex: 0 0 auto;
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 680px) {
+    .drop-stage-body {
+        padding: 16px;
+    }
+
+    .drop-inbox-row-actions {
+        width: 100%;
+        justify-content: flex-end;
+    }
+}
+
+/* ---------- Quản lý (Share Dashboard), Chọn nhiều mục & Thùng rác ---------- */
+
+.rail-manage-label {
+    margin-top: 14px;
+}
+
+.rail-manage-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.rail-manage-btn.active {
+    background: var(--rail-active);
+    color: var(--ink);
+    font-weight: 600;
+}
+
+.filter-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.filter-select-all {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink-2);
+    cursor: pointer;
+    user-select: none;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--card);
+    transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.filter-select-all:hover {
+    border-color: var(--ink-2);
+}
+
+.drive-checkbox {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex: 0 0 auto;
+}
+
+.card-head .drive-checkbox {
+    margin-right: 2px;
+}
+
+.drive-row.is-selected {
+    background: var(--accent-soft);
+}
+
+.drive-row.is-selected:hover {
+    background: var(--accent-soft);
+}
+
+.drive-card.is-selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+}
+
+.batch-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 14px;
+    border-radius: 10px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    flex-wrap: wrap;
+}
+
+.batch-count {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+}
+
+.batch-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.trash-toolbar-btns {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.trash-notice-bar {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-size: 12.5px;
+    color: var(--muted);
+}
+
+.btn-danger {
+    background: var(--err-soft);
+    border: 1px solid var(--err);
+    color: var(--err);
+}
+
+.btn-danger:hover:not(:disabled) {
+    background: var(--err);
+    color: #fff;
+}
+
+.btn-danger:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.is-confirm-armed,
+.rail-danger-btn.is-confirm-armed {
+    background: var(--err);
+    border-color: var(--err);
+    color: #fff;
+}
+
+.is-confirm-armed:hover:not(:disabled),
+.rail-danger-btn.is-confirm-armed:hover:not(:disabled) {
+    background: var(--err);
+    border-color: var(--err);
+    color: #fff;
+}
+
+.share-dash-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.share-dash-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.share-dash-tab.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.share-dash-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.share-dash-right .hint {
+    margin: 0;
+}
+
+.share-dash-list {
+    max-height: 50vh;
+    overflow-y: auto;
+}
+
+.share-dash-row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 260px;
+}
+
+.share-dash-row-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.share-dash-row-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+    word-break: break-word;
+}
+
+.share-dash-row-path {
+    font-size: 12px;
+    color: var(--muted);
+    word-break: break-word;
+}

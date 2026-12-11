@@ -12,19 +12,21 @@
 │  src/keycode.js                  │        │  ├─ PUT/GET /api/secret/chunk(s)        │
 │  src/zip.js                      │        │  ├─ POST/GET/PUT/DELETE /api/share(s) │
 │  src/diff.js                     │        │  ├─ GET     /api/share/chunk            │
-│  src/search.js                   │        │  └─ GET     /api/health                 │
-│  • Giải mã cây thư mục (0x05)    │        │                                         │
-│  • Giao diện Block & Lịch sử     │        │  SQLite (data/vault.db — chỉ metadata): │
-│  • So sánh LCS/Myers & Tìm mờ    │        │   ├─ secrets (id, created_at, expires)  │
-│  • Đề xuất Mở gần đây (Frecency) │        │   ├─ vault_meta (manifest_version)      │
-│  • Tạo / xem / sửa tệp .txt      │        │   ├─ secret_chunks (chỉ số & kích thước)│
-│  • Xem trước an toàn ảnh & PDF   │        │   ├─ shares (share_id, kind, mode, …)   │
-│  • Chia sẻ tệp & thư mục (#s=…)  │        │   └─ share_blobs (share_id, blob_id)    │
+│  src/search.js                   │        │  ├─ POST/GET/DELETE /api/drop*          │
+│  • Giải mã cây thư mục (0x05)    │        │  └─ GET     /api/health                 │
+│  • Giao diện Block & Lịch sử     │        │                                         │
+│  • So sánh LCS/Myers & Tìm mờ    │        │  SQLite (data/vault.db — chỉ metadata): │
+│  • Đề xuất Mở gần đây (Frecency) │        │   ├─ secrets (id, created_at, expires)  │
+│  • Tạo / xem / sửa tệp .txt      │        │   ├─ vault_meta (manifest_version)      │
+│  • Xem trước an toàn ảnh & PDF   │        │   ├─ secret_chunks (chỉ số, committed)  │
+│  • Chia sẻ tệp & thư mục (#s=…)  │        │   ├─ shares / share_blobs               │
+│  • Hòm nhận tệp một chiều (#d=…) │        │   └─ drops / drop_items / drop_blobs    │
 │  • Tự đồng bộ thư mục chia sẻ    │        │                                         │
-│  • Cắt tệp 4 MB & tải .zip       │        │  S3 / MinIO (src/s3.js — phẳng 100%):   │
-│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   ├─ <id>.zkv (Drive Manifest 0x05)     │
-└──────────────────────────────────┘        │   ├─ <id>/<blobId>/<i>.part (khối 4 MB) │
-                                            │   └─ shares/<shareId>.zks (Share 0x06)  │
+│  • Quản lý chia sẻ & Thùng rác   │        │  S3 / MinIO (src/s3.js — phẳng 100%):   │
+│  • Chọn nhiều & Tải .zip gộp     │        │   ├─ <id>.zkv (Drive Manifest 0x05)     │
+│  • Cắt tệp 4 MB & tải .zip       │        │   ├─ <id>/<blobId>/<i>.part (khối 4 MB) │
+│  • Tệp ≤ 2 GB · Kho ≤ 5 GB       │        │   ├─ shares/<shareId>.zks (Share 0x06)  │
+└──────────────────────────────────┘        │   └─ drops/<dropId>.* (0x08 & 0x07)     │
                                             └─────────────────────────────────────────┘
 ```
 
