@@ -1,61 +1,72 @@
 # 04 — Đặc tả HTTP API
 
-Base URL mặc định: `http://127.0.0.1:8787`
+Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTTP API**) giữa trình duyệt (`public/app.js`) và máy chủ (`src/server.js`).
 
-Mọi endpoint thao tác dữ liệu đều yêu cầu header xác thực:
-```
-Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
-```
+> **Cách đọc nhanh cho người mới:** Mỗi API gồm **Method** (*hành động: `GET` lấy, `POST` tạo mới, `PUT` cập nhật toàn phần, `PATCH` sửa 1 phần, `DELETE` xoá*), **Đường dẫn** (`/api/...`), **Header** (*thông tin kèm theo như khoá xác thực `Authorization: Bearer` hoặc nhãn `X-ZKV-*`*), **Query** (*tham số sau dấu `?`*), và **Body** (*dữ liệu nhị phân/JSON gửi lên*). Xem giải thích chi tiết tại [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).
 
-## Bảng tổng hợp các Endpoint
-
-### 1. API Kho lưu trữ (xác thực bằng `vaultAuthKey`)
-
-| Method | Đường dẫn | Header / Query bắt buộc | Body | Mô tả |
-|---|---|---|---|---|
-| `POST` | `/api/secret` | `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`)* | Gói Drive Manifest (`0x05`) | Khởi tạo kho lưu trữ mới (`version = 1`) |
-| `GET` | `/api/secret` | — | — | Tải `<id>.zkv` kèm `X-ZKV-Version` & `X-ZKV-Expires` |
-| `PUT` | `/api/secret` | `X-ZKV-Blob-Ids`, `X-ZKV-If-Version` *(tuỳ chọn `X-ZKV-TTL`)* | Gói Drive Manifest (`0x05`) mới | Cập nhật cây thư mục, kiểm tra xung đột `409` & dọn blob cũ |
-| `PATCH` | `/api/secret/expiry` | `X-ZKV-TTL` hoặc JSON `{ "ttlSeconds": <n> }` | *(tuỳ chọn JSON)* | Thay đổi thời gian tự huỷ của kho (`0` = Không tự huỷ) |
-| `DELETE` | `/api/secret` | — | — | Xoá vĩnh viễn kho, toàn bộ khối `.part` và mọi liên kết chia sẻ |
-| `PUT` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` (`0x04`) | Tải lên một khối `≤ 4 MB` đã mã hoá |
-| `GET` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | — | Tải xuống một khối `.part` |
-| `GET` | `/api/secret/chunks` | `?blobId=<32hex>` | — | Liệt kê các chỉ số khối đã tải lên của `blobId` |
-
-### 2. API Chia sẻ chỉ đọc (Read-Only Share Link) & Hệ thống
-
-| Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
-|---|---|---|---|---|---|
-| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file` \| `folder`), `X-ZKV-Blob-Id` / `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* | Gói Share Manifest (`0x06`, ≤ 2 MB) | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục |
-| `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind`, `X-ZKV-Blob-Ids` | Gói Share Manifest (`0x06`, ≤ 2 MB) | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=...`) |
-| `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>&kind=file\|folder`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực của kho / của 1 tệp |
-| `DELETE` | `/api/shares` | `vaultAuthKey` | — | — | Thu hồi toàn bộ liên kết chia sẻ đang hoạt động của kho |
-| `DELETE` | `/api/share` | `vaultAuthKey` | `?shareId=<32hex>` | — | Thu hồi ngay 1 liên kết chia sẻ |
-| `GET` | `/api/share` | `shareAuthKey` | — | — | Người nhận tải gói `shares/<shareId>.zks` (`0x06`) kèm `X-ZKV-Share-Kind` |
-| `GET` | `/api/share/chunk` | `shareAuthKey` | `?index=<n>` *(thêm `&blobId=<32hex>` khi chia sẻ thư mục)* | — | Người nhận tải khối `.part` chỉ đọc trong phạm vi tệp/thư mục được chia sẻ |
-
-### 3. API Hòm nhận tệp Zero-Knowledge (`#d=...`)
-
-| Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
-|---|---|---|---|---|---|
-| `POST` | `/api/drop` | `vaultAuthKey` | `X-ZKV-Drop-Id` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Drop-Max-Items`, `X-ZKV-Drop-Max-File-Bytes`)* | Gói Drop Info (`0x08`, ≤ 64 KB) | Tạo Hòm nhận tệp chỉ gửi lên |
-| `GET` | `/api/drops` | `vaultAuthKey` | — | — | Liệt kê Hòm nhận tệp đang hoạt động & số tệp chờ duyệt |
-| `DELETE` | `/api/drop` | `vaultAuthKey` | `?dropId=<32hex>` | — | Thu hồi Hòm nhận tệp và xoá mọi tệp còn chờ duyệt |
-| `GET` | `/api/drop/items` | `vaultAuthKey` | *(tuỳ chọn `?dropId=<32hex>`)* | — | Tải danh sách phong bì `0x07` (`envelopeB64`) đang chờ chủ kho duyệt |
-| `DELETE` | `/api/drop/item` | `vaultAuthKey` | `?itemId=<32hex>` *(thêm `&keepBlob=1` khi đã nhập vào kho)* | — | Xác nhận đã nhập (`keepBlob=1`) hoặc từ chối xoá sạch khối (`keepBlob` vắng mặt) |
-| `GET` | `/api/drop` | `dropAuthKey` | — | — | Người gửi tải gói `drops/<dropId>.zkd` (`0x08`) kèm hạn mức & số lượt còn lại |
-| `PUT` | `/api/drop/chunk` | `dropAuthKey` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` (`0x04`) | Người gửi tải khối `≤ 4 MB` (chặn ghi đè `blobId` bằng `409 BLOB_CONFLICT`) |
-| `POST` | `/api/drop/submit` | `dropAuthKey` | `X-ZKV-Blob-Id` | Phong bì ECIES (`0x07`, ≤ 64 KB) | Chốt nộp phong bì `0x07` sau khi đủ các khối liên tục `0..N-1` |
-| `GET` | `/api/health` | — | — | — | Trạng thái hệ thống & cấu hình `maxFileBytes`, `maxVaultBytes` |
+- **Base URL mặc định:** `http://127.0.0.1:8787`
+- **Chuẩn xác thực chung:** Mọi API dữ liệu đều dùng `Authorization: Bearer <token Base64URL 43 ký tự>`, trong đó:
+  - `vaultAuthKey`: toàn quyền của chủ kho (dẫn xuất từ Master Key `ZKV1-…`).
+  - `shareAuthKey`: quyền **chỉ đọc** của người nhận link `#s=…` (không thể gọi các API ghi hay API của kho).
+  - `dropAuthKey`: quyền **chỉ gửi vào** của người mở link `#d=…` (không thể đọc danh sách bài hay nội dung trong kho).
 
 ---
 
-## Chi tiết các Endpoint chính
+## 1. Bảng tổng hợp toàn bộ Endpoint
+
+### A. API Kho lưu trữ (yêu cầu `vaultAuthKey`)
+
+| Method | Đường dẫn | Header / Query bắt buộc | Body | Mô tả |
+|---|---|---|---|---|
+| `POST` | `/api/secret` | `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`)* | Gói Drive Manifest `0x05` (`≤ 10 MB`) | Khởi tạo kho mới (`manifest_version = 1`) |
+| `GET` | `/api/secret` | — | — | Tải `<id>.zkv`, kèm response header `X-ZKV-Version` & `X-ZKV-Expires` |
+| `PUT` | `/api/secret` | `X-ZKV-Blob-Ids`, `X-ZKV-If-Version` *(tuỳ chọn `X-ZKV-TTL`)* | Gói Drive Manifest `0x05` (`≤ 10 MB`) | Cập nhật bản đồ kho, kiểm tra `409` & dọn các khối không còn giữ |
+| `PATCH` | `/api/secret/expiry` | `X-ZKV-TTL` hoặc JSON `{ "ttlSeconds": <n> }` | *(tuỳ chọn JSON)* | Đổi thời gian tự huỷ (`0` = Không tự huỷ, `60..315360000` giây); chỉ gia hạn khối `committed = 1` |
+| `DELETE` | `/api/secret` | — | — | Xoá vĩnh viễn kho, mọi khối `.part`, mọi chia sẻ và hòm nhận gắn với kho |
+| `PUT` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` `0x04` (`≤ 8 MB`) | Tải lên một lát cắt tệp (thường `≤ 4 MB` plaintext + 17B) |
+| `GET` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | — | Tải xuống một khối `.part` |
+| `GET` | `/api/secret/chunks` | `?blobId=<32hex>` | — | Liệt kê các chỉ số khối đã tải lên của `blobId` |
+
+### B. API Chia sẻ Chỉ đọc (`#s=…`)
+
+| Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
+|---|---|---|---|---|---|
+| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file`\|`folder`), `X-ZKV-Blob-Id` / `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* | Gói Share `0x06` (`≤ 2 MB`) | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục (tối đa `200`/kho) |
+| `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind`, `X-ZKV-Blob-Ids` | Gói Share `0x06` (`≤ 2 MB`) | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=…`) |
+| `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>&kind=file\|folder`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực để hiển thị trên Share Dashboard |
+| `DELETE` | `/api/share` | `vaultAuthKey` | `?shareId=<32hex>` | — | Thu hồi ngay 1 liên kết chia sẻ |
+| `DELETE` | `/api/shares` | `vaultAuthKey` | — | — | Thu hồi đồng loạt **toàn bộ** liên kết chia sẻ của kho |
+| `GET` | `/api/share` | `shareAuthKey` | — | — | Người nhận tải gói `0x06`, kèm `X-ZKV-Share-Kind`, `X-ZKV-Share-Mode`, `X-ZKV-Share-Version`, `X-ZKV-Share-Expires` |
+| `GET` | `/api/share/chunk` | `shareAuthKey` | `?index=<n>` *(kèm `&blobId=<32hex>` nếu chia sẻ thư mục)* | — | Người nhận tải khối `.part` chỉ đọc trong đúng phạm vi được chia sẻ |
+
+### C. API Hòm nhận tệp Zero-Knowledge (`#d=…`)
+
+| Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
+|---|---|---|---|---|---|
+| `POST` | `/api/drop` | `vaultAuthKey` | `X-ZKV-Drop-Id` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Drop-Max-Items`, `X-ZKV-Drop-Max-File-Bytes`)* | Gói Drop Info `0x08` (`≤ 64 KB`) | Tạo Hòm nhận tệp một chiều (tối đa `100` hòm/kho) |
+| `GET` | `/api/drops` | `vaultAuthKey` | — | — | Liệt kê Hòm nhận tệp đang hoạt động & số bài chờ duyệt |
+| `DELETE` | `/api/drop` | `vaultAuthKey` | `?dropId=<32hex>` | — | Thu hồi Hòm nhận tệp và xoá sạch mọi bài còn chờ duyệt |
+| `GET` | `/api/drop/items` | `vaultAuthKey` | *(tuỳ chọn `?dropId=<32hex>`)* | — | Tải danh sách phong bì `0x07` (`envelopeB64`) chờ chủ kho duyệt |
+| `DELETE` | `/api/drop/item` | `vaultAuthKey` | `?itemId=<32hex>` *(thêm `&keepBlob=1` khi đã nhập vào kho)* | — | Đánh dấu đã nhập vào kho (`keepBlob=1`) hoặc từ chối xoá sạch khối |
+| `GET` | `/api/drop` | `dropAuthKey` | — | — | Người gửi tải gói `0x08` kèm hạn mức tối đa & số bài đã nhận |
+| `PUT` | `/api/drop/chunk` | `dropAuthKey` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` `0x04` | Người gửi tải lên khối `≤ 4 MB` (chặn ghi đè `blobId` có sẵn bằng `409 BLOB_CONFLICT`) |
+| `POST` | `/api/drop/submit` | `dropAuthKey` | `X-ZKV-Blob-Id` | Phong bì ECIES `0x07` (`≤ 64 KB`) | Chốt nộp bài sau khi đã tải lên liên tục các khối `0..N-1` |
+
+### D. API Hệ thống & Phục vụ Tài nguyên tĩnh
+
+| Method | Đường dẫn | Mô tả |
+|---|---|---|
+| `GET` | `/api/health` | Trả JSON trạng thái server, backend `minio-s3`, cấu hình `maxFileBytes`, `maxVaultBytes`, `maxChunkBytes`, TTL mặc định/min/max |
+| `GET` / `HEAD` | `/`, `/*`, `/crypto.js`, `/keycode.js`, `/zip.js`, `/diff.js`, `/search.js` | Phục vụ file tĩnh trong `public/` cùng 5 mô-đun chia sẻ từ `src/` (`SOURCE_ASSETS`) dưới bộ header CSP chặt. `HEAD` chỉ trả header, không trả body; URL mã hoá lỗi (`URIError`) trả `400 BAD_REQUEST` |
+
+---
+
+## 2. Chi tiết luồng xử lý của các Endpoint quan trọng
 
 ### 1. `POST /api/secret` — Khởi tạo Kho mới
-- **Headers:** `Authorization: Bearer <authKey>`, `Content-Type: application/octet-stream`, `X-ZKV-Blob-Ids: <blob1,blob2,...>` *(truyền `none` nếu khởi tạo kho trống)*, tuỳ chọn `X-ZKV-TTL: <số giây>` (`0` = không tự huỷ, mặc định `0`; khi bật từ `60` đến `315360000` giây).
-- **Body:** Gói nhị phân Drive Manifest có byte đầu `0x05` (tối thiểu 29 byte, tối đa 10 MB).
-- **Response `201`:**
+- **Headers:** `Authorization: Bearer <vaultAuthKey>`, `X-ZKV-Blob-Ids: <blob1,blob2,...>` *(hoặc `"none"` khi khởi tạo kho rỗng)*, tuỳ chọn `X-ZKV-TTL: <giây>` (`0` = mặc định không tự huỷ; hoặc `60 .. 315360000`).
+- **Body:** Gói nhị phân Drive Manifest (`0x05`, `29 byte .. 10 MB`).
+- **Response `201 Created`:**
   ```json
   {
     "ok": true,
@@ -70,51 +81,51 @@ Authorization: Bearer <authKey hoặc shareAuthKey Base64URL, 43 ký tự>
   }
   ```
 
-### 2. `GET /api/secret` — Mở Bản đồ Kho
-- Trả về `200 OK` (`application/octet-stream`) chứa bytes của `<id>.zkv`.
-- **Response Headers:**
-  - `X-ZKV-Version`: số nguyên phiên bản hiện tại của bản đồ kho.
-  - `X-ZKV-Expires`: mốc thời gian hết hạn (mili-giây Unix; `0` nếu kho không tự huỷ).
+### 2. `PUT /api/secret` — Cập nhật Bản đồ Kho & Thu gom rác chọn lọc
+- **Cơ chế xử lý tuần tự trên Server:**
+  1. Kiểm tra `X-ZKV-If-Version` khớp `vault_meta.manifest_version` — nếu sai lệch do máy khác vừa lưu trước đó, trả ngay **`409 VERSION_CONFLICT`**.
+  2. Kiểm tra danh sách `X-ZKV-Blob-Ids` (bao gồm cả tệp đang hoạt động, `versions[]` lịch sử và `trash[]` còn giữ lại): mỗi `blobId` phải có đủ và liên tục các khối `0..N-1` (`400 INCOMPLETE_CHUNKS` nếu thiếu bất kỳ mảnh nào).
+  3. Lưu gói `<id>.zkv` mới lên S3, đánh dấu `committed = 1` và gia hạn TTL cho các khối giữ lại, tăng `manifest_version + 1`.
+  4. **Thu gom rác (`syncAndPurgeVaultBlobs`):** Xoá sạch khỏi SQLite + S3 mọi khối `.part` không còn nằm trong `X-ZKV-Blob-Ids` *(trừ khối đang chờ trong `drop_blobs`)* và thu hồi các liên kết chia sẻ gắn với `blobId` bị xoá.
 
-### 3. `PUT /api/secret` — Cập nhật Cây thư mục & Đồng bộ Khối
-- **Headers:** `Authorization: Bearer <authKey>`, `X-ZKV-Blob-Ids: <danh sách blobId còn trong kho — gồm cả phiên bản lịch sử versions[] — hoặc "none">`, `X-ZKV-If-Version: <version client đang giữ>`.
-- **Xử lý trên Server:**
-  1. Nếu `X-ZKV-If-Version` khác `manifest_version` hiện tại → trả **`409 VERSION_CONFLICT`**.
-  2. Kiểm tra mọi `blobId` trong `X-ZKV-Blob-Ids` đều đã tải lên đủ và liên tục các khối `0..N-1` (`400 INCOMPLETE_CHUNKS` nếu thiếu).
-  3. Lưu `<id>.zkv` mới (bao gồm cả `nodes`, `versions[]`, `folderShares[]` và `recentAccess[]` đã mã hoá kín), tăng `manifest_version + 1`, gia hạn TTL và **xoá sạch khỏi SQLite + S3 mọi khối `.part` của các `blobId` không còn nằm trong `X-ZKV-Blob-Ids`** (tệp bị xoá hoặc phiên bản lịch sử bị gỡ) cùng mọi liên kết chia sẻ trỏ vào các `blobId` đó.
+### 3. `PUT /api/share` — Đồng bộ trực tiếp Thư mục đang chia sẻ
+- Khi chủ kho thay đổi tệp/thư mục con nằm trong một nhánh thư mục đã chia sẻ từ trước, trình duyệt dùng lại `shareKey` lưu kín trong `folderShares[]` của `<id>.zkv` để đóng gói bản đồ `0x06` mới và gọi `PUT /api/share` kèm `X-ZKV-Share-Id` và `X-ZKV-Blob-Ids`. Server cập nhật `shares/<shareId>.zks`, cập nhật bảng `share_blobs` và tăng `version` — người nhận vẫn dùng nguyên link `#s=…` cũ.
 
-> **Tài nguyên tĩnh dùng chung (`SOURCE_ASSETS`):** Ngoài thư mục `public/`, server phục vụ trực tiếp các mô-đun chia sẻ giữa Client & Node (`/crypto.js`, `/keycode.js`, `/zip.js`, `/diff.js`, `/search.js`) dưới chính sách `Content-Security-Policy` chặt chẽ (`script-src 'self'`).
-
-### 4. `PATCH /api/secret/expiry` — Cấu hình thời gian tự huỷ
-- Cho phép đổi giữa `Không tự huỷ` (`ttlSeconds = 0`) và hẹn giờ tự huỷ (`60 .. 315360000` giây) mà không cần tải lại Manifest.
-
-### 5. `PUT / GET /api/secret/chunk` — Lưu & Tải Khối 4 MB
-- Lưu trên S3 tại `<id>/<blobId>/<index>.part`.
-- Chặn khối đơn `> 8 MB`, tổng một tệp `> 2 GB` (`MAX_FILE_MB`) và tổng toàn kho `> 5 GB` (`MAX_VAULT_MB`).
-
-### 6. Luồng Chia sẻ Chỉ đọc & Đồng bộ thư mục (`/api/share*`)
-- Chủ kho dùng `vaultAuthKey` gọi `POST /api/share` với `X-ZKV-Share-Id` (32 hex tính từ `shareAuthKey`), `X-ZKV-Share-Kind: file | folder`, `X-ZKV-Blob-Id` (cho tệp) hoặc `X-ZKV-Blob-Ids` (`none` nếu thư mục trống) và body là gói `0x06` đã mã hoá. Tối đa `200` liên kết chia sẻ/kho.
-- Khi thư mục đang chia sẻ có thay đổi, trình duyệt chủ kho dùng lại `shareKey` lưu kín trong `<id>.zkv` (`0x05`) để mã hoá gói `0x06` mới và gọi `PUT /api/share` — giữ nguyên link `#s=...` cũ.
-- Người nhận tách `shareKey` từ `#s=...`, dẫn xuất `shareAuthKey` rồi gọi `GET /api/share` (nhận gói `0x06` + header `X-ZKV-Share-Kind`, `X-ZKV-Share-Mode: ro`, `X-ZKV-Share-Version`, `X-ZKV-Share-Expires`) và `GET /api/share/chunk?index=<n>` (kèm `&blobId=<32hex>` nếu là thư mục) để giải mã từng khối.
+### 4. Luồng Hòm nhận tệp (`POST /api/drop` → `PUT /api/drop/chunk` → `POST /api/drop/submit` → `DELETE /api/drop/item`)
+- **Người gửi:** Gọi `GET /api/drop` lấy gói `0x08` + hạn mức → tải từng lát `4 MB` lên `PUT /api/drop/chunk?blobId=<32hex>&index=<n>` → gửi phong bì ECIES `0x07` lên `POST /api/drop/submit` kèm header `X-ZKV-Blob-Id`.
+- **Chủ kho:** Gọi `GET /api/drop/items` nhận mảng `envelopeB64`, giải mã bằng `privKey` ngay trên trình duyệt:
+  - Nếu **Nhập vào kho**: gọi `PUT /api/secret` đưa thông tin tệp vào `<id>.zkv`, sau đó gọi `DELETE /api/drop/item?itemId=<32hex>&keepBlob=1` để chuyển tiếp sở hữu mà không cần tải lại các khối `.part`.
+  - Nếu **Từ chối**: gọi `DELETE /api/drop/item?itemId=<32hex>` (không có `keepBlob`) để server xoá sạch phong bì lẫn các khối `.part`.
 
 ---
 
-## Bảng Mã lỗi
+## 3. Hạn mức mặc định & Giới hạn tần suất (Rate Limiting)
 
-| HTTP | `error` | Khi nào xảy ra |
+Theo cấu hình `DEFAULTS` trong `src/server.js`:
+- **Kích thước gói:** Drive Manifest `≤ 10 MB`; khối `.part` đơn lẻ `≤ 8 MB` (chuẩn `4 MB`); Share Manifest `≤ 2 MB`; Drop Info `≤ 64 KB`; Drop Envelope `≤ 64 KB`.
+- **Hạn mức kho:** `2 GB / tệp` (`MAX_FILE_MB=2048`), `5 GB / kho` (`MAX_VAULT_MB=5120`), `2.000 tệp / kho`, `10.000 khối / tệp`, `200 chia sẻ / kho`, `100 hòm nhận / kho` (`100` bài mặc định, tối đa `500` bài/hòm).
+- **Rate Limit (theo IP trong cửa sổ 60 giây):** tối đa `30` yêu cầu `POST`, `120` yêu cầu `GET`, `1.200` lần `PUT` khối và `2.400` lần `GET` khối *(bật `TRUST_PROXY=1` nếu đứng sau Reverse Proxy)*.
+
+---
+
+## 4. Bảng Mã lỗi đầy đủ
+
+| HTTP | `error` | Nguyên nhân & Cách xử lý |
 |---|---|---|
-| `400` | `BAD_CONTAINER` | Gói `/api/secret` hoặc `/api/share` ngắn hơn 29 byte |
-| `400` | `BAD_VERSION` | Byte đầu của gói `/api/secret` khác `0x05` hoặc `/api/share` khác `0x06` |
-| `400` | `BAD_BLOB_ID` | Thiếu header `X-ZKV-Blob-Ids` / `X-ZKV-Blob-Id` hoặc sai định dạng 32 hex |
-| `400` | `BAD_SHARE_ID` / `BAD_SHARE_MODE` | `shareId` không đúng 32 hex hoặc chế độ khác `ro` |
-| `400` | `BAD_TTL` | Giá trị `X-ZKV-TTL` / `ttlSeconds` không hợp lệ |
-| `400` | `BAD_CHUNK_INDEX` | Tham số `index` không hợp lệ (`0..9999`) |
-| `400` | `BAD_CHUNK` | Gói `.part` ngắn hơn 17 byte hoặc byte đầu khác `0x04` |
-| `400` | `INCOMPLETE_CHUNKS` | Chốt Manifest khi có tệp chưa tải lên đủ liên tục các khối `0..N-1` |
-| `400` | `TOO_MANY_FILES` / `TOO_MANY_SHARES` / `TOO_MANY_DROPS` | Kho vượt quá 2.000 tệp, 200 liên kết chia sẻ hoặc 100 hòm nhận tệp |
-| `401` | `UNAUTHORIZED` | Thiếu hoặc sai `Authorization: Bearer <authKey / shareAuthKey / dropAuthKey>` |
-| `403` | `DROP_FULL` | Hòm nhận tệp đã đạt số lượng tệp chờ duyệt tối đa |
-| `404` | `NOT_FOUND` / `EXPIRED` | Không tìm thấy kho/khối/liên kết chia sẻ/hòm nhận hoặc đã hết hạn / đã thu hồi |
-| `409` | `VERSION_CONFLICT` / `BLOB_CONFLICT` | Xung đột phiên bản kho hoặc ghi đè `blobId` đã tồn tại từ hòm nhận |
-| `413` | `PAYLOAD_TOO_LARGE` | Vượt hạn mức khối (8 MB), gói chia sẻ (64 KB), tệp (2 GB) hoặc cả kho (5 GB) |
-| `429` | `RATE_LIMITED` | Gửi quá giới hạn tần suất theo IP |
+| `400` | `BAD_REQUEST` / `BAD_URL` | Thiếu tham số JSON/header hoặc đường dẫn URL chứa ký tự `%` lỗi mã hoá (`URIError`) |
+| `400` | `BAD_CONTAINER` / `BAD_VERSION` | Gói `/api/secret` ngắn hơn 29 byte hoặc byte đầu khác `0x05` |
+| `400` | `BAD_SHARE_CONTAINER` / `BAD_SHARE_ID` / `BAD_SHARE_KIND` / `BAD_SHARE_MODE` | Gói `0x06` sai định dạng, `shareId` không đúng 32 hex, `kind` khác `file\|folder` hoặc `mode` khác `ro` |
+| `400` | `BAD_DROP_CONTAINER` / `BAD_DROP_ENVELOPE` / `BAD_DROP_ID` / `BAD_DROP_ITEM_ID` / `BAD_DROP_LIMIT` | Gói `0x08` (< 29B) / phong bì `0x07` (< 94B) sai định dạng, sai mã 32 hex hoặc vượt giới hạn cài đặt |
+| `400` | `BAD_BLOB_ID` / `BAD_CHUNK` / `BAD_CHUNK_INDEX` / `BAD_TTL` | Sai mã `blobId` 32 hex, khối `.part` sai `0x04` (< 17B), `index` ngoài `0..9999` hoặc `TTL` ngoài phạm vi |
+| `400` | `INCOMPLETE_CHUNKS` | Chốt Manifest hoặc Submit Drop khi có `blobId` thiếu mảnh hoặc chỉ số khối không liên tục `0..N-1` |
+| `400` | `TOO_MANY_FILES` / `TOO_MANY_SHARES` / `TOO_MANY_DROPS` | Vượt 2.000 tệp, 200 liên kết chia sẻ hoặc 100 hòm nhận trên một kho |
+| `401` | `UNAUTHORIZED` | Thiếu header `Authorization: Bearer <token>` hoặc token sai độ dài / không hợp lệ |
+| `403` | `DROP_FULL` / `FORBIDDEN` | Hòm nhận đã đầy số lượt tối đa hoặc truy cập file tĩnh ngoài thư mục cho phép |
+| `404` | `NOT_FOUND` / `EXPIRED` | Kho, khối, chia sẻ hoặc hòm nhận không tồn tại, đã bị thu hồi hoặc đã quá hạn TTL |
+| `405` | `METHOD_NOT_ALLOWED` | Gửi sai HTTP method tới một endpoint hợp lệ |
+| `409` | `VERSION_CONFLICT` / `BLOB_CONFLICT` / `SHARE_EXISTS` / `DROP_EXISTS` | Phiên bản Manifest bị thiết bị khác cập nhật trước, trùng `blobId` khi tải lên Drop Box, hoặc trùng ID chia sẻ/hòm nhận |
+| `413` | `PAYLOAD_TOO_LARGE` | Vượt giới hạn dung lượng gói, khối, tệp hoặc toàn kho |
+| `429` | `RATE_LIMITED` | Gửi quá giới hạn tần suất trong 1 phút |
+| `500` | `INTERNAL` | Lỗi hệ thống nội bộ hoặc mất kết nối S3/MinIO (kiểm tra `S3_TIMEOUT_MS` hoặc trạng thái MinIO) |
+
+👉 Xem giải thích ý nghĩa các khái niệm HTTP/API tại [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).

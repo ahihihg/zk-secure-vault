@@ -1,211 +1,246 @@
-# 02 — Thuật toán Mật mã & Cây Thư mục
+# 02 — Thuật toán Mật mã & Xử lý Dữ liệu
 
-Tài liệu này trình bày chi tiết toàn bộ cơ chế mật mã và thuật toán xử lý của **ZK-Vault Drive**: từ dẫn xuất khoá HKDF-SHA256, 5 định dạng gói nhị phân (`0x04`, `0x05`, `0x06`, `0x07`, `0x08`) đến thuật toán So sánh khác biệt LCS/Myers Diff, Tìm kiếm mờ Damerau–Levenshtein và Xếp hạng Mở gần đây (Frecency).
+Tài liệu này giải thích cặn kẽ từng thuật toán phía sau **ZK-Vault Drive**: cách biến một chuỗi key 48 ký tự thành cả ổ đĩa mã hoá, cấu trúc từng byte của **5 định dạng gói nhị phân (`0x04`..`0x08`)**, thuật toán so sánh văn bản **LCS / Myers**, tìm kiếm mờ **Damerau–Levenshtein**, xếp hạng **Frecency**, đóng gói **Streaming ZIP** và ký **AWS Signature v4**.
 
-## 1. Dẫn xuất khoá từ Master Key `K` (HKDF-SHA256)
+> **Chú thích:** Nếu chưa quen các từ viết tắt như *CSPRNG*, *HKDF*, *Nonce/IV*, *AAD*, *GCM Tag*, *ECDH*, *NFD*, *Big-Endian*, hãy mở song song [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).
 
-```
-Master Key K (32 byte ngẫu nhiên từ CSPRNG — hiển thị dạng ZKV1-<43 ký tự Base64URL>)
+---
+
+## 1. Dẫn xuất khoá từ Master Key `K` & Định dạng chuỗi `ZKV1-…` (`src/crypto.js`, `src/keycode.js`)
+
+### Bài toán & Ý tưởng
+Người dùng chỉ muốn nhớ/lưu **một chuỗi chìa khoá duy nhất**, nhưng hệ thống lại cần 2 khoá hoàn toàn khác nhau: một khoá để trình duyệt tự giải mã dữ liệu, và một khoá để trình duyệt chứng minh quyền sở hữu với máy chủ — sao cho **máy chủ dù biết khoá xác thực vẫn không bao giờ tính ngược ra khoá giải mã**.
+
+### Cơ chế thực hiện (`deriveKeys`)
+1. Khi tạo kho mới, trình duyệt dùng bộ sinh số ngẫu nhiên an toàn mật mã (**CSPRNG** — `crypto.getRandomValues`) tạo ra **Master Key `K`** dài `32 byte` (`256 bit`).
+2. `src/keycode.js` mã hoá 32 byte đó theo chuẩn **Base64URL chuẩn tắc** *(chỉ gồm chữ, số, `-`, `_`, không dùng `+`, `/`, `=` để copy/dán URL an toàn)* thành chuỗi đúng `43` ký tự, gắn thêm tiền tố `ZKV1-` để thành **48 ký tự** (ví dụ: `ZKV1-AbCdEf...`).
+3. Hàm `deriveKeys(K)` dùng **HKDF-SHA256** *(Hàm dẫn xuất khoá dựa trên băm HMAC-SHA256)* với hai nhãn ngữ cảnh (`info`) tách biệt nhau hoàn toàn:
+
+```text
+Master Key K (32 byte ngẫu nhiên — ZKV1-<43 ký tự Base64URL>)
  │
- ├── HKDF-SHA256(K, salt=∅, info="zkv1/enc",  L=32) ──► encKey  (chỉ ở trình duyệt, mã hoá <id>.zkv)
- ├── HKDF-SHA256(K, salt=∅, info="zkv1/auth", L=32) ──► authKey (gửi trong Authorization: Bearer …)
- └── SHA-256("zkv1/id" ‖ authKey)[0..15]            ──► id      (32 ký tự hex định danh kho trên Server)
+ ├── HKDF-SHA256(K, salt=∅, info="zkv1/enc",  L=32) ──► encKey  (chỉ ở trên RAM trình duyệt, mã hoá <id>.zkv)
+ ├── HKDF-SHA256(K, salt=∅, info="zkv1/auth", L=32) ──► authKey (gửi trong HTTP Header Authorization: Bearer …)
+ └── SHA-256("zkv1/id" ‖ authKey)[0..15]            ──► id      (32 ký tự hex làm định danh kho trên Server)
 ```
 
-- Vì `info` khác nhau trong pha Expand của HKDF, hai khoá `encKey` và `authKey` độc lập toán học: server nhận `authKey` nhưng không có cách nào suy ra `encKey` hay `K`.
-- Server luôn **tự tính lại `id` từ `authKey`**, không nhận `id` từ client → kẻ tấn công không thể ghi đè kho của người khác.
+- **Tách miền toán học (Domain Separation):** Nhờ chuỗi `info` khác nhau (`"zkv1/enc"` vs `"zkv1/auth"`), hai khoá sinh ra độc lập toán học. Server nhận `authKey` để đối chiếu quyền nhưng vô phương tính ngược ra `K` hay `encKey`.
+- **Tự tính lại `id`:** Server luôn tự băm `SHA-256("zkv1/id" ‖ authKey)` lấy 16 byte đầu (`32 hex`) làm `id`, không tin `id` do client tự khai báo → kẻ tấn công không thể mạo danh hay ghi đè kho của người khác.
 
 ---
 
 ## 2. Gói Khối dữ liệu `.part` (`VERSION_CHUNK_PART = 0x04` — STREAM AEAD)
 
-Mọi tệp tin trong kho đều được cắt thành các lát cắt cố định `chunkSize = 4 MB` (`4.194.304 byte`). Tổng số khối là `totalChunks = max(1, ceil(size / chunkSize))` *(tệp rỗng 0 byte vẫn tạo đúng 1 khối xác thực)*.
+### Bài toán & Ý tưởng
+Nếu đọc cả một tệp video 2 GB vào RAM để mã hoá một lần (`single-shot`), trình duyệt sẽ sập ngay vì hết bộ nhớ và không thể tải lên/xuống đa luồng. **STREAM AEAD** giải quyết bằng cách cắt tệp thành các mảnh cố định `4 MB`, rồi dùng công thức toán học "khoá chặt" thứ tự từng mảnh để kẻ xấu không thể tráo mảnh, cắt bớt cuối tệp hay ghép nhầm từ tệp khác.
 
-Khi tạo tệp mới (hoặc lưu bản cập nhật của tệp `.txt`), hàm `createFileCipher()` sinh mới hoàn toàn:
-- `fileKey` (`32 byte`): khoá AES-256-GCM riêng của tệp.
-- `blobId` (`16 byte` → `32 ký tự hex`): tên thư mục phẳng trên S3 (`<id>/<blobId>/<i>.part`).
-- `noncePrefix` (`8 byte`): tiền tố cố định của tệp dùng ghép thành Nonce 12 byte.
+### Cách tính & Định dạng nhị phân (`createFileCipher`)
+Mỗi tệp tin (và mỗi phiên bản cũ khi sửa/tải mới) đều được sinh ngẫu nhiên 3 tham số mới tinh:
+- `fileKey` (`32 byte`): khoá AES-256-GCM dùng riêng cho tệp đó.
+- `blobId` (`16 byte` → `32 hex`): tên đối tượng phẳng trên S3 (`<id>/<blobId>/<i>.part`).
+- `noncePrefix` (`8 byte`): 8 byte đầu ngẫu nhiên cố định của tệp.
 
-Với khối thứ `i` (`0 <= i < totalChunks`), đặt `isLast = (i === totalChunks - 1)`:
+Với `chunkSize = 4 MB` (`4.194.304 byte`), tổng số khối là `totalChunks = max(1, ceil(size / chunkSize))` *(ngay cả tệp rỗng 0 byte vẫn tạo đúng 1 khối xác thực để chống tạo tệp giả)*. Ở khối thứ `i` (`0 <= i < totalChunks`), đặt cờ kết thúc `isLast = (i === totalChunks - 1)`:
 
-### Công thức Nonce 12 byte (`IV_i`)
-```
-+------------------------+---------------------------+
-| noncePrefix (8 byte)   | uint32_be(i) (4 byte)     |  = 12 byte (96 bit)
-+------------------------+---------------------------+
-```
-8 byte ngẫu nhiên ghép với bộ đếm chỉ số 32-bit Big-Endian đảm bảo **không bao giờ trùng lặp IV** giữa các khối của cùng tệp (hỗ trợ tối đa $2^{32}$ khối × 4 MB = **16 TB / tệp**).
+```text
+1. Công thức Nonce / IV 12 byte (IV_i):
+   +------------------------+---------------------------+
+   | noncePrefix (8 byte)   | uint32_be(i) (4 byte)     |  = 12 byte (96 bit)
+   +------------------------+---------------------------+
 
-### Công thức Móc xích xác thực 38 byte (`AAD_i`)
-```
-+--------+------------------------+--------------------+--------------------+
-| 0x04   | ASCII(blobId) (32 B)   | uint32_be(i) (4 B) | isLast (0x00|0x01) | = 38 byte
-+--------+------------------------+--------------------+--------------------+
-```
-- **Chống đảo thứ tự khối:** Đổi chỗ `0.part` và `1.part` → sai `uint32_be(i)` → thẻ GCM báo `AUTH_FAILED`.
-- **Chống cắt cụt khối cuối:** Xoá khối cuối trên S3 → khối kế cuối có `isLast = 0x00` không thể giả làm `0x01` (đồng thời lệch `totalChunks` trong Manifest) → `AUTH_FAILED` & `TRUNCATED_STREAM`.
-- **Chống ghép tráo khối giữa hai tệp:** Lệch cả `fileKey` lẫn `blobId` → `AUTH_FAILED`.
+2. Công thức Dữ liệu xác thực kèm theo 38 byte (AAD_i):
+   +--------+------------------------+--------------------+--------------------+
+   | 0x04   | ASCII(blobId) (32 B)   | uint32_be(i) (4 B) | isLast (0x00|0x01) | = 38 byte
+   +--------+------------------------+--------------------+--------------------+
 
-### Định dạng nhị phân lưu trên S3
+3. Cấu trúc gói nhị phân lưu trên S3 (<id>/<blobId>/<i>.part — tối thiểu 17 byte):
+   +--------+----------------------------------------+--------------------+
+   | 0x04   | Ciphertext của lát cắt (0 .. ≤ 4 MB)   | GCM Tag (16 byte)  |
+   +--------+----------------------------------------+--------------------+
 ```
-[0x04 (1 byte)] ‖ [Ciphertext của lát cắt (≤ 4 MB)] ‖ [GCM Tag (16 byte)]
-```
-Tổng chi phí tăng thêm chỉ **17 byte** cho mỗi khối 4 MB, đồng thời hỗ trợ tải đa luồng và truy cập ngẫu nhiên `O(1)`.
+
+> **Chú thích `uint32_be(i)`:** Ghi chỉ số nguyên `i` thành 4 byte theo thứ tự **Big-Endian** (byte lớn đứng trước). Nhờ bộ đếm 32-bit này kết hợp với `noncePrefix` riêng, một tệp có thể đạt tới $2^{32}$ khối × 4 MB = `16 TB` mà không bao giờ trùng lặp IV.
+
+### 4 lớp bảo vệ toán học của `0x04`
+1. **Chống đảo thứ tự khối (`0.part` ↔ `1.part`):** Làm lệch `uint32_be(i)` trong cả `IV_i` và `AAD_i` → giải mã báo `AUTH_FAILED`.
+2. **Chống cắt cụt khối cuối (Truncation Attack):** Nếu server xoá trộm mảnh cuối cùng, mảnh kế cuối có `isLast = 0x00` nên không thể giả làm `isLast = 0x01`, đồng thời lệch với `totalChunks` trong bản đồ kho → `TRUNCATED_STREAM` / `AUTH_FAILED`.
+3. **Chống ghép tráo giữa hai tệp (Splice Attack):** Mảnh của tệp B có `fileKey` và `blobId` trong `AAD_i` khác hẳn tệp A → bị chặn ngay.
+4. **Hao phí cực thấp:** Mỗi khối `4 MB` chỉ tốn thêm đúng **17 byte** (`1B` phiên bản + `16B` thẻ GCM) — tương đương `0,0004%`, nhưng cho phép tải lên/tải xuống đa luồng `O(1)`.
 
 ---
 
 ## 3. Gói Bản đồ Kho (`VERSION_DRIVE = 0x05` — Drive Manifest)
 
-Bản đồ toàn bộ cây thư mục của kho được lưu trong một JSON duy nhất, mã hoá bằng `encKey` với `IV` 12 byte ngẫu nhiên mới mỗi lần lưu và `AAD = [0x05]`:
+### Cấu trúc gói nhị phân
+Toàn bộ trạng thái ổ đĩa của người dùng được nén thành một JSON duy nhất, mã hoá bằng `encKey` với `IV` 12 byte ngẫu nhiên hoàn toàn mới ở mỗi lần lưu và `AAD = [0x05]` (tối thiểu 29 byte, server giới hạn tối đa `10 MB`):
 
-```
+```text
 [0x05 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON] ‖ [GCM Tag (16 byte)]
 ```
 
-### Cấu trúc JSON bên trong gói `0x05`
+### Cấu trúc JSON đầy đủ bên trong gói `0x05`
 ```json
 {
   "schema": 1,
-  "updatedAt": 1763513021000,
+  "updatedAt": 1765423000000,
   "nodes": [
+    { "id": "f_work", "type": "folder", "parentId": "root", "name": "Công việc", "createdAt": 1765400000000, "updatedAt": 1765400000000 },
     {
-      "id": "f_8a12bc90de114501",
-      "type": "folder",
-      "parentId": "root",
-      "name": "Công việc",
-      "createdAt": 1763513000000,
-      "updatedAt": 1763513000000
-    },
-    {
-      "id": "f_3c99ef01ab227788",
-      "type": "folder",
-      "parentId": "f_8a12bc90de114501",
-      "name": "Dự án 2026",
-      "createdAt": 1763513010000,
-      "updatedAt": 1763513010000
-    },
-    {
-      "id": "n_55df1099aa33cc44",
+      "id": "n_plan",
       "type": "file",
-      "parentId": "f_3c99ef01ab227788",
+      "parentId": "f_work",
       "name": "ke-hoach.txt",
       "mime": "text/plain; charset=utf-8",
       "size": 128,
       "blobId": "8f3a9c1204e7b5d19a003ef812cd4490",
-      "fileKey": "q7L9xM2n8vKpR4tW1zXcY6bN0mJqL3sH5gFdSaQwErT",
-      "noncePrefix": "Yt8_1kLp9mA",
+      "fileKey": "<43-char Base64URL>",
+      "noncePrefix": "<11-char Base64URL>",
       "chunkSize": 4194304,
       "totalChunks": 1,
       "version": 2,
       "versions": [
-        {
-          "version": 1,
-          "name": "ke-hoach.txt",
-          "mime": "text/plain; charset=utf-8",
-          "size": 96,
-          "blobId": "1a2b3c4d5e6f708192a3b4c5d6e7f809",
-          "fileKey": "…",
-          "noncePrefix": "…",
-          "chunkSize": 4194304,
-          "totalChunks": 1,
-          "savedAt": 1763512900000
-        }
+        { "version": 1, "name": "ke-hoach.txt", "mime": "text/plain; charset=utf-8", "size": 96, "blobId": "1a2b...", "fileKey": "…", "noncePrefix": "…", "chunkSize": 4194304, "totalChunks": 1, "savedAt": 1765390000000 }
       ],
-      "createdAt": 1763513020000,
-      "updatedAt": 1763513020000
+      "createdAt": 1765390000000,
+      "updatedAt": 1765423000000
     }
   ],
-  "recentAccess": [
-    { "nodeId": "n_55df1099aa33cc44", "lastOpenedAt": 1763513050000, "openCount": 3 }
-  ]
+  "folderShares": [ { "shareId": "…", "folderId": "f_work", "shareKey": "…", "createdAt": 1765410000000, "expiresAt": 0 } ],
+  "fileShares":   [ { "shareId": "…", "nodeId": "n_plan", "blobId": "8f3a...", "shareKey": "…", "name": "ke-hoach.txt", "createdAt": 1765415000000, "expiresAt": 0 } ],
+  "folderDrops":  [ { "dropId": "…", "folderId": "f_work", "dropToken": "…", "privKey": "<PKCS#8 Base64URL>", "title": "Hộp nộp báo cáo", "createdAt": 1765420000000, "expiresAt": 0 } ],
+  "trash":        [ { "id": "t_old", "deletedAt": 1765421000000, "purgeAt": 1768013000000, "originalParentId": "root", "nodes": [ /* cây con gồm cả versions[] */ ] } ],
+  "recentAccess": [ { "nodeId": "n_plan", "lastOpenedAt": 1765422000000, "openCount": 3 } ]
 }
 ```
 
-### Các thuật toán kiểm chứng cây thư mục & vòng đời phiên bản
-1. **`sanitizeNodeName()`:** Đảm bảo tên dài `1..255` ký tự, cấm `/`, `\`, `\0`, `.`, `..`.
-2. **`validateDriveNodes()`:** Kiểm tra không trùng `id`, mọi `parentId` trỏ về `"root"` hoặc một `folder` hợp lệ, chạy **Cycle Detection** chặn vòng lặp cha-con (`A → B → A`), đồng thời kiểm tra mảng `versions[]` (tối đa `MAX_FILE_VERSIONS = 10` bản cũ/tệp) và gom toàn bộ `blobId` của cả bản hiện tại lẫn các bản cũ vào `blobIds`.
-3. **`collectSubtreeIds()`:** Duyệt DFS gom toàn bộ con/cháu của một thư mục phục vụ xoá đệ quy cả nhánh và lọc thư mục đích hợp lệ khi di chuyển.
-4. **Vòng đời phiên bản (`pushFileVersionSnapshot`, `restoreFileVersion`, `deleteFileVersion`):**
-   - Mỗi lần sửa tệp hoặc tải lên phiên bản mới, bản hiện tại được đóng gói thành snapshot đưa lên đầu `versions[]` (cắt tối đa 10 bản gần nhất).
-   - `restoreFileVersion()` khôi phục **không phá huỷ**: đẩy bản hiện tại vào `versions[]`, đưa bản được chọn lên làm bản hiện tại với số phiên bản tăng tiếp và gỡ khỏi `versions[]` để không bao giờ trùng `blobId`.
-5. **`validateRecentAccess()`:** Kiểm chứng mảng `recentAccess[]`, tự động loại bỏ `nodeId` của tệp đã xoá, gộp trùng và giữ tối đa `MAX_RECENT_ACCESS = 20` mục mới nhất.
+### Các thuật toán bảo vệ tính toàn vẹn cây thư mục & vòng đời dữ liệu
+1. **`sanitizeNodeName()`:** Chặn tên rỗng, dài quá `255` ký tự hoặc chứa ký tự leo thang đường dẫn (`/`, `\`, `\0`, `.`, `..`).
+2. **`validateDriveNodes()` (Kiểm chứng cây & Phát hiện chu trình):** Kiểm tra không trùng `id`, mọi `parentId` trỏ về `"root"` hoặc một `folder` có thật, chạy thuật toán **Cycle Detection** chặn vòng lặp cha-con (`A → B → A` → báo lỗi `CYCLE_DETECTED`), đồng thời hợp nhất `allBlobIds` gồm cả bản hiện hành và mảng `versions[]` (giới hạn `MAX_FILE_VERSIONS = 10` bản cũ/tệp).
+3. **`collectSubtreeIds()`:** Duyệt cây theo chiều sâu (**DFS**) thu thập mọi con/cháu của một thư mục khi cần xoá nhánh hoặc lọc bỏ chính nó & con cháu khỏi danh sách thư mục đích lúc di chuyển.
+4. **Vòng đời phiên bản (`pushFileVersionSnapshot`, `restoreFileVersion`, `deleteFileVersion`):** Khi lưu đè tệp, bản cũ được đóng gói vào đầu `versions[]` (tự cắt bỏ bản vượt quá `10`). Khi khôi phục bản cũ (`restoreFileVersion`), bản hiện hành được đẩy lại vào `versions[]` rồi gỡ bản được chọn ra ngoài để không làm mất lịch sử và không bao giờ trùng `blobId`.
+5. **Thùng rác (`validateDriveTrash`, `purgeExpiredTrashEntries`) & Hợp nhất `blobIds`:** Mỗi mục xoá mềm có hạn giữ `DEFAULT_TRASH_RETENTION_MS = 30 ngày`; các mục hết hạn tự động bị lọc bỏ qua `purgeExpiredTrashEntries()`. Khi giải mã/mã hoá `0x05`, `blobIds` được hợp nhất từ **3 nguồn**: tệp đang hoạt động + mọi `versions[]` của tệp đang hoạt động + toàn bộ tệp và `versions[]` nằm trong `trash[]`.
+6. **Lọc liên kết mồ côi & Mở gần đây:** Tự động dọn các mục trong `folderShares[]`, `fileShares[]`, `folderDrops[]` trỏ tới `folderId`/`nodeId` không còn trong `nodes`, và chạy `validateRecentAccess()` lọc bỏ tệp đã xoá, giữ tối đa `MAX_RECENT_ACCESS = 20` mục.
 
 ---
 
 ## 4. Gói Bản đồ Chia sẻ (`VERSION_SHARE = 0x06` — Read-Only Share Manifest)
 
-Khi chủ kho chia sẻ riêng 1 tệp, trình duyệt sinh một khoá ngẫu nhiên độc lập `shareKey` (32 byte → 43 ký tự Base64URL đưa vào URL fragment `#s=<shareKey>`):
+### Bài toán & Ý tưởng
+Làm sao cho người ngoài xem/tải được **đúng 1 tệp hoặc 1 nhánh thư mục con** ở chế độ chỉ đọc (`ro`), tự động đồng bộ khi chủ kho sửa nội dung bên trong, nhưng **tuyệt đối không thể dùng chìa khoá chia sẻ đó để đọc kho gốc hay phiên bản cũ**?
 
-```
-shareKey (32 byte ngẫu nhiên từ CSPRNG — đặt trong URL fragment #s=…, KHÔNG gửi lên server)
+### Cơ chế thực hiện (`deriveShareKeys`, `buildFolderShareSubtree`)
+Trình duyệt sinh một khoá ngẫu nhiên `shareKey` (`32 byte` → `43 ký tự Base64URL` đặt sau dấu `#s=` trong URL):
+
+```text
+shareKey (32 byte ngẫu nhiên — đặt trong URL fragment #s=…, trình duyệt KHÔNG gửi lên server)
  │
  ├── HKDF-SHA256(shareKey, salt=∅, info="zkv1/share/enc",  L=32) ──► shareEncKey  (mã hoá gói 0x06)
- ├── HKDF-SHA256(shareKey, salt=∅, info="zkv1/share/auth", L=32) ──► shareAuthKey (Bearer cho /api/share*)
+ ├── HKDF-SHA256(shareKey, salt=∅, info="zkv1/share/auth", L=32) ──► shareAuthKey (Bearer gọi /api/share*)
  └── SHA-256("zkv1/share/id" ‖ shareAuthKey)[0..15]              ──► shareId      (32 ký tự hex)
 ```
 
-Gói `shares/<shareId>.zks` trên S3 có định dạng:
-```
+Gói `shares/<shareId>.zks` trên S3 (tối đa `2 MB`, `AAD = [0x06]`):
+```text
 [0x06 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON (kind: "file" | "folder", mode: "ro")] ‖ [GCM Tag (16 byte)]
 ```
-- **Tách miền tuyệt đối (Domain Separation):** Dùng chuỗi `info` riêng (`"zkv1/share/enc"`, `"zkv1/share/auth"`, `"zkv1/share/id"`) và `AAD = [0x06]` nên `shareKey` không bao giờ dùng được cho `/api/secret` và không giải mã được `<id>.zkv` hay bất kỳ tệp nào nằm ngoài phạm vi chia sẻ.
-- **Không mã hoá lại dữ liệu gốc:**
-  - Với `kind: "file"`: gói `0x06` chứa `(blobId, fileKey, noncePrefix, name, mime, size, chunkSize, totalChunks)` của đúng 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
-  - Với `kind: "folder"`: hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"`, đồng thời loại bỏ hoàn toàn `version` và `versions[]` để người nhận chỉ thấy bản hiện tại), gói thành JSON `nodes[]` bên trong `0x06`; người nhận tải từng khối bằng `GET /api/share/chunk?blobId=<32hex>&index=<n>` (server đối chiếu bảng `share_blobs`).
-- **Tự động đồng bộ thư mục chia sẻ (Live Sync):** `<id>.zkv` (`0x05`) lưu kèm mảng `folderShares: [{ shareId, folderId, shareKey }]` được mã hoá kín. Khi chủ kho tải thêm tệp, sửa `.txt`, đổi tên hay xoá mục bên trong thư mục đang chia sẻ, trình duyệt tự động mã hoá lại gói `0x06` mới bằng `shareKey` đó và gọi `PUT /api/share` để giữ nguyên URL `#s=...` cũ.
+- **Chia sẻ Tệp đơn (`kind: "file"`):** Chứa đúng thông số giải mã của 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
+- **Chia sẻ Thư mục & Live Sync (`kind: "folder"`):** Hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"` và **xoá sạch `version` / `versions[]`** để giữ cách ly lịch sử). Nhờ lưu sẵn `{ shareId, folderId, shareKey }` kín trong `folderShares[]` của `<id>.zkv`, mỗi lần chủ kho thay đổi tệp bên trong thư mục đó, trình duyệt tự động đóng gói lại `0x06` và cập nhật qua `PUT /api/share` mà không đổi URL `#s=…`.
 
 ---
 
-## 5. Hòm nhận tệp Zero-Knowledge (`VERSION_DROP_ENVELOPE = 0x07` & `VERSION_DROP_INFO = 0x08`)
+## 5. Hòm nhận tệp Zero-Knowledge (`VERSION_DROP_INFO = 0x08` & `VERSION_DROP_ENVELOPE = 0x07`)
 
-Cho phép chủ kho tạo liên kết `#d=<dropToken>` (kèm alias `#drop=`) trỏ tới một thư mục đích. Người ngoài có link chỉ có thể mã hoá gửi tệp vào, không đọc được kho hay các tệp của người khác gửi trước đó.
+### Bài toán & Ý tưởng
+Khác với chia sẻ chỉ đọc (`#s=…` — nhiều người tải về từ kho), Hòm nhận tệp (`#d=…` — Drop Box) giải quyết chiều ngược lại: **nhiều người lạ nộp tệp vào một thư mục trong kho của bạn mà không ai đọc được dữ liệu trong kho, cũng không đọc được bài của nhau**. Nếu dùng chung 1 khoá đối xứng, người gửi A cầm khoá đó sẽ giải mã trộm được bài của người gửi B; do đó cần chuyển sang **mật mã bất đối xứng**.
 
-1. **Tạo cặp khoá bất đối xứng ECDH P-256:** Chủ kho sinh `(pubKey, privKey)` — `privKey` (PKCS#8) lưu kín trong mảng `folderDrops` của `<id>.zkv` (`0x05`), còn `dropToken` dẫn xuất tách miền tương tự Share:
-   - `HKDF-SHA256(dropToken, "zkv1/drop/info")` → mã hoá gói **Drop Info (`0x08`)** tại `drops/<dropId>.zkd` chứa `{ title, description, pubKey }`.
-   - `HKDF-SHA256(dropToken, "zkv1/drop/auth")` → `dropAuthKey` (`Bearer` cho người gửi gọi `GET /api/drop`, `PUT /api/drop/chunk`, `POST /api/drop/submit`) và `dropId = SHA-256("zkv1/drop/id" ‖ dropAuthKey)[0..15]`.
-2. **Gửi tệp bằng ECIES (`0x07`):** Với mỗi tệp gửi lên, trình duyệt người gửi mã hoá các khối `≤ 4 MB` (`0x04`) bằng `(fileKey, blobId, noncePrefix)` ngẫu nhiên, rồi sinh cặp khoá tạm ECDH P-256 `(ephPub, ephPriv)` để niêm phong phong bì `drops/<dropId>/items/<itemId>.zke`:
+### Cấu trúc 2 gói nhị phân & Thuật toán ECIES ECDH P-256
+1. **Khởi tạo Hòm nhận (`0x08` — Drop Info):**
+   Chủ kho sinh cặp khoá bất đối xứng trên đường cong **ECDH P-256** (`pubKey` 65 byte dạng `0x04 || X || Y`, và `privKey` chuẩn `PKCS#8` cất kín trong `folderDrops[]` của `<id>.zkv`) cùng một chuỗi `dropToken` ngẫu nhiên 32 byte đặt sau `#d=…`:
+   ```text
+   dropToken (trong URL fragment #d=…)
+    ├── HKDF-SHA256(dropToken, info="zkv1/drop/info") ──► dropInfoKey (mã hoá gói 0x08 drops/<dropId>.zkd)
+    ├── HKDF-SHA256(dropToken, info="zkv1/drop/auth") ──► dropAuthKey (Bearer cho /api/drop, /api/drop/chunk, /api/drop/submit)
+    └── SHA-256("zkv1/drop/id" ‖ dropAuthKey)[0..15]  ──► dropId      (32 ký tự hex)
    ```
-   [0x07 (1B)] ‖ [ephPub (65B)] ‖ [IV (12B)] ‖ [AES-GCM(tên tệp, fileKey, blobId, ghi chú)] ‖ [Tag (16B)]
+   Gói `0x08` (`[0x08 | IV 12B | Ciphertext { title, description, pubKey } | Tag 16B]`) cho phép người giữ link biết tên hòm nhận và lấy `pubKey`.
+
+2. **Nộp tệp bằng ECIES (`0x07` — Drop Envelope, tối thiểu 94 byte):**
+   Với từng tệp nộp lên, trình duyệt người gửi mã hoá các khối `≤ 4 MB` (`0x04`) bằng `(fileKey, blobId, noncePrefix)` mới toanh, sau đó sinh **cặp khoá tạm dùng 1 lần `(ephPub, ephPriv)`** trên ECDH P-256:
+   - Thực hiện phép trao đổi khoá `sharedSecret = ECDH(ephPriv, pubKey)`.
+   - Dẫn xuất khoá bọc phong bì:
+     `envelopeKey = HKDF-SHA256(sharedSecret, salt = ephPub ‖ pubKey, info = "zkv1/drop/envelope")`.
+   - Mã hoá AES-256-GCM thông tin tệp `(tên tệp, dung lượng, ghi chú, fileKey, blobId, noncePrefix)` kèm `AAD = 0x07 ‖ ephPub ‖ pubKey`:
+   ```text
+   [0x07 (1B)] ‖ [ephPub (65B: 0x04||X||Y)] ‖ [IV (12B)] ‖ [Ciphertext metadata & fileKey] ‖ [GCM Tag (16B)]
    ```
-   Trong đó `envelopeKey = HKDF-SHA256(ECDH(ephPriv, pubKey), salt = ephPub ‖ pubKey, info = "zkv1/drop/envelope")` và `AAD = 0x07 ‖ ephPub ‖ pubKey`.
-3. **Chủ kho duyệt & nhập `O(1)`:** Khi mở kho, trình duyệt chủ kho dùng `privKey` giải mã từng phong bì `0x07`, gắn metadata tệp vào Drive Manifest (`PUT /api/secret` — không cần tải lại các khối `.part`), rồi xác nhận `DELETE /api/drop/item?itemId=...&keepBlob=1`. Nếu từ chối, server xoá sạch cả phong bì lẫn các khối `.part`.
+   Người gửi vứt bỏ `ephPriv` ngay sau khi niêm phong xong → từ đó trở đi chỉ duy nhất chủ kho giữ `privKey` trong `<id>.zkv` mới tính lại được `ECDH(privKey, ephPub) === sharedSecret` để mở phong bì `0x07`.
 
 ---
 
-## 5. Thuật toán So sánh văn bản LCS DP + Myers & Inline Token Diff (`src/diff.js`)
+## 6. Thuật toán So sánh văn bản LCS DP + Myers & Inline Token Diff (`src/diff.js`)
 
-Khi người dùng mở **Lịch sử phiên bản** của tệp văn bản, trình duyệt giải mã hai phiên bản tại máy và chạy `ZKDiff.diffLines(oldText, newText)`:
+### Bài toán & Ý tưởng
+Khi xem lại lịch sử chỉnh sửa của một tệp `.txt` hoặc mã nguồn, người dùng cần nhìn ngay ra dòng nào thêm/xoá, chữ nào bị sửa trong một dòng, và mức độ giống nhau bao nhiêu %. Nếu hai tệp dài hàng nghìn dòng mà luôn dùng ma trận quy hoạch động cổ điển $O(N \times M)$, trình duyệt có thể tốn hàng trăm MB RAM; vì vậy `src/diff.js` phối hợp hai thuật toán theo quy mô dữ liệu.
 
-1. **Cắt tiền tố / hậu tố giống nhau trong $O(\min(N, M))$:** Loại bỏ nhanh các dòng đầu/cuối không đổi trước khi đưa phần lõi `(midA, midB)` vào quy hoạch động.
-2. **Hai chế độ tìm đường đi chỉnh sửa ngắn nhất:**
-   - **LCS Dynamic Programming (`computeLcsOpsDP`):** Khi $|midA| \times |midB| \le 2.500.000$ ô, dùng mảng phẳng `Int32Array` tính chính xác bảng LCS theo độ phức tạp thời gian $O(|midA| \cdot |midB|)$.
-   - **Myers Shortest Edit Script (`computeMyersOps`):** Khi vượt ngưỡng, tự động chuyển sang thuật toán Myers với độ phức tạp $O((|midA| + |midB|) \cdot D)$ ($D$ là khoảng cách chỉnh sửa tối thiểu, giới hạn `MAX_MYERS_D = 2000`).
-3. **Inline Token Diff (`diffLineTokens`) & Side-by-Side:**
-   - Gom các khối `del` và `add` kề nhau thành từng cặp `replace`, tách token Unicode tiếng Việt (`tokenizeLine`), chạy LCS trên token để tô nổi bật đúng từ bị thêm/xoá bên trong dòng.
-   - Tính tỷ lệ tương đồng theo hệ số Dice–LCS:
-     $$\text{similarity} = \frac{2 \times \text{unchanged}}{\text{oldTotal} + \text{newTotal}}$$
-
----
-
-## 6. Thuật toán Tìm kiếm mờ tiếng Việt & Damerau–Levenshtein (`src/search.js`)
-
-Mọi thao tác tìm kiếm đều chạy 100% trong RAM trình duyệt thông qua `ZKSearch.searchDriveNodes()`:
-
-1. **Chuẩn hoá Unicode NFD & ánh xạ vị trí gốc (`normalizeVietnamese`, `buildNormalizedIndexMap`):** Chuyển `đ/Đ → d`, loại bỏ dấu thanh tiếng Việt và lưu bảng ánh xạ `[start, end]` về chuỗi gốc để tô `<mark class="search-hit">` đúng trên tên có dấu.
-2. **Chấm điểm đa tầng theo từng từ khoá (AND logic):**
-   - Khớp chính xác (`100`) → Khớp tiền tố (`88`) → Khớp chuỗi con (`74–80`).
-   - **Optimal String Alignment / Damerau–Levenshtein (`damerauLevenshtein`):** Hỗ trợ chèn, xoá, thay thế và hoán vị 2 ký tự kề nhau (ngưỡng khoảng cách `1` với từ 4–6 ký tự, `2` với từ ≥ 7 ký tự, ví dụ `"kehocah"` vẫn khớp `"ke-hoach.txt"`).
-   - **Subsequence Fuzzy (`matchSubsequence`):** Khớp chuỗi con không liên tiếp kiểu `Ctrl+P`, thưởng điểm cho đầu từ và chuỗi liên tiếp.
-   - **Khớp đường dẫn / MIME:** Kết hợp tìm theo thư mục cha và bộ lọc loại (`folder`, `text`, `image`, `pdf`, `other`).
+### Quy trình xử lý của `ZKDiff.diffLines(oldText, newText)`
+1. **Cắt tỉa đầu/đuôi trong `O(min(N, M))`:** Bỏ qua các dòng giống hệt nhau ở đầu tệp và cuối tệp để thu gọn phần khác biệt lõi `(midA, midB)`.
+2. **Chọn bộ giải tự động theo ngưỡng kích thước:**
+   - **LCS Dynamic Programming (`computeLcsOpsDP`):** Khi `|midA| × |midB| <= MAX_DP_CELLS (2.500.000 ô)`, dùng mảng phẳng `Int32Array` tính bảng quy hoạch động **Longest Common Subsequence** (*Chuỗi con chung dài nhất*) cho kết quả tối ưu tuyệt đối.
+   - **Myers Shortest Edit Script (`computeMyersOps`):** Khi vượt ngưỡng `2.500.000` ô, tự động chuyển sang thuật toán **Myers `O((N+M)D)`** (với `D` là số bước sửa tối thiểu, giới hạn `MAX_MYERS_D = 2000`), chỉ lưu đường biên thay vì toàn bảng vuông.
+3. **Inline Token Diff (`diffLineTokens`) & Hệ số tương đồng:**
+   - Với các cặp dòng `del` + `add` kề nhau (gọi là `replace`), hàm `tokenizeLine()` tách chính xác từng từ tiếng Việt có dấu, khoảng trắng và dấu câu rồi chạy LCS mức từ để tô nổi bật đúng chữ đã sửa bên trong dòng.
+   - Tính phần trăm tương đồng theo công thức Dice–LCS: `similarity = (2 * unchanged) / (oldTotal + newTotal)`.
 
 ---
 
-## 7. Thuật toán Đề xuất Mở gần đây — Exponential Time-Decay Frecency (`src/search.js`)
+## 7. Thuật toán Tìm kiếm mờ tiếng Việt & Đề xuất Mở gần đây (`src/search.js`)
 
-`ZKSearch.rankRecentlyOpened()` xếp hạng các tệp nên đề xuất ở khu vực **Mở gần đây** bằng điểm **Frecency**:
+### 1. Tìm kiếm mờ tiếng Việt (`searchDriveNodes`)
+Mọi thao tác tìm kiếm chạy hoàn toàn trên RAM trình duyệt qua 3 bước:
+1. **Chuẩn hoá Unicode NFD (`normalizeVietnamese`, `buildNormalizedIndexMap`):** Tách ký tự tiếng Việt có dấu theo chuẩn NFD, xoá dấu thanh, đổi `đ/Đ → d`, đồng thời xây dựng **bảng ánh xạ vị trí ngược về chuỗi gốc** để khi tìm không dấu `"do an"` vẫn tô sáng (`<mark class="search-hit">`) chuẩn xác từng chữ trên `"Đồ án 2026"`.
+2. **Chấm điểm đa tầng (kết hợp nhiều từ khoá theo phép AND):**
+   - Khớp chính xác (`100` điểm) → Khớp tiền tố (`88`) → Khớp chuỗi con (`74–80`).
+   - **Khoảng cách Damerau–Levenshtein (`damerauLevenshtein`):** Cho phép khớp dù gõ thừa, thiếu, sai 1 ký tự hoặc **đổi chỗ 2 chữ kề nhau** (cho phép khoảng cách `1` với từ 4–6 ký tự và `2` với từ ≥ 7 ký tự — ví dụ gõ `"kehocah"` vẫn khớp `"ke-hoach.txt"`).
+   - **Subsequence Fuzzy (`matchSubsequence`):** Khớp chữ cái theo thứ tự nhưng không cần đứng cạnh nhau (kiểu `Ctrl+P`, cộng thưởng khi trùng chữ cái đầu từ).
+3. **Lọc loại tệp & theo đường dẫn cha:** Hỗ trợ lọc theo chip (`folder`, `text`, `image`, `pdf`, `other`) và ghép điểm nếu từ khoá khớp tên thư mục mẹ.
 
-$$\text{openScore} = \left(70 + 25 \cdot \log_2(1 + \text{openCount})\right) \cdot e^{-\frac{\ln(2) \cdot \Delta t_{\text{open}}}{6\text{ giờ}}}$$
+### 2. Đề xuất Mở gần đây — Exponential Time-Decay Frecency (`rankRecentlyOpened`)
+Thay vì chỉ xếp theo "mở gần nhất" (rất dễ trôi mất tệp quan trọng dùng hằng ngày) hay "mở nhiều nhất" (tệp cũ từ tháng trước mãi đứng đầu), `rankRecentlyOpened()` kết hợp cả **tần suất (`openCount`)** lẫn **độ suy giảm theo thời gian (bán rã hàm mũ)**:
 
-$$\text{editScore} = 30 \cdot e^{-\frac{\ln(2) \cdot \Delta t_{\text{edit}}}{7\text{ ngày}}}, \quad \text{score} = \text{openScore} + \text{editScore}$$
+```text
+openScore = (70 + 25 * log2(1 + openCount)) * 2^(-t_open / 6 giờ)
+editScore =  30 * 2^(-t_edit / 7 ngày)
+score     = openScore + editScore
+```
 
-- Danh sách `recentAccess[]` (tối đa `20` mục) được lưu mã hoá kín ngay trong gói Drive Manifest `0x05` (`<id>.zkv`): gắn ké (Piggyback) khi lưu kho, và đồng bộ ngầm sau 10 giây hoặc ngay khi bấm **Đóng kho** khi người dùng chỉ đọc/mở tệp.
+> **Giải thích trực quan:** Mỗi `6 giờ` trôi qua không mở lại, điểm lượt mở giảm đi một nửa; mỗi `7 ngày` không sửa, điểm chỉnh sửa giảm một nửa. Nhờ vậy tệp bạn mở 10 lần hôm nay luôn nổi bật hơn tệp mới bấm nhầm 1 lần. Toàn bộ `recentAccess[]` (tối đa `20` mục) được lưu kín trong `<id>.zkv` bằng cơ chế **Piggyback Sync** *(ghép ké khi lưu kho, hoặc tự đồng bộ ngầm sau 10 giây / khi bấm Đóng kho — 0 byte trong `localStorage`)*.
+
+---
+
+## 8. Đóng gói `.zip` Truyền luồng (`src/zip.js`) & Ký `AWS4-HMAC-SHA256` (`src/s3.js`)
+
+### 1. Streaming ZIP trên trình duyệt (`src/zip.js` — 522 dòng)
+- **Không tốn RAM khi nén thư mục lớn:** `createStreamingZipWriter()` ghi thẳng xuống `WritableStream` theo chuẩn PKWARE `.ZIP` bằng phương thức `STORE` (0 = không nén CPU vì tệp ảnh/PDF/video hay bản mã phần lớn đã nén sẵn), bật bit cờ **UTF-8 (`0x0800`)** cho tên tiếng Việt và **Data Descriptor (`0x0008`)** để không cần biết trước mã kiểm lỗi hay kích thước trước khi đẩy từng khối 4 MB qua.
+- **CRC-32 chuẩn IEEE 802.3 (`crc32Update`):** Tính kiểm tổng cuốn chiếu ngay trong khi từng mảnh 4 MB đi qua, sau đó ghi `ZIP64` mở rộng nếu tổng kích thước hoặc số mục vượt ngưỡng 32-bit (`4 GB`).
+- **Phục vụ cả tải 1 thư mục lẫn chọn nhiều mục:** `collectFolderEntries()` giữ nguyên cả **thư mục con rỗng**; `collectSelectedEntries()` tự khử trùng nếu người dùng vừa chọn thư mục mẹ vừa chọn thư mục con bên trong, đồng thời đổi tên hậu tố nếu hai tệp khác nhánh trùng tên ở cấp gốc; mọi đường dẫn đều qua `normalizeZipPath()` chặn `../`.
+
+### 2. Client S3 thuần Node.js (`src/s3.js` — 196 dòng)
+Thay vì kéo thêm hàng chục MB `aws-sdk`, `src/s3.js` tự cài đặt trọn vẹn chuẩn ký **AWS Signature Version 4**:
+1. Băm nội dung gửi đi bằng `SHA-256` (`x-amz-content-sha256`).
+2. Dựng *Canonical Request* (phương thức, URI chuẩn hoá RFC 3986, các header đã sắp xếp) rồi băm tạo chuỗi cần ký *StringToSign*.
+3. Dẫn xuất khoá ký 4 bậc bằng `HMAC-SHA256`: `SecretKey` → `kDate` → `kRegion` → `kService ("s3")` → `kSigning ("aws4_request")`, ký lấy chữ ký hex đặt vào header `Authorization`.
+4. Mọi yêu cầu mạng đều gắn bộ ngắt tự động `AbortSignal.timeout(S3_TIMEOUT_MS)` (mặc định 30 giây).
+
+---
+
+## Chú thích nhanh thuật ngữ dùng trong bài
+
+- **HKDF-SHA256 & Domain Separation:** Dẫn xuất nhiều khoá con độc lập toán học từ 1 khoá gốc bằng cách đổi chuỗi nhãn `info`.
+- **Nonce / IV, AAD & GCM Tag:** Bộ 3 thành phần đảm bảo tính duy nhất và tính toàn vẹn của mỗi gói AES-256-GCM.
+- **ECIES ECDH P-256 & Ephemeral Key:** Giao thức mật mã bất đối xứng tạo khoá chung dùng 1 lần để gửi ẩn danh vào Drop Box (`0x07`).
+- **LCS DP & Myers Diff:** Hai thuật toán tìm khác biệt văn bản tối ưu theo kích thước tệp.
+- **Unicode NFD & Damerau–Levenshtein:** Kỹ thuật bỏ dấu giữ đúng vị trí highlight và đo sai số gõ phím tiếng Việt.
+- **Frecency & Piggyback Sync:** Xếp hạng mở gần đây kết hợp tần suất + độ mới và lưu ké không cần gửi request thừa.
+- **Streaming ZIP & CRC-32 IEEE 802.3:** Đóng gói tệp `.zip` từng khúc ra thẳng ổ đĩa kèm mã kiểm lỗi chuẩn.
+
+👉 Tra cứu giải thích chi tiết hơn tại [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).

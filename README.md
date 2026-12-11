@@ -1,121 +1,163 @@
 # ZK-Vault Drive
 
-**Ổ đĩa đám mây Zero-Knowledge bằng một key duy nhất** — giao diện **Block/Card kiểu Google Drive** (chuyển đổi Lưới/Danh sách), quản lý cây thư mục lồng nhau nhiều tầng, lưu trữ tệp lớn (mỗi tệp ≤ **2 GB**, cả kho ≤ **5 GB**, chia khối `4 MB`), **lịch sử phiên bản tệp** (tối đa 10 bản cũ/tệp kèm **so sánh khác biệt LCS/Myers Diff**), **tìm kiếm mờ tiếng Việt + Damerau–Levenshtein**, **đề xuất Mở gần đây (Frecency)** đồng bộ kín trong kho, **chọn nhiều mục** tải `.zip` / di chuyển / xoá mềm hàng loạt, **Thùng rác** giữ bản phục hồi 30 ngày, **Trung tâm quản lý liên kết chia sẻ**, **Hòm nhận tệp một chiều (`#d=...`)** bằng ECIES P-256, xem trước an toàn ảnh/PDF, chia sẻ liên kết **chỉ đọc (`#s=...`)** cho từng tệp hoặc **cả thư mục tự động đồng bộ** (`PUT /api/share`), **tải cả thư mục thành `.zip` truyền luồng** qua `showSaveFilePicker` (kèm fallback Blob đa trình duyệt) — không cần tài khoản, **0 byte `localStorage`**. Server và S3 hoàn toàn không biết tên tệp hay cấu trúc thư mục.
+**Một chiếc chìa khoá (`ZKV1-…`) = Một ổ đĩa đám mây riêng tư, mã hoá đầu-cuối 100% tại trình duyệt.**
 
+**ZK-Vault Drive** là nền tảng lưu trữ và chia sẻ tài liệu hoạt động theo mô hình **Zero-Knowledge** *(máy chủ chỉ lưu bản mã, hoàn toàn không đọc được tên tệp, nội dung hay cấu trúc thư mục)* và **Zero-Dependency** *(toàn bộ ứng dụng không cài bất kỳ thư viện `npm` bên thứ ba nào)*. Không cần đăng ký tài khoản, không lưu bất kỳ byte nào vào `localStorage` *(bộ nhớ dài hạn của trình duyệt)* — toàn bộ cây thư mục chỉ được giải mã tạm thời trên RAM khi bạn nhập chìa khoá.
+
+> **Mới làm quen với các từ chuyên môn mật mã hoặc web?** Mở nhanh [Từ điển Thuật ngữ Kỹ thuật](docs/00-tu-dien-thuat-ngu.md) bất cứ lúc nào để xem giải thích bằng ngôn ngữ đời thường kèm vị trí dùng trong code.
+
+```text
+1. Khởi tạo kho ──► Trình duyệt sinh Master Key ZKV1-… (256-bit) ──► Tạo thư mục / Soạn .txt / Tải tệp ≤ 2 GB (chia khối 4 MB)
+2. Dán khoá     ──► Giải mã tức thì bản đồ cây thư mục tại máy   ──► Xem trước Ảnh & PDF / So sánh phiên bản / Chia sẻ #s=… / Nhận tệp #d=…
 ```
-khởi tạo kho  ──►  sinh key ZKV1-… 256-bit  ──►  tạo folder / soạn .txt / tải tệp lớn (chia khối 4 MB)
-dán key       ──►  giải mã cây thư mục tại máy  ──►  xem trước ảnh & PDF / sửa .txt / chia sẻ #s=… / tải thẳng ra đĩa
-```
 
-## Chạy thử
+---
 
-Không cần `npm install`. Server chỉ dùng module có sẵn trong Node 24 (`node:http`, `node:sqlite`, `node:crypto`, `node:child_process`) theo mô hình **Hybrid toàn thời gian**:
-- **SQLite** (`data/vault.db`): chỉ lưu metadata vòng đời, khoá phiên bản, chỉ số khối, chia sẻ & hòm nhận tệp (`secrets`, `vault_meta`, `secret_chunks`, `shares`, `share_blobs`, `drops`, `drop_items`, `drop_blobs`).
-- **S3 / MinIO** (bucket `zk-vault`): lưu 100% bản mã theo cấu trúc **phẳng hoàn toàn** (`<id>.zkv` bản đồ kho `0x05`, `<id>/<blobId>/<index>.part` khối 4 MB `0x04`, `shares/<shareId>.zks` gói chia sẻ `0x06`, và `drops/<dropId>.*` gói `0x08`/`0x07`).
+## Tính năng nổi bật
 
-### Cách 1: Dùng Docker Desktop (1 lệnh duy nhất)
+### 1. Lưu trữ & Quản lý dạng Cloud Drive
+- **Giao diện Block/Card kiểu Google Drive:** Chuyển đổi tức thì giữa **Lưới (Grid)** và **Danh sách (List)**, bộ lọc theo loại tệp (`Thư mục`, `Văn bản`, `Ảnh`, `PDF`, `Khác`).
+- **Tệp lớn tới nhiều GB không tràn RAM:** Hỗ trợ mặc định **≤ 2 GB / tệp**, **≤ 5 GB / kho**, tối đa **2.000 tệp / kho**. Tệp được cắt thành từng khối `4 MB` (`0x04` — *STREAM AEAD: mã hoá theo từng mảnh có chỉ số thứ tự để tải đa luồng và chống tráo/cắt khối*), tải lên 3 luồng song song và tải xuống 4 luồng song song ghi thẳng ra đĩa qua `showSaveFilePicker` *(hoặc tự động dùng Blob Fallback ≤ 250 MB trên trình duyệt chưa hỗ trợ)*.
+- **Đầy đủ thao tác tệp & thư mục:** Tạo thư mục lồng nhiều cấp, tải cả thư mục từ máy (`webkitdirectory`), kéo-thả, tạo/xem/sửa trực tiếp tệp văn bản (`.txt`, `.md`, `.json`, …), đổi tên/di chuyển **tức thì (0 ms)** không cần sao chép dữ liệu trên S3.
+- **Chọn nhiều mục & Tải `.zip` truyền luồng:** Tích chọn nhiều tệp/thư mục để tải gộp thành 1 tệp `.zip` (*Streaming ZIP* ghi trực tiếp ra đĩa, hỗ trợ UTF-8 tiếng Việt và ZIP64), di chuyển hàng loạt hoặc xoá mềm hàng loạt.
+- **Thùng rác (Soft Delete) 30 ngày:** Tệp/thư mục bị xoá được giữ trong Thùng rác tối đa `30 ngày` trước khi tự huỷ để có thể khôi phục; đồng thời tự động thu hồi mọi liên kết chia sẻ gắn với nhánh bị xoá.
 
-Mở Docker Desktop, sau đó chạy:
+### 2. Lịch sử Phiên bản, So sánh Diff & Tìm kiếm Thông minh
+- **Lịch sử phiên bản tệp:** Giữ tối đa `10` phiên bản cũ cho mỗi tệp; hỗ trợ khôi phục bản cũ không làm mất bản hiện tại và tự động dọn khối rác khi xoá bản cũ.
+- **So sánh khác biệt văn bản (Side-by-Side Diff):** Dùng thuật toán **LCS Dynamic Programming** *(tìm chuỗi dòng chung dài nhất)* và tự động chuyển sang **Myers `O((N+M)D)`** cho tệp dài, tô sáng từng từ tiếng Việt thay đổi và tính `%` tương đồng.
+- **Tìm kiếm mờ tiếng Việt & Đề xuất Mở gần đây:** Chuẩn hoá bỏ dấu NFD, khớp chịu lỗi gõ sai nhờ **khoảng cách Damerau–Levenshtein** (ví dụ gõ `"kehocah"` vẫn ra `ke-hoach.txt`), và xếp hạng khu vực **Mở gần đây** bằng công thức **Frecency** *(kết hợp tần suất và độ mới theo thời gian)* được mã hoá kín trong `<id>.zkv` (tối đa `20` mục).
 
+### 3. Chia sẻ Chỉ đọc, Hòm nhận tệp & Bảo mật Chủ động
+- **Chia sẻ chỉ đọc (`#s=…`) cho Tệp hoặc Thư mục tự đồng bộ:** Phần khoá chia sẻ `shareKey` nằm sau dấu `#` (*URL fragment — trình duyệt không bao giờ gửi lên HTTP server*). Khi chia sẻ thư mục, mỗi lần chủ kho thêm/sửa/xoá bên trong, gói chia sẻ `0x06` tự động đồng bộ qua `PUT /api/share` mà không đổi link; người nhận có thể xem trước ảnh/PDF và tải cả thư mục `.zip`.
+- **Trung tâm quản lý chia sẻ (Share Dashboard):** Tập trung toàn bộ liên kết tệp & thư mục đang hoạt động để lọc, sao chép hoặc thu hồi đồng loạt (`DELETE /api/shares`).
+- **Hòm nhận tệp một chiều (`#d=…` — Drop Box):** Dùng mật mã bất đối xứng **ECIES trên đường cong ECDH P-256** (`0x07`/`0x08`) cho phép người ngoài gửi tệp bí mật vào một thư mục chỉ định mà **không đọc được** bất kỳ dữ liệu nào trong kho hay bài nộp của người khác; chủ kho xem trước rồi bấm **Nhập vào kho** hoặc **Từ chối**.
+- **Xem trước an toàn (Safe Preview) & Xác nhận 2 bước:** Kiểm chứng **magic bytes** *(chữ ký nhị phân đầu tệp)* để chặn tệp HTML/JS giả mạo `.pdf`/`.png`; các thao tác nguy hiểm (Xoá kho, Dọn sạch thùng rác, Thu hồi tất cả) đều đòi hỏi bấm xác nhận 2 lần trong 5 giây.
+
+---
+
+## Yêu cầu & Hướng dẫn Chạy thử
+
+- **Yêu cầu duy nhất:** `Node.js >= 22.5.0` (bộ kiểm thử mặc định không cần cài đặt gói ngoài; dự án không cần chạy `npm install`).
+- **Kiến trúc lưu trữ Hybrid toàn thời gian** *(phối hợp 2 nơi lưu theo thế mạnh)*:
+  - **SQLite** (`data/vault.db`): chỉ lưu *metadata* *(siêu dữ liệu như thời gian tạo, thời hạn tự huỷ TTL, phiên bản chống ghi đè, chỉ số khối `committed`, bản đồ chia sẻ & hòm nhận)* qua 8 bảng: `secrets`, `vault_meta`, `secret_chunks`, `shares`, `share_blobs`, `drops`, `drop_items`, `drop_blobs`.
+  - **S3 / MinIO** (bucket `zk-vault`): lưu 100% các gói đã mã hoá theo cấu trúc **phẳng hoàn toàn**: `<id>.zkv` (`0x05`), `<id>/<blobId>/<index>.part` (`0x04`), `shares/<shareId>.zks` (`0x06`), `drops/<dropId>.zkd` (`0x08`) và `drops/<dropId>/items/<itemId>.zke` (`0x07`).
+
+### Cách 1: Dùng Docker Desktop (khuyên dùng — 1 lệnh duy nhất)
+Mở Docker Desktop, sau đó chạy tại thư mục dự án:
 ```bash
-node src/server.js
-# Tự động bật MinIO (docker compose up -d) nếu chưa chạy,
-# tạo bucket zk-vault và chạy ZK-Vault Drive tại http://127.0.0.1:8787
-# Tuỳ chọn nâng hạn mức: MAX_FILE_MB=4096 MAX_VAULT_MB=20480 node src/server.js
+npm start
+# hoặc: node src/server.js
 ```
+Server tự kiểm tra MinIO cục bộ; nếu chưa chạy sẽ tự gọi `docker compose up -d` *(ràng buộc cổng an toàn chỉ trên máy cục bộ `127.0.0.1:9000` & `127.0.0.1:9001`)*, tạo bucket `zk-vault` và mở web tại **`http://127.0.0.1:8787`**.
 
-### Cách 2: Không cần Docker Desktop — dùng `minio.exe` (Windows, siêu nhẹ RAM)
-
-Phù hợp cho máy ít RAM không muốn bật Docker Desktop:
-
-1. Tải bản thực thi đơn lẻ `minio.exe` từ trang chính thức: `https://dl.min.io/server/minio/release/windows-amd64/minio.exe` (đặt vào một thư mục tuỳ ý, ví dụ `C:\minio\minio.exe`).
-2. Mở một cửa sổ PowerShell chạy MinIO cục bộ (dùng đúng cổng và tài khoản mặc định của dự án):
+### Cách 2: Không cần Docker Desktop — dùng `minio.exe` (Windows, nhẹ RAM)
+1. Tải tệp thực thi đơn lẻ `minio.exe` từ trang chính thức MinIO (`https://dl.min.io/server/minio/release/windows-amd64/minio.exe`) về ví dụ `C:\minio\minio.exe`.
+2. Cửa sổ PowerShell 1 — bật MinIO cục bộ:
    ```powershell
    $env:MINIO_ROOT_USER="minioadmin"
    $env:MINIO_ROOT_PASSWORD="minioadmin"
    C:\minio\minio.exe server .\data\minio --console-address ":9001"
    ```
-3. Mở cửa sổ PowerShell thứ hai tại thư mục dự án và chạy server (tắt tự gọi Docker bằng `AUTO_START_MINIO=0`):
+3. Cửa sổ PowerShell 2 — bật server ZK-Vault (tắt tự gọi Docker):
    ```powershell
    $env:AUTO_START_MINIO="0"
    node src/server.js
    ```
-   Server sẽ tự phát hiện MinIO tại `http://127.0.0.1:9000`, tự tạo bucket `zk-vault` và khởi động ngay mà không cần Docker.
 
-### Cách 3: Không cần Docker Desktop — dùng Cloudflare R2 (Cloud S3, miễn phí 10 GB/tháng)
+### Cách 3: Kết nối Cloudflare R2 hoặc Amazon S3 từ xa
+Vì `src/s3.js` tự cài đặt thuật toán ký chuẩn **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)**, bạn có thể trỏ thẳng tới bucket trên đám mây (tự động bỏ qua Docker khi `S3_ENDPOINT` là máy chủ từ xa):
+```powershell
+$env:AUTO_START_MINIO="0"
+$env:S3_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+$env:S3_BUCKET="zk-vault"
+$env:S3_REGION="auto"
+$env:S3_ACCESS_KEY="<R2_ACCESS_KEY_ID>"
+$env:S3_SECRET_KEY="<R2_SECRET_ACCESS_KEY>"
+node src/server.js
+```
 
-`src/s3.js` ký chuẩn **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** nên kết nối trực tiếp được với **Cloudflare R2** (hoặc bất kỳ dịch vụ S3-compatible nào):
+### Bảng biến môi trường cấu hình
 
-1. Trên Cloudflare Dashboard → **R2 Object Storage**:
-   - Tạo bucket (ví dụ `zk-vault`).
-   - Vào **Manage R2 API Tokens** → tạo token có quyền **Object Read & Write** trên bucket vừa tạo để lấy `Access Key ID`, `Secret Access Key` và **Account ID**.
-2. Chạy server với các biến môi trường S3:
-   ```powershell
-   $env:AUTO_START_MINIO="0"
-   $env:S3_ENDPOINT="https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
-   $env:S3_BUCKET="zk-vault"
-   $env:S3_REGION="auto"
-   $env:S3_ACCESS_KEY="<R2_ACCESS_KEY_ID>"
-   $env:S3_SECRET_KEY="<R2_SECRET_ACCESS_KEY>"
-   node src/server.js
-   ```
+| Biến môi trường | Mặc định | Ý nghĩa |
+|---|---|---|
+| `PORT` / `HOST` | `8787` / `127.0.0.1` | Cổng và địa chỉ lắng nghe HTTP của Node.js server |
+| `MAX_FILE_MB` / `MAX_VAULT_MB` | `2048` (2 GB) / `5120` (5 GB) | Hạn mức dung lượng tối đa cho 1 tệp và cho toàn bộ 1 kho |
+| `AUTO_START_MINIO` | Tự bật khi endpoint là local | Đặt `0` để không tự chạy `docker compose up -d` |
+| `S3_ENDPOINT` / `S3_BUCKET` / `S3_REGION` | `http://127.0.0.1:9000` / `zk-vault` / `us-east-1` | Địa chỉ dịch vụ S3/MinIO, tên bucket và vùng (với R2 dùng `auto`) |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` (`minioadmin`) | Thông tin xác thực vào S3/MinIO |
+| `S3_TIMEOUT_MS` | `30000` (30 giây) | Thời gian chờ tối đa cho mỗi yêu cầu mạng tới S3 (`AbortSignal.timeout`) |
+| `TRUST_PROXY` | `0` (tắt) | Đặt `1` khi chạy sau Reverse Proxy (Nginx/Caddy/Cloudflare) để đếm Rate Limit theo đúng IP thật trong `X-Forwarded-For` |
 
-> **Lưu ý khi dùng `showSaveFilePicker`:** Tính năng tải tệp ghi thẳng từng khối ra đĩa dùng File System Access API, hoạt động trên **Chrome / Edge** tại `http://127.0.0.1`, `http://localhost` hoặc `https://...` (khi triển khai lên domain thật bắt buộc dùng HTTPS).
+> **Lưu ý về trình duyệt:** Tính năng ghi thẳng khối giải mã ra đĩa (`showSaveFilePicker`) hoạt động trên **Chrome / Edge** ở `http://127.0.0.1`, `http://localhost` hoặc `https://...`. Các trình duyệt chưa hỗ trợ API này (như Firefox/Safari) tự động chuyển sang tải bằng Blob cho tệp/ZIP `≤ 250 MB`.
 
 ![Không gian làm việc của ZK-Vault Drive](docs/screenshot-send.png)
 
 ![Mở kho và tìm kiếm theo đường dẫn thư mục](docs/screenshot-open.png)
 
-## Điều gì khiến nó là "Zero-Knowledge Drive"
+---
 
-| Trình duyệt (Client) giữ | Server & S3 giữ |
+## Điều gì khiến nó là "Zero-Knowledge Drive"?
+
+| Trình duyệt (Client) giữ — Chỉ tồn tại trên RAM | Server & S3 giữ — Chỉ là dữ liệu mù |
 |---|---|
-| Key gốc `K` 32 byte (`ZKV1-…` đưa cho người dùng) | `id` = ảnh băm một chiều của `authKey` |
-| `encKey` — khoá giải mã bản đồ cây thư mục, **không bao giờ rời máy** | `<id>.zkv` — bản đồ cây thư mục, `versions[]`, `recentAccess[]`, `fileShares[]`, `folderDrops[]` & `trash[]` đã mã hoá `0x05` |
-| `fileKey` 32 byte riêng biệt cho từng tệp & từng phiên bản cũ | `<id>/<blobId>/<i>.part` — các khối nhị phân phẳng `0x04` (≤ 4 MB) |
-| `shareKey` nằm trong `#s=…` & `dropToken` / `privKey` ECDH P-256 | `shares/<shareId>.zks` (`0x06`) & `drops/<dropId>.*` (`0x08`/`0x07`) |
-| Tên thư mục, tên tệp, `versions[]`, `recentAccess[]`, tìm kiếm mờ & Diff | `manifest_version` (chống ghi đè `409`) & thời điểm tự huỷ (mặc định không tự huỷ) |
+| Key gốc `K` 32 byte (hiển thị dạng `ZKV1-…`) | `id` = ảnh băm một chiều SHA-256 của `authKey` |
+| `encKey` (dẫn xuất từ `K`) giải mã bản đồ kho, **không bao giờ rời máy** | `<id>.zkv` (`0x05`) — bản đồ cây thư mục, `versions[]`, `recentAccess[]`, `fileShares[]`, `folderShares[]`, `folderDrops[]` & `trash[]` đã mã hoá |
+| `fileKey` 32 byte riêng cho từng tệp và từng phiên bản cũ | `<id>/<blobId>/<i>.part` (`0x04`) — các khối nhị phân phẳng ngang hàng (≤ 4 MB) |
+| `shareKey` trong `#s=…`, `dropToken` trong `#d=…`, `privKey` ECDH P-256 | `shares/<shareId>.zks` (`0x06`), `drops/<dropId>.zkd` (`0x08`) & `drops/<dropId>/items/<itemId>.zke` (`0x07`) |
+| Tên thư mục, tên tệp, nội dung rõ, từ khoá tìm kiếm mờ & kết quả Diff | `manifest_version` (chống ghi đè `409`), kích thước khối, thời điểm tự huỷ TTL (mặc định `0` = không tự huỷ) |
+
+---
 
 ## Cấu trúc mã nguồn
 
-```
+```text
 src/
-├── crypto.js     # HKDF + STREAM AEAD (0x04) + Drive (0x05, versions, recentAccess, trash) + Share (0x06) + Drop (0x07/0x08)
-├── keycode.js    # Định dạng key ZKV1-… : Base64URL, 43 ký tự
-├── zip.js        # Đóng gói ZIP truyền luồng (Streaming ZIP STORE + CRC-32 + ZIP64, UTF-8) & Multi-Select
-├── diff.js       # Thuật toán so sánh văn bản LCS DP + Myers O((N+M)D) + Inline Token Diff
-├── search.js     # Tìm kiếm mờ tiếng Việt (NFD + Damerau-Levenshtein + Fuzzy) & Frecency Ranking
-├── s3.js         # Client MinIO / Cloudflare R2 / S3 thuần Node.js (AWS Signature v4 + Request Timeout)
-└── server.js     # HTTP API + 8 bảng SQLite + S3 + Optimistic Locking 409, TTL, Share, Drop Box & Hardening
+├── crypto.js     (1.896 dòng)  HKDF + STREAM AEAD (0x04) + Drive (0x05) + Share (0x06) + Drop Box ECIES (0x07/0x08)
+├── keycode.js      (178 dòng)  Mã hoá / giải mã chuỗi ZKV1-… (Base64URL chuẩn tắc 43 ký tự)
+├── zip.js          (522 dòng)  Đóng gói Streaming ZIP (STORE + CRC-32 IEEE 802.3 + UTF-8 + ZIP64) & Multi-Select
+├── diff.js         (418 dòng)  So sánh văn bản LCS DP + Myers O((N+M)D) + Inline Token Diff tiếng Việt
+├── search.js       (436 dòng)  Tìm kiếm mờ tiếng Việt (NFD + Damerau–Levenshtein + Fuzzy) & xếp hạng Frecency
+├── s3.js           (196 dòng)  Client S3/MinIO/R2 thuần Node.js (AWS4-HMAC-SHA256 + AbortSignal.timeout)
+└── server.js     (2.521 dòng)  HTTP API + 8 bảng SQLite + S3 + Optimistic Locking 409 + GC + Drop Box + Hardening
 public/
-├── index.html    # Giao diện Block/Card Drive, Lịch sử/Diff, Thùng rác, Share Dashboard (#s=…) & Hòm nhận (#d=…)
-├── app.js        # Lưới/Danh sách, Tìm mờ, Mở gần đây 0x05, Chọn nhiều, Thùng rác, Drop Box, showSaveFilePicker & Blob fallback
-└── style.css
+├── index.html      (993 dòng)  Giao diện Drive Workspace, Diff Modal, Share Dashboard (#s=…), Drop Box (#d=…) & Trash
+├── app.js        (6.739 dòng)  Logic điều khiển toàn bộ ứng dụng phía trình duyệt (0 byte localStorage)
+├── style.css     (3.059 dòng)  Thiết kế giao diện tuân thủ chặt CSP (style-src 'self', không inline style)
+├── fonts.css       (180 dòng)  Khai báo font cục bộ phục vụ offline
+└── favicon.svg       (7 dòng)  Biểu tượng trang web
 test/
-├── keycode.test.js  # 11 test định dạng key
-├── crypto.test.js   # 22 test HKDF, STREAM AEAD, Drive (0x05, versions, recentAccess, trash, fileShares), Share (0x06) & Drop (0x07/0x08)
-├── zip.test.js      # 4 test đóng gói ZIP truyền luồng, CRC-32 IEEE, trích xuất cây thư mục & multi-select
-├── diff.test.js     # 4 test LCS DP, Myers O((N+M)D), Inline Token Diff & tiếng Việt
-├── search.test.js   # 4 test chuẩn hoá tiếng Việt, Damerau-Levenshtein, Fuzzy & Frecency Ranking
-├── server.test.js   # 16 test tích hợp API, 409, TTL, versioning GC, Share + DELETE /api/shares, Drop Box, Thùng rác, hardening & S3/R2
-└── e2e.cjs          # 128 kiểm tra tự động trên Chrome thật (Block UI, Search, Recent, Versioning/Diff, Preview, Share Dashboard, Drop Box, Multi-Select, Trash & .zip)
-docs/                # Bộ tài liệu đọc hiểu chi tiết từ kiến trúc đến từng hàm code
+├── keycode.test.js  (11 test)  Định dạng key ZKV1-…, kiểm tra bit đệm và lỗi đầu vào
+├── crypto.test.js   (22 test)  HKDF, STREAM AEAD, Drive 0x05, Share 0x06, Versions, Frecency, Drop ECIES 0x07/0x08, Trash
+├── zip.test.js       (4 test)  CRC-32 IEEE 802.3, Streaming ZIP UTF-8, thư mục rỗng, chống path traversal, Multi-Select
+├── diff.test.js      (4 test)  Chuỗi rỗng, LCS DP, Inline Token Diff tiếng Việt & Myers O((N+M)D)
+├── search.test.js    (4 test)  Chuẩn hoá NFD, Damerau–Levenshtein, Fuzzy đa từ khoá & Frecency Ranking
+├── server.test.js   (16 test)  API kho, 409, TTL, Versioning GC, Share/Live Sync, Drop Box, Trash, Hardening & Mock S3
+└── e2e.cjs         (128 check) Kiểm thử toàn trình trên trình duyệt Chrome/Edge thật qua CDP
+docs/                           Bộ 7 tài liệu chuyên sâu từ từ điển thuật ngữ đến đọc hiểu từng hàm
+reports/                        Báo cáo tiến độ hàng tuần (bao-cao-tuan-2.md, bao-cao-tuan-3.md, bao-cao-tuan-5.md)
 ```
 
-## Tài liệu đọc hiểu chi tiết
+---
 
-| File | Nội dung |
+## Bộ Tài liệu Đọc hiểu Chi tiết
+
+Mọi tài liệu đều được viết theo lối giải thích rõ bản chất, có sơ đồ luồng dữ liệu và chú thích thuật ngữ:
+
+| Tài liệu | Nội dung chính |
 |---|---|
-| [01-kiến trúc](docs/01-kien-truc.md) | Mô hình "1 Key = 1 Ổ đĩa", lưu trữ phẳng S3, chia sẻ chỉ đọc, hòm nhận `#d=…` & triển khai không cần Docker |
-| [02-thuật toán](docs/02-thuat-toan.md) | HKDF, STREAM AEAD (`0x04`), Drive/Share (`0x05`/`0x06`), ECIES Drop Box (`0x07`/`0x08`), LCS Diff & Tìm mờ |
-| [03-bảo mật](docs/03-bao-mat.md) | Mô hình mối đe doạ: ẩn cấu trúc kho, chống tráo khối/cắt cụt, preview an toàn, cách ly `#s=…`/`#d=…` & hardening |
-| [04-API](docs/04-api.md) | Đặc tả toàn bộ endpoint Kho, Chia sẻ & Hòm nhận tệp (`/api/drop*`), header `X-ZKV-*` và bảng mã lỗi |
-| [05-đọc code](docs/05-doc-code.md) | Bản đồ đọc mã nguồn chi tiết từng file và cơ chế stream thẳng ra đĩa `showSaveFilePicker` |
-| [06-kiểm thử](docs/06-kiem-thu.md) | Giải thích 61 unit/server test + 128 kiểm tra E2E và cách tự kiểm chứng thực tế |
+| [00 — Từ điển Thuật ngữ](docs/00-tu-dien-thuat-ngu.md) | Giải thích dễ hiểu toàn bộ thuật ngữ mật mã, HTTP/bảo mật, SQLite/S3/Docker và thuật toán kèm vị trí trong code |
+| [01 — Kiến trúc Hệ thống](docs/01-kien-truc.md) | Mô hình "1 Key = 1 Ổ đĩa", 5 gói nhị phân chuẩn, 8 bảng SQLite, 5 luồng hoạt động, GC 2 tầng & 3 cách triển khai |
+| [02 — Thuật toán & Cấu trúc dữ liệu](docs/02-thuat-toan.md) | HKDF, STREAM AEAD (`0x04`), Drive (`0x05`), Share (`0x06`), ECIES (`0x07`/`0x08`), LCS/Myers Diff, Tìm mờ, Frecency, ZIP & SigV4 |
+| [03 — Mô hình Bảo mật](docs/03-bao-mat.md) | Phân tích các kịch bản tấn công thực tế, phòng thủ XSS/CSP/Magic Bytes, cách ly quyền `#s=…`/`#d=…` & Audit Hardening |
+| [04 — Đặc tả HTTP API](docs/04-api.md) | Cách đọc đặc tả API, bảng toàn bộ endpoint Kho/Chia sẻ/Drop Box/Hệ thống, header `X-ZKV-*`, Rate Limit & bảng mã lỗi |
+| [05 — Hướng dẫn Đọc code](docs/05-doc-code.md) | Lộ trình đọc mã nguồn 5 chặng, vai trò từng mô-đun `src/*` và `public/*` cùng các kỹ thuật thiết kế quan trọng |
+| [06 — Kiểm thử & Tự kiểm chứng](docs/06-kiem-thu.md) | Giải thích 61 Unit/Integration test + 128 kiểm tra E2E trên Chrome thật và hướng dẫn tự trải nghiệm trọn tính năng |
 
-## Kiểm thử
+---
+
+## Chạy Kiểm thử Tự động (189 kiểm tra)
 
 ```bash
-npm test                 # hoặc: node --test test/keycode.test.js test/crypto.test.js test/zip.test.js test/diff.test.js test/search.test.js test/server.test.js
-npm run test:e2e         # hoặc: node test/e2e.cjs (cần Chrome hoặc Edge)
+npm test                 # Chạy 61 Unit & Server Integration test trên 6 tệp test/*.test.js
+npm run test:e2e         # Chạy 128 kiểm tra E2E điều khiển Chrome/Edge thật (cần có Chrome hoặc Edge trên máy)
 ```
