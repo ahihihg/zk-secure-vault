@@ -11,17 +11,18 @@
  * và gói chia sẻ chỉ đọc `shares/<shareId>.zks` (0x06).
  *
  * API
- *   POST   /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids [+ X-ZKV-TTL]   body: Drive Manifest (0x05)
+ *   POST   /api/secret         Bearer <authKey> [+ X-ZKV-TTL] (framed body hoặc + X-ZKV-Blob-Ids)   body: Drive Manifest (0x05)
  *   GET    /api/secret         Bearer <authKey>                                  trả <id>.zkv + X-ZKV-Version + X-ZKV-Expires
- *   PUT    /api/secret         Bearer <authKey> + X-ZKV-Blob-Ids + X-ZKV-If-Version [+ X-ZKV-TTL]
+ *   PUT    /api/secret         Bearer <authKey> + X-ZKV-If-Version [+ X-ZKV-TTL] (framed body hoặc + X-ZKV-Blob-Ids)
  *   PATCH  /api/secret/expiry  Bearer <authKey> + X-ZKV-TTL (hoặc JSON { ttlSeconds })
  *   DELETE /api/secret         Bearer <authKey>
  *   PUT    /api/secret/chunk   Bearer <authKey> ?blobId=<32hex>&index=<n>        body: gói .part (0x04)
  *   GET    /api/secret/chunk   Bearer <authKey> ?blobId=<32hex>&index=<n>
  *   GET    /api/secret/chunks  Bearer <authKey> ?blobId=<32hex>
- *   POST   /api/share          Bearer <vaultAuthKey> + X-ZKV-Share-Id + X-ZKV-Blob-Id [+ X-ZKV-TTL]  body: gói 0x06
+ *   POST   /api/share          Bearer <vaultAuthKey> + X-ZKV-Share-Id [+ X-ZKV-TTL] (framed body hoặc + X-ZKV-Blob-Id[s])  body: gói 0x06
  *   GET    /api/shares         Bearer <vaultAuthKey> [?blobId=<32hex>]
  *   DELETE /api/share          Bearer <vaultAuthKey> ?shareId=<32hex>
+ *   PUT    /api/share          Bearer <vaultAuthKey> + X-ZKV-Share-Id (framed body hoặc + X-ZKV-Blob-Ids)  body: gói 0x06
  *   GET    /api/share          Bearer <shareAuthKey>                             trả shares/<shareId>.zks
  *   GET    /api/share/chunk    Bearer <shareAuthKey> ?index=<n>                  trả khối .part chỉ-đọc của tệp
  *   GET    /api/health
@@ -89,6 +90,8 @@ const MIME = {
 const MIN_CONTAINER_BYTES = 1 + 12 + 16; // version (0x05/0x06) + IV (12B) + GCM tag (16B)
 const MIN_CHUNK_PART_BYTES = 1 + 16;     // version (0x04) + GCM tag (16B)
 const MAX_SHARE_MANIFEST_BYTES = 2 * 1024 * 1024;
+const FRAMED_MANIFEST_CONTENT_TYPE = 'application/vnd.zkv.framed+octet-stream';
+const MAX_FRAMED_META_BYTES = 256 * 1024;
 const MAX_SHARES_PER_VAULT = 200;
 const MAX_DROP_INFO_BYTES = 64 * 1024;
 const MAX_DROP_ENVELOPE_BYTES = 64 * 1024;
@@ -794,11 +797,107 @@ function createServer(options = {}) {
         return undefined;
     }
 
+    function isFramedManifestRequest(req) {
+        const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        return ct === FRAMED_MANIFEST_CONTENT_TYPE;
+    }
+
+    function unpackManifestPayload(req, rawBody, maxManifestBytes) {
+        if (!isFramedManifestRequest(req)) {
+            return { ok: true, framed: false, blobIds: null, manifestBody: rawBody };
+        }
+        if (rawBody.length < 4) {
+            return {
+                ok: false,
+                status: 400,
+                code: 'BAD_CONTAINER',
+                message: 'Gói dữ liệu khung (framed manifest) quá ngắn.'
+            };
+        }
+        const metaLen = rawBody.readUInt32BE(0);
+        if (metaLen === 0 || metaLen > MAX_FRAMED_META_BYTES || 4 + metaLen > rawBody.length) {
+            return {
+                ok: false,
+                status: 400,
+                code: 'BAD_CONTAINER',
+                message: 'Độ dài phần metadata trong gói framed manifest không hợp lệ.'
+            };
+        }
+        let meta;
+        try {
+            meta = JSON.parse(rawBody.subarray(4, 4 + metaLen).toString('utf8'));
+        } catch {
+            return {
+                ok: false,
+                status: 400,
+                code: 'BAD_CONTAINER',
+                message: 'Metadata JSON trong gói framed manifest không hợp lệ.'
+            };
+        }
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+            return {
+                ok: false,
+                status: 400,
+                code: 'BAD_CONTAINER',
+                message: 'Metadata JSON trong gói framed manifest không hợp lệ.'
+            };
+        }
+        if (!Array.isArray(meta.blobIds)) {
+            return {
+                ok: false,
+                status: 400,
+                code: 'BAD_BLOB_ID',
+                message: 'Trường blobIds trong gói framed manifest phải là một mảng.'
+            };
+        }
+        const unique = new Set();
+        for (const b of meta.blobIds) {
+            if (typeof b !== 'string' || !BLOB_ID_RE.test(b)) {
+                return {
+                    ok: false,
+                    status: 400,
+                    code: 'BAD_BLOB_ID',
+                    message: 'Mã blobId không hợp lệ trong framed manifest.'
+                };
+            }
+            unique.add(b);
+            if (unique.size > cfg.maxFilesPerVault) {
+                return {
+                    ok: false,
+                    status: 400,
+                    code: 'TOO_MANY_FILES',
+                    message: 'Số lượng tệp vượt giới hạn ' + cfg.maxFilesPerVault + ' tệp mỗi kho.'
+                };
+            }
+        }
+        const manifestBody = rawBody.subarray(4 + metaLen);
+        if (manifestBody.length > maxManifestBytes) {
+            return {
+                ok: false,
+                status: 413,
+                code: 'PAYLOAD_TOO_LARGE',
+                message: 'Dữ liệu vượt quá giới hạn ' + maxManifestBytes + ' byte.'
+            };
+        }
+        return {
+            ok: true,
+            framed: true,
+            blobIds: Array.from(unique),
+            manifestBody
+        };
+    }
+
     /**
-     * Xác thực gói Drive Manifest (`0x05`) và kiểm tra mọi `blobId` trong `X-ZKV-Blob-Ids`
+     * Xác thực gói Drive Manifest (`0x05`) và kiểm tra mọi `blobId` trong danh sách
      * đã có đủ các khối liên tục `0..N-1` trên server.
      */
-    function validateDriveManifestRequest(req, id, body) {
+    function validateDriveManifestRequest(req, id, rawBody) {
+        const unpacked = unpackManifestPayload(req, rawBody, cfg.maxBytes);
+        if (!unpacked.ok) {
+            return unpacked;
+        }
+        const body = unpacked.manifestBody;
+
         if (body.length < MIN_CONTAINER_BYTES) {
             return {
                 ok: false,
@@ -816,33 +915,37 @@ function createServer(options = {}) {
             };
         }
 
-        const rawMulti = req.headers['x-zkv-blob-ids'];
-        if (rawMulti === undefined) {
-            return {
-                ok: false,
-                status: 400,
-                code: 'BAD_BLOB_ID',
-                message: 'Thiếu header X-ZKV-Blob-Ids khi lưu Drive Manifest.'
-            };
-        }
-
         let blobIds = [];
-        const trimmed = String(rawMulti).trim();
-        if (trimmed !== '' && trimmed !== 'none') {
-            const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
-            const unique = new Set();
-            for (const b of parts) {
-                if (!BLOB_ID_RE.test(b)) {
-                    return {
-                        ok: false,
-                        status: 400,
-                        code: 'BAD_BLOB_ID',
-                        message: 'Mã blobId trong X-ZKV-Blob-Ids không hợp lệ: "' + b + '".'
-                    };
-                }
-                unique.add(b);
+        if (unpacked.framed) {
+            blobIds = unpacked.blobIds;
+        } else {
+            const rawMulti = req.headers['x-zkv-blob-ids'];
+            if (rawMulti === undefined) {
+                return {
+                    ok: false,
+                    status: 400,
+                    code: 'BAD_BLOB_ID',
+                    message: 'Thiếu header X-ZKV-Blob-Ids khi lưu Drive Manifest.'
+                };
             }
-            blobIds = Array.from(unique);
+
+            const trimmed = String(rawMulti).trim();
+            if (trimmed !== '' && trimmed !== 'none') {
+                const parts = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
+                const unique = new Set();
+                for (const b of parts) {
+                    if (!BLOB_ID_RE.test(b)) {
+                        return {
+                            ok: false,
+                            status: 400,
+                            code: 'BAD_BLOB_ID',
+                            message: 'Mã blobId trong X-ZKV-Blob-Ids không hợp lệ: "' + b + '".'
+                        };
+                    }
+                    unique.add(b);
+                }
+                blobIds = Array.from(unique);
+            }
         }
 
         if (blobIds.length > cfg.maxFilesPerVault) {
@@ -879,7 +982,7 @@ function createServer(options = {}) {
             };
         }
 
-        return { ok: true, blobIds, totalChunkBytes };
+        return { ok: true, blobIds, totalChunkBytes, manifestBody: body };
     }
 
     /* ---------------- API Bản đồ Kho (/api/secret) ---------------- */
@@ -894,9 +997,13 @@ function createServer(options = {}) {
         const id = idFromAuthKey(token);
         if (!id) return fail(res, 401, 'UNAUTHORIZED', 'authKey không hợp lệ.');
 
+        const readLimit = isFramedManifestRequest(req)
+            ? cfg.maxBytes + 4 + MAX_FRAMED_META_BYTES
+            : cfg.maxBytes;
+
         let body;
         try {
-            body = await readBody(req, cfg.maxBytes);
+            body = await readBody(req, readLimit);
         } catch (err) {
             return sendPayloadTooLarge(req, res, err.message);
         }
@@ -916,7 +1023,7 @@ function createServer(options = {}) {
         const createdAt = now();
         const expiresAt = computeExpiresAt(ttlSeconds, createdAt);
 
-        await s3.putObject(id + '.zkv', body);
+        await s3.putObject(id + '.zkv', check.manifestBody);
         qPut.run(id, createdAt, expiresAt);
         qSetVaultMeta.run(id, 1, createdAt);
         await syncAndPurgeVaultBlobs(id, check.blobIds, expiresAt);
@@ -925,8 +1032,8 @@ function createServer(options = {}) {
             ok: true,
             id,
             version: 1,
-            size: body.length + check.totalChunkBytes,
-            manifestSize: body.length,
+            size: check.manifestBody.length + check.totalChunkBytes,
+            manifestSize: check.manifestBody.length,
             chunkBytes: check.totalChunkBytes,
             fileCount: check.blobIds.length,
             expiresAt,
@@ -1021,9 +1128,13 @@ function createServer(options = {}) {
             }
         }
 
+        const readLimit = isFramedManifestRequest(req)
+            ? cfg.maxBytes + 4 + MAX_FRAMED_META_BYTES
+            : cfg.maxBytes;
+
         let body;
         try {
-            body = await readBody(req, cfg.maxBytes);
+            body = await readBody(req, readLimit);
         } catch (err) {
             return sendPayloadTooLarge(req, res, err.message);
         }
@@ -1042,7 +1153,7 @@ function createServer(options = {}) {
         }
         const nextVersion = currentVersion + 1;
 
-        await s3.putObject(id + '.zkv', body);
+        await s3.putObject(id + '.zkv', check.manifestBody);
         qPut.run(id, updatedAt, expiresAt);
         qSetVaultMeta.run(id, nextVersion, updatedAt);
         await syncAndPurgeVaultBlobs(id, check.blobIds, expiresAt);
@@ -1051,8 +1162,8 @@ function createServer(options = {}) {
             ok: true,
             id,
             version: nextVersion,
-            size: body.length + check.totalChunkBytes,
-            manifestSize: body.length,
+            size: check.manifestBody.length + check.totalChunkBytes,
+            manifestSize: check.manifestBody.length,
             chunkBytes: check.totalChunkBytes,
             fileCount: check.blobIds.length,
             expiresAt,
@@ -1313,7 +1424,21 @@ function createServer(options = {}) {
 
     /* ---------------- API Chia sẻ tệp & thư mục (/api/share & /api/shares) ---------------- */
 
-    function parseShareBlobIds(req, kind) {
+    function parseShareBlobIds(req, kind, unpacked) {
+        if (unpacked && unpacked.framed) {
+            if (kind === 'folder') {
+                return { ok: true, blobIds: unpacked.blobIds };
+            }
+            if (unpacked.blobIds.length !== 1) {
+                return {
+                    ok: false,
+                    error: 'BAD_BLOB_ID',
+                    message: 'Chia sẻ tệp cần đúng 1 mã blobId hợp lệ.'
+                };
+            }
+            return { ok: true, blobIds: unpacked.blobIds };
+        }
+
         if (kind === 'folder') {
             const rawHeader = req.headers['x-zkv-blob-ids'];
             if (rawHeader === undefined) {
@@ -1400,12 +1525,6 @@ function createServer(options = {}) {
             return fail(res, 400, 'BAD_SHARE_KIND', 'Loại chia sẻ chưa hỗ trợ: "' + kind + '" (hiện hỗ trợ: file, folder).');
         }
 
-        const parsedBlobs = parseShareBlobIds(req, kind);
-        if (!parsedBlobs.ok) {
-            return fail(res, 400, parsedBlobs.error, parsedBlobs.message);
-        }
-        const blobIds = parsedBlobs.blobIds;
-
         const mode = String(req.headers['x-zkv-share-mode'] || 'ro').trim().toLowerCase();
         if (!ALLOWED_SHARE_MODES.has(mode)) {
             return fail(res, 400, 'BAD_SHARE_MODE', 'Chế độ chia sẻ chưa hỗ trợ: "' + mode + '" (hiện hỗ trợ: ro).');
@@ -1418,14 +1537,30 @@ function createServer(options = {}) {
             ttlSeconds = parsedTtl.ttlSeconds;
         }
 
-        let body;
+        const readLimit = isFramedManifestRequest(req)
+            ? MAX_SHARE_MANIFEST_BYTES + 4 + MAX_FRAMED_META_BYTES
+            : MAX_SHARE_MANIFEST_BYTES;
+
+        let rawBody;
         try {
-            body = await readBody(req, MAX_SHARE_MANIFEST_BYTES);
+            rawBody = await readBody(req, readLimit);
         } catch (err) {
             return sendPayloadTooLarge(req, res, err.message);
         }
 
-        if (body.length < MIN_CONTAINER_BYTES || body[0] !== VERSION_SHARE) {
+        const unpacked = unpackManifestPayload(req, rawBody, MAX_SHARE_MANIFEST_BYTES);
+        if (!unpacked.ok) {
+            return fail(res, unpacked.status || 400, unpacked.code, unpacked.message);
+        }
+
+        const parsedBlobs = parseShareBlobIds(req, kind, unpacked);
+        if (!parsedBlobs.ok) {
+            return fail(res, 400, parsedBlobs.error, parsedBlobs.message);
+        }
+        const blobIds = parsedBlobs.blobIds;
+        const manifestBody = unpacked.manifestBody;
+
+        if (manifestBody.length < MIN_CONTAINER_BYTES || manifestBody[0] !== VERSION_SHARE) {
             return fail(res, 400, 'BAD_SHARE_CONTAINER', 'Gói Share Manifest không hợp lệ (cần byte đầu 0x06 và thẻ GCM).');
         }
 
@@ -1444,7 +1579,7 @@ function createServer(options = {}) {
 
         const expiresAt = computeExpiresAt(ttlSeconds, current);
         const primaryBlobId = kind === 'file' ? blobIds[0] : '';
-        await s3.putObject(shareObjectKey(shareId), body);
+        await s3.putObject(shareObjectKey(shareId), manifestBody);
         qInsertShare.run(shareId, secretId, primaryBlobId, kind, mode, current, current, expiresAt);
         for (const bId of blobIds) {
             qInsertShareBlob.run(shareId, bId);
@@ -1511,20 +1646,30 @@ function createServer(options = {}) {
             return fail(res, 400, 'BAD_SHARE_KIND', 'Không thể thay đổi loại của liên kết chia sẻ hiện có.');
         }
 
-        const parsedBlobs = parseShareBlobIds(req, shareRow.kind);
-        if (!parsedBlobs.ok) {
-            return fail(res, 400, parsedBlobs.error, parsedBlobs.message);
-        }
-        const blobIds = parsedBlobs.blobIds;
+        const readLimit = isFramedManifestRequest(req)
+            ? MAX_SHARE_MANIFEST_BYTES + 4 + MAX_FRAMED_META_BYTES
+            : MAX_SHARE_MANIFEST_BYTES;
 
-        let body;
+        let rawBody;
         try {
-            body = await readBody(req, MAX_SHARE_MANIFEST_BYTES);
+            rawBody = await readBody(req, readLimit);
         } catch (err) {
             return sendPayloadTooLarge(req, res, err.message);
         }
 
-        if (body.length < MIN_CONTAINER_BYTES || body[0] !== VERSION_SHARE) {
+        const unpacked = unpackManifestPayload(req, rawBody, MAX_SHARE_MANIFEST_BYTES);
+        if (!unpacked.ok) {
+            return fail(res, unpacked.status || 400, unpacked.code, unpacked.message);
+        }
+
+        const parsedBlobs = parseShareBlobIds(req, shareRow.kind, unpacked);
+        if (!parsedBlobs.ok) {
+            return fail(res, 400, parsedBlobs.error, parsedBlobs.message);
+        }
+        const blobIds = parsedBlobs.blobIds;
+        const manifestBody = unpacked.manifestBody;
+
+        if (manifestBody.length < MIN_CONTAINER_BYTES || manifestBody[0] !== VERSION_SHARE) {
             return fail(res, 400, 'BAD_SHARE_CONTAINER', 'Gói Share Manifest không hợp lệ (cần byte đầu 0x06 và thẻ GCM).');
         }
 
@@ -1533,7 +1678,7 @@ function createServer(options = {}) {
         }
 
         const newVersion = shareRow.version + 1;
-        await s3.putObject(shareObjectKey(shareId), body);
+        await s3.putObject(shareObjectKey(shareId), manifestBody);
         qUpdateShare.run(newVersion, current, shareId, secretId);
         qDelShareBlobs.run(shareId);
         for (const bId of blobIds) {

@@ -46,6 +46,20 @@
     const UPLOAD_CONCURRENCY = 3;
     const DOWNLOAD_CONCURRENCY = 4;
     const MAX_CHUNK_RETRIES = 3;
+    const FRAMED_MANIFEST_CONTENT_TYPE = 'application/vnd.zkv.framed+octet-stream';
+
+    function packFramedManifest(blobIds, containerBytes) {
+        const list = Array.isArray(blobIds) ? blobIds : [];
+        const metaBytes = new TextEncoder().encode(JSON.stringify({ blobIds: list }));
+        const container = containerBytes instanceof Uint8Array
+            ? containerBytes
+            : new Uint8Array(containerBytes);
+        const framed = new Uint8Array(4 + metaBytes.byteLength + container.byteLength);
+        new DataView(framed.buffer).setUint32(0, metaBytes.byteLength, false);
+        framed.set(metaBytes, 4);
+        framed.set(container, 4 + metaBytes.byteLength);
+        return framed;
+    }
 
     const $ = (id) => document.getElementById(id);
 
@@ -1174,11 +1188,10 @@
                 method: 'POST',
                 headers: {
                     'Authorization': 'Bearer ' + sealed.authKeyB64,
-                    'Content-Type': 'application/octet-stream',
-                    'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none',
+                    'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
                     'X-ZKV-TTL': String(ttlChoice.ttlSeconds)
                 },
-                body: sealed.container
+                body: packFramedManifest(sealed.blobIds, sealed.container)
             });
 
             if (!res.ok) {
@@ -1449,11 +1462,10 @@
                 method: 'PUT',
                 headers: {
                     'Authorization': 'Bearer ' + sealed.authKeyB64,
-                    'Content-Type': 'application/octet-stream',
-                    'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none',
+                    'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
                     'X-ZKV-If-Version': String(activeManifestVersion)
                 },
-                body: sealed.container
+                body: packFramedManifest(sealed.blobIds, sealed.container)
             });
             if (!res.ok) return false;
 
@@ -2453,12 +2465,11 @@
                     method: 'PUT',
                     headers: {
                         'Authorization': 'Bearer ' + activeAuthKeyB64,
-                        'Content-Type': 'application/octet-stream',
+                        'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
                         'X-ZKV-Share-Id': b.shareId,
-                        'X-ZKV-Share-Kind': 'folder',
-                        'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none'
+                        'X-ZKV-Share-Kind': 'folder'
                     },
-                    body: sealed.container
+                    body: packFramedManifest(sealed.blobIds, sealed.container)
                 });
                 if (!res.ok && res.status !== 404) {
                     const info = await res.json().catch(() => ({}));
@@ -2521,11 +2532,10 @@
                 method: 'PUT',
                 headers: {
                     'Authorization': 'Bearer ' + sealed.authKeyB64,
-                    'Content-Type': 'application/octet-stream',
-                    'X-ZKV-Blob-Ids': sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none',
+                    'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
                     'X-ZKV-If-Version': String(activeManifestVersion)
                 },
-                body: sealed.container
+                body: packFramedManifest(sealed.blobIds, sealed.container)
             });
 
             if (!res.ok) {
@@ -4086,7 +4096,7 @@
             let sealed;
             const headers = {
                 'Authorization': 'Bearer ' + activeAuthKeyB64,
-                'Content-Type': 'application/octet-stream',
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
                 'X-ZKV-Share-Mode': 'ro',
                 'X-ZKV-TTL': String(ttlChoice.ttlSeconds)
             };
@@ -4103,7 +4113,6 @@
                 }, shareKey);
                 headers['X-ZKV-Share-Id'] = sealed.shareId;
                 headers['X-ZKV-Share-Kind'] = 'folder';
-                headers['X-ZKV-Blob-Ids'] = sealed.blobIds.length > 0 ? sealed.blobIds.join(',') : 'none';
             } else {
                 sealed = await ZKCrypto.encryptShareManifest({
                     kind: 'file',
@@ -4121,13 +4130,12 @@
                 }, shareKey);
                 headers['X-ZKV-Share-Id'] = sealed.shareId;
                 headers['X-ZKV-Share-Kind'] = 'file';
-                headers['X-ZKV-Blob-Id'] = item.blobId;
             }
 
             const res = await fetch('/api/share', {
                 method: 'POST',
                 headers,
-                body: sealed.container
+                body: packFramedManifest(sealed.blobIds, sealed.container)
             });
 
             if (!res.ok) {

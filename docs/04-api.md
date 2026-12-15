@@ -18,9 +18,9 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 
 | Method | Đường dẫn | Header / Query bắt buộc | Body | Mô tả |
 |---|---|---|---|---|
-| `POST` | `/api/secret` | `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`)* | Gói Drive Manifest `0x05` (`≤ 10 MB`) | Khởi tạo kho mới (`manifest_version = 1`) |
+| `POST` | `/api/secret` | *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`application/vnd.zkv.framed+octet-stream`: `[4B metaLen][JSON {"blobIds":[]}][Drive Manifest 0x05 ≤ 10 MB]`) hoặc `0x05` thô | Khởi tạo kho mới (`manifest_version = 1`) |
 | `GET` | `/api/secret` | — | — | Tải `<id>.zkv`, kèm response header `X-ZKV-Version` & `X-ZKV-Expires` |
-| `PUT` | `/api/secret` | `X-ZKV-Blob-Ids`, `X-ZKV-If-Version` *(tuỳ chọn `X-ZKV-TTL`)* | Gói Drive Manifest `0x05` (`≤ 10 MB`) | Cập nhật bản đồ kho, kiểm tra `409` & dọn các khối không còn giữ |
+| `PUT` | `/api/secret` | `X-ZKV-If-Version` *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Drive Manifest 0x05 ≤ 10 MB]`) hoặc `0x05` thô | Cập nhật bản đồ kho, kiểm tra `409` & dọn các khối không còn giữ |
 | `PATCH` | `/api/secret/expiry` | `X-ZKV-TTL` hoặc JSON `{ "ttlSeconds": <n> }` | *(tuỳ chọn JSON)* | Đổi thời gian tự huỷ (`0` = Không tự huỷ, `60..315360000` giây); chỉ gia hạn khối `committed = 1` |
 | `DELETE` | `/api/secret` | — | — | Xoá vĩnh viễn kho, mọi khối `.part`, mọi chia sẻ và hòm nhận gắn với kho |
 | `PUT` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` `0x04` (`≤ 8 MB`) | Tải lên một lát cắt tệp (thường `≤ 4 MB` plaintext + 17B) |
@@ -31,8 +31,8 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 
 | Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
 |---|---|---|---|---|---|
-| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file`\|`folder`), `X-ZKV-Blob-Id` / `X-ZKV-Blob-Ids` *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* | Gói Share `0x06` (`≤ 2 MB`) | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục (tối đa `200`/kho) |
-| `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind`, `X-ZKV-Blob-Ids` | Gói Share `0x06` (`≤ 2 MB`) | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=…`) |
+| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file`\|`folder`) *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* · *(legacy: `X-ZKV-Blob-Id`/`Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Share 0x06 ≤ 2 MB]`) hoặc `0x06` thô | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục (tối đa `200`/kho) |
+| `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Share 0x06 ≤ 2 MB]`) hoặc `0x06` thô | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=…`) |
 | `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>&kind=file\|folder`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực để hiển thị trên Share Dashboard |
 | `DELETE` | `/api/share` | `vaultAuthKey` | `?shareId=<32hex>` | — | Thu hồi ngay 1 liên kết chia sẻ |
 | `DELETE` | `/api/shares` | `vaultAuthKey` | — | — | Thu hồi đồng loạt **toàn bộ** liên kết chia sẻ của kho |
@@ -64,8 +64,8 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 ## 2. Chi tiết luồng xử lý của các Endpoint quan trọng
 
 ### 1. `POST /api/secret` — Khởi tạo Kho mới
-- **Headers:** `Authorization: Bearer <vaultAuthKey>`, `X-ZKV-Blob-Ids: <blob1,blob2,...>` *(hoặc `"none"` khi khởi tạo kho rỗng)*, tuỳ chọn `X-ZKV-TTL: <giây>` (`0` = mặc định không tự huỷ; hoặc `60 .. 315360000`).
-- **Body:** Gói nhị phân Drive Manifest (`0x05`, `29 byte .. 10 MB`).
+- **Headers:** `Authorization: Bearer <vaultAuthKey>`, `Content-Type: application/vnd.zkv.framed+octet-stream`, tuỳ chọn `X-ZKV-TTL: <giây>` (`0` = mặc định không tự huỷ; hoặc `60 .. 315360000`). *(Hỗ trợ tương thích ngược: gửi `Content-Type: application/octet-stream` kèm `X-ZKV-Blob-Ids: <blob1,blob2,...>` hoặc `"none"`.)*
+- **Body (Framed):** `[4 byte uint32 BE = metaLen][UTF-8 JSON {"blobIds":[...]} (≤ 256 KB)][Drive Manifest 0x05 (29 byte .. 10 MB)]`. Server tách riêng phần `0x05` để lưu nguyên bản lên S3.
 - **Response `201 Created`:**
   ```json
   {
@@ -84,12 +84,12 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 ### 2. `PUT /api/secret` — Cập nhật Bản đồ Kho & Thu gom rác chọn lọc
 - **Cơ chế xử lý tuần tự trên Server:**
   1. Kiểm tra `X-ZKV-If-Version` khớp `vault_meta.manifest_version` — nếu sai lệch do máy khác vừa lưu trước đó, trả ngay **`409 VERSION_CONFLICT`**.
-  2. Kiểm tra danh sách `X-ZKV-Blob-Ids` (bao gồm cả tệp đang hoạt động, `versions[]` lịch sử và `trash[]` còn giữ lại): mỗi `blobId` phải có đủ và liên tục các khối `0..N-1` (`400 INCOMPLETE_CHUNKS` nếu thiếu bất kỳ mảnh nào).
-  3. Lưu gói `<id>.zkv` mới lên S3, đánh dấu `committed = 1` và gia hạn TTL cho các khối giữ lại, tăng `manifest_version + 1`.
-  4. **Thu gom rác (`syncAndPurgeVaultBlobs`):** Xoá sạch khỏi SQLite + S3 mọi khối `.part` không còn nằm trong `X-ZKV-Blob-Ids` *(trừ khối đang chờ trong `drop_blobs`)* và thu hồi các liên kết chia sẻ gắn với `blobId` bị xoá.
+  2. Giải nén Framed Body lấy danh sách `blobIds` (bao gồm cả tệp đang hoạt động, `versions[]` lịch sử và `trash[]` còn giữ lại — tối đa `2.000` tệp, không làm phình HTTP Header): mỗi `blobId` phải có đủ và liên tục các khối `0..N-1` (`400 INCOMPLETE_CHUNKS` nếu thiếu bất kỳ mảnh nào).
+  3. Lưu gói `<id>.zkv` (`0x05`) mới lên S3, đánh dấu `committed = 1` và gia hạn TTL cho các khối giữ lại, tăng `manifest_version + 1`.
+  4. **Thu gom rác (`syncAndPurgeVaultBlobs`):** Xoá sạch khỏi SQLite + S3 mọi khối `.part` không còn nằm trong `blobIds` *(trừ khối đang chờ trong `drop_blobs`)* và thu hồi các liên kết chia sẻ gắn với `blobId` bị xoá.
 
 ### 3. `PUT /api/share` — Đồng bộ trực tiếp Thư mục đang chia sẻ
-- Khi chủ kho thay đổi tệp/thư mục con nằm trong một nhánh thư mục đã chia sẻ từ trước, trình duyệt dùng lại `shareKey` lưu kín trong `folderShares[]` của `<id>.zkv` để đóng gói bản đồ `0x06` mới và gọi `PUT /api/share` kèm `X-ZKV-Share-Id` và `X-ZKV-Blob-Ids`. Server cập nhật `shares/<shareId>.zks`, cập nhật bảng `share_blobs` và tăng `version` — người nhận vẫn dùng nguyên link `#s=…` cũ.
+- Khi chủ kho thay đổi tệp/thư mục con nằm trong một nhánh thư mục đã chia sẻ từ trước, trình duyệt dùng lại `shareKey` lưu kín trong `folderShares[]` của `<id>.zkv` để đóng gói bản đồ `0x06` mới và gọi `PUT /api/share` kèm `X-ZKV-Share-Id` và Framed Body chứa `blobIds` (hoặc `X-ZKV-Blob-Ids` ở chế độ legacy). Server lưu `shares/<shareId>.zks` (`0x06`), cập nhật bảng `share_blobs` và tăng `version` — người nhận vẫn dùng nguyên link `#s=…` cũ.
 
 ### 4. Luồng Hòm nhận tệp (`POST /api/drop` → `PUT /api/drop/chunk` → `POST /api/drop/submit` → `DELETE /api/drop/item`)
 - **Người gửi:** Gọi `GET /api/drop` lấy gói `0x08` + hạn mức → tải từng lát `4 MB` lên `PUT /api/drop/chunk?blobId=<32hex>&index=<n>` → gửi phong bì ECIES `0x07` lên `POST /api/drop/submit` kèm header `X-ZKV-Blob-Id`.

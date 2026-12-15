@@ -60,6 +60,18 @@ const auth = (authKeyB64, extra = {}) => ({
     ...extra
 });
 
+const FRAMED_MANIFEST_CONTENT_TYPE = 'application/vnd.zkv.framed+octet-stream';
+
+function packFramedManifest(blobIds, container) {
+    const metaBytes = Buffer.from(JSON.stringify({ blobIds }), 'utf8');
+    const body = Buffer.from(container);
+    const out = Buffer.allocUnsafe(4 + metaBytes.length + body.length);
+    out.writeUInt32BE(metaBytes.length, 0);
+    metaBytes.copy(out, 4);
+    body.copy(out, 4 + metaBytes.length);
+    return out;
+}
+
 async function sealEmptyDrive() {
     const rootKey = zk.randomKey();
     const sealed = await zk.encryptDriveManifest({ nodes: [] }, rootKey);
@@ -1773,5 +1785,348 @@ test('Hardening audit: HEAD tĩnh, URL lỗi mã hoá 400, PATCH expiry không g
         assert.equal(resOtherIp.status, 401);
     } finally {
         await sProxy.close();
+    }
+});
+
+test('P0.1 framed manifest: vượt ngưỡng header 16 KB (600 blob), share file/folder và kiểm tra frame lỗi', async () => {
+    const s = await startServer({ rateMaxChunkPut: 2000 });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+
+        const folderId = 'f_600';
+        const nodes = [
+            { id: folderId, type: 'folder', parentId: 'root', name: 'Thư mục lớn', createdAt: 1000, updatedAt: 1000 }
+        ];
+        const uploadedFiles = [];
+
+        // Tạo và tải lên 600 tệp nhỏ theo lô song song để vượt ngưỡng header 16 KB (~19.8 KB)
+        for (let i = 0; i < 600; i++) {
+            const split = await zk.splitAndEncryptBytes(Buffer.from('f-' + i), { chunkSize: 1024 });
+            uploadedFiles.push({ idx: i, split });
+            nodes.push({
+                id: 'n_' + i,
+                type: 'file',
+                parentId: folderId,
+                name: `tep-${i}.txt`,
+                mime: 'text/plain',
+                size: split.size,
+                blobId: split.cipher.blobId,
+                fileKey: split.cipher.fileKey,
+                noncePrefix: split.cipher.noncePrefix,
+                chunkSize: 1024,
+                totalChunks: 1,
+                createdAt: 1000 + i,
+                updatedAt: 1000 + i
+            });
+        }
+
+        for (let start = 0; start < uploadedFiles.length; start += 50) {
+            const batch = uploadedFiles.slice(start, start + 50);
+            await Promise.all(batch.map(async ({ split }) => {
+                const putChunkRes = await fetch(
+                    `${s.base}/api/secret/chunk?blobId=${split.cipher.blobId}&index=0`,
+                    {
+                        method: 'PUT',
+                        headers: auth(derived.authKeyB64),
+                        body: split.parts[0]
+                    }
+                );
+                assert.equal(putChunkRes.status, 201);
+            }));
+        }
+
+        const drive600 = await zk.encryptDriveManifest({ nodes }, rootKey);
+        assert.equal(drive600.blobIds.length, 600);
+
+        // 1) Gửi qua header X-ZKV-Blob-Ids cũ (~19.8 KB) -> Node HTTP parser chặn 431 hoặc ngắt kết nối
+        let legacyBlocked = false;
+        try {
+            const legacyRes = await fetch(`${s.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(drive600.authKeyB64, {
+                    'X-ZKV-Blob-Ids': drive600.blobIds.join(',')
+                }),
+                body: drive600.container
+            });
+            legacyBlocked = legacyRes.status === 431;
+        } catch {
+            legacyBlocked = true;
+        }
+        assert.equal(legacyBlocked, true);
+
+        // 2) Gửi qua framed body -> POST /api/secret thành công 201, S3 chỉ giữ đúng gói 0x05
+        const postRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(drive600.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest(drive600.blobIds, drive600.container)
+        });
+        assert.equal(postRes.status, 201);
+        const postJson = await postRes.json();
+        assert.equal(postJson.fileCount, 600);
+        assert.equal(postJson.manifestSize, drive600.container.length);
+
+        const storedZkv = await s.s3.getObject(`${drive600.id}.zkv`);
+        assert.ok(storedZkv);
+        assert.equal(storedZkv[0], zk.VERSION_DRIVE);
+        assert.equal(storedZkv.length, drive600.container.length);
+
+        const getRes = await fetch(`${s.base}/api/secret`, { headers: auth(drive600.authKeyB64) });
+        assert.equal(getRes.status, 200);
+        const decrypted600 = await zk.decryptDriveManifest(new Uint8Array(await getRes.arrayBuffer()), rootKey);
+        assert.equal(decrypted600.blobIds.length, 600);
+        assert.equal(decrypted600.nodes.length, 601);
+
+        // 3) PUT /api/secret (framed) bỏ bớt 1 tệp -> còn 599, dọn đúng blob bị gỡ trên S3
+        const removedBlobId = uploadedFiles[0].split.cipher.blobId;
+        const nodes599 = nodes.filter((n) => n.id !== 'n_0');
+        const drive599 = await zk.encryptDriveManifest({ nodes: nodes599 }, rootKey);
+        assert.equal(drive599.blobIds.length, 599);
+
+        const putRes = await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-If-Version': '1'
+            }),
+            body: packFramedManifest(drive599.blobIds, drive599.container)
+        });
+        assert.equal(putRes.status, 200);
+        const putJson = await putRes.json();
+        assert.equal(putJson.version, 2);
+        assert.equal(putJson.fileCount, 599);
+        assert.equal(s.s3.objects.has(`${drive599.id}/${removedBlobId}/0.part`), false);
+        assert.equal(s.s3.objects.has(`${drive599.id}/${uploadedFiles[1].split.cipher.blobId}/0.part`), true);
+
+        // 4) POST & PUT /api/share (framed) cho thư mục chứa toàn bộ 599 tệp
+        const folderShareKey = zk.randomKey();
+        const subtree599 = zk.buildFolderShareSubtree(nodes599, folderId);
+        const sealedFolder599 = await zk.encryptShareManifest({
+            kind: 'folder',
+            mode: 'ro',
+            rootFolderId: subtree599.rootFolderId,
+            name: subtree599.name,
+            nodes: subtree599.nodes,
+            updatedAt: Date.now()
+        }, folderShareKey);
+        assert.equal(sealedFolder599.blobIds.length, 599);
+
+        const postFolderShare = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': sealedFolder599.shareId,
+                'X-ZKV-Share-Kind': 'folder',
+                'X-ZKV-Share-Mode': 'ro'
+            }),
+            body: packFramedManifest(sealedFolder599.blobIds, sealedFolder599.container)
+        });
+        assert.equal(postFolderShare.status, 201);
+
+        const storedZks = await s.s3.getObject(`shares/${sealedFolder599.shareId}.zks`);
+        assert.ok(storedZks);
+        assert.equal(storedZks[0], zk.VERSION_SHARE);
+        assert.equal(storedZks.length, sealedFolder599.container.length);
+
+        const getFolderShare = await fetch(`${s.base}/api/share`, {
+            headers: auth(sealedFolder599.authKeyB64)
+        });
+        assert.equal(getFolderShare.status, 200);
+        const openedFolder = await zk.decryptShareManifest(
+            new Uint8Array(await getFolderShare.arrayBuffer()),
+            folderShareKey
+        );
+        assert.equal(openedFolder.kind, 'folder');
+        assert.equal(openedFolder.blobIds.length, 599);
+
+        // Đồng bộ PUT /api/share (framed) với 598 tệp
+        const nodes598 = nodes599.filter((n) => n.id !== 'n_1');
+        const subtree598 = zk.buildFolderShareSubtree(nodes598, folderId);
+        const sealedFolder598 = await zk.encryptShareManifest({
+            kind: 'folder',
+            mode: 'ro',
+            rootFolderId: subtree598.rootFolderId,
+            name: subtree598.name,
+            nodes: subtree598.nodes,
+            updatedAt: Date.now()
+        }, folderShareKey);
+        const putFolderShare = await fetch(`${s.base}/api/share`, {
+            method: 'PUT',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': sealedFolder598.shareId,
+                'X-ZKV-Share-Kind': 'folder'
+            }),
+            body: packFramedManifest(sealedFolder598.blobIds, sealedFolder598.container)
+        });
+        assert.equal(putFolderShare.status, 200);
+        assert.equal((await putFolderShare.json()).version, 2);
+
+        // 5) POST /api/share (framed) cho file đơn lẻ: đúng 1 blobId thành công; 0 hoặc 2 bị chặn 400 BAD_BLOB_ID
+        const fileNode = nodes599.find((n) => n.id === 'n_1');
+        const fileShareKey = zk.randomKey();
+        const sealedFileShare = await zk.encryptShareManifest({
+            kind: 'file',
+            mode: 'ro',
+            nodeId: fileNode.id,
+            name: fileNode.name,
+            mime: fileNode.mime,
+            size: fileNode.size,
+            blobId: fileNode.blobId,
+            fileKey: fileNode.fileKey,
+            noncePrefix: fileNode.noncePrefix,
+            chunkSize: fileNode.chunkSize,
+            totalChunks: fileNode.totalChunks,
+            updatedAt: Date.now()
+        }, fileShareKey);
+
+        const badFileShare0 = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': sealedFileShare.shareId,
+                'X-ZKV-Share-Kind': 'file'
+            }),
+            body: packFramedManifest([], sealedFileShare.container)
+        });
+        assert.equal(badFileShare0.status, 400);
+        assert.equal((await badFileShare0.json()).error, 'BAD_BLOB_ID');
+
+        const badFileShare2 = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': sealedFileShare.shareId,
+                'X-ZKV-Share-Kind': 'file'
+            }),
+            body: packFramedManifest([fileNode.blobId, uploadedFiles[2].split.cipher.blobId], sealedFileShare.container)
+        });
+        assert.equal(badFileShare2.status, 400);
+        assert.equal((await badFileShare2.json()).error, 'BAD_BLOB_ID');
+
+        const okFileShare = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': sealedFileShare.shareId,
+                'X-ZKV-Share-Kind': 'file'
+            }),
+            body: packFramedManifest([fileNode.blobId], sealedFileShare.container)
+        });
+        assert.equal(okFileShare.status, 201);
+
+        // 6) Kiểm tra validation các trường hợp framed body bị hỏng / sai cấu trúc
+        const badFrames = [
+            { body: Buffer.from([1, 2]), expectedStatus: 400, expectedCode: 'BAD_CONTAINER' },
+            { body: Buffer.from([0, 0, 0, 0, 0x05]), expectedStatus: 400, expectedCode: 'BAD_CONTAINER' },
+            { body: Buffer.from([0, 0, 0, 50, 0x7b, 0x7d]), expectedStatus: 400, expectedCode: 'BAD_CONTAINER' },
+            {
+                body: (() => {
+                    const meta = Buffer.from('{bad-json', 'utf8');
+                    const out = Buffer.alloc(4 + meta.length + 32);
+                    out.writeUInt32BE(meta.length, 0);
+                    meta.copy(out, 4);
+                    return out;
+                })(),
+                expectedStatus: 400,
+                expectedCode: 'BAD_CONTAINER'
+            },
+            {
+                body: (() => {
+                    const meta = Buffer.from('[]', 'utf8');
+                    const out = Buffer.alloc(4 + meta.length + 32);
+                    out.writeUInt32BE(meta.length, 0);
+                    meta.copy(out, 4);
+                    return out;
+                })(),
+                expectedStatus: 400,
+                expectedCode: 'BAD_CONTAINER'
+            },
+            {
+                body: (() => {
+                    const meta = Buffer.from(JSON.stringify({ blobIds: 'not-array' }), 'utf8');
+                    const out = Buffer.alloc(4 + meta.length + 32);
+                    out.writeUInt32BE(meta.length, 0);
+                    meta.copy(out, 4);
+                    return out;
+                })(),
+                expectedStatus: 400,
+                expectedCode: 'BAD_BLOB_ID'
+            },
+            {
+                body: packFramedManifest(['not-a-valid-hex-id'], drive599.container),
+                expectedStatus: 400,
+                expectedCode: 'BAD_BLOB_ID'
+            }
+        ];
+
+        const emptyOther = await sealEmptyDrive();
+        for (const tc of badFrames) {
+            const res = await fetch(`${s.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(emptyOther.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+                body: tc.body
+            });
+            assert.equal(res.status, tc.expectedStatus);
+            assert.equal((await res.json()).error, tc.expectedCode);
+        }
+
+        // Gói framed hợp lệ nhưng phiên bản container bên trong sai (0x01)
+        const badDrivePkg = new Uint8Array(emptyOther.container);
+        badDrivePkg[0] = 0x01;
+        const badVerSecret = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(emptyOther.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest([], badDrivePkg)
+        });
+        assert.equal(badVerSecret.status, 400);
+        assert.equal((await badVerSecret.json()).error, 'BAD_VERSION');
+
+        const badSharePkg = new Uint8Array(sealedFileShare.container);
+        badSharePkg[0] = 0x01;
+        const badVerShare = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(drive599.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'X-ZKV-Share-Kind': 'folder'
+            }),
+            body: packFramedManifest([], badSharePkg)
+        });
+        assert.equal(badVerShare.status, 400);
+        assert.equal((await badVerShare.json()).error, 'BAD_SHARE_CONTAINER');
+    } finally {
+        await s.close();
+    }
+
+    // Kiểm tra TOO_MANY_FILES trong framed metadata & PAYLOAD_TOO_LARGE khi manifest vượt maxBytes
+    const sLimited = await startServer({ maxFilesPerVault: 2, maxBytes: 64 });
+    try {
+        const other = await sealEmptyDrive();
+        const tooManyRes = await fetch(`${sLimited.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(other.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest(
+                [
+                    '11111111111111111111111111111111',
+                    '22222222222222222222222222222222',
+                    '33333333333333333333333333333333'
+                ],
+                other.container
+            )
+        });
+        assert.equal(tooManyRes.status, 400);
+        assert.equal((await tooManyRes.json()).error, 'TOO_MANY_FILES');
+
+        const oversizedManifest = Buffer.alloc(100, 0x05);
+        const tooLargeRes = await fetch(`${sLimited.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(other.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest([], oversizedManifest)
+        });
+        assert.equal(tooLargeRes.status, 413);
+        assert.equal((await tooLargeRes.json()).error, 'PAYLOAD_TOO_LARGE');
+    } finally {
+        await sLimited.close();
     }
 });
