@@ -3352,7 +3352,6 @@ function attachShutdownHandlers(server, options = {}) {
             try { server.closeAllConnections?.(); } catch { /* bỏ qua */ }
             exit(1);
         }, timeoutMs);
-        timer.unref?.();
 
         try {
             server.close(() => {
