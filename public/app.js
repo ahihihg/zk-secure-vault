@@ -14,6 +14,49 @@
     'use strict';
 
     const ROOT_ID = ZKCrypto.DRIVE_ROOT_ID || 'root';
+    const SESSION_KEY_STORAGE = 'zkv_active_key';
+    const SESSION_FOLDER_STORAGE = 'zkv_active_folder';
+
+    function saveSessionKey(keyStr) {
+        try {
+            if (window.sessionStorage && keyStr) {
+                window.sessionStorage.setItem(SESSION_KEY_STORAGE, keyStr);
+            }
+        } catch { /* bỏ qua nếu trình duyệt chặn sessionStorage */ }
+    }
+
+    function loadSessionKey() {
+        try {
+            return (window.sessionStorage && window.sessionStorage.getItem(SESSION_KEY_STORAGE)) || '';
+        } catch {
+            return '';
+        }
+    }
+
+    function saveSessionFolder(folderId) {
+        try {
+            if (window.sessionStorage) {
+                window.sessionStorage.setItem(SESSION_FOLDER_STORAGE, folderId || ROOT_ID);
+            }
+        } catch { /* bỏ qua */ }
+    }
+
+    function loadSessionFolder() {
+        try {
+            return (window.sessionStorage && window.sessionStorage.getItem(SESSION_FOLDER_STORAGE)) || ROOT_ID;
+        } catch {
+            return ROOT_ID;
+        }
+    }
+
+    function clearSessionStorage() {
+        try {
+            if (window.sessionStorage) {
+                window.sessionStorage.removeItem(SESSION_KEY_STORAGE);
+                window.sessionStorage.removeItem(SESSION_FOLDER_STORAGE);
+            }
+        } catch { /* bỏ qua */ }
+    }
     let maxFileBytes = 2 * 1024 * 1024 * 1024;  // 2 GB / tệp
     let maxVaultBytes = 5 * 1024 * 1024 * 1024; // 5 GB / kho
     let minTtlSeconds = 60;                     // tối thiểu 1 phút khi hẹn giờ tự huỷ
@@ -923,12 +966,31 @@
             (!$('shareModal') || $('shareModal').hidden) &&
             (!$('versionModal') || $('versionModal').hidden) &&
             (!$('dropModal') || $('dropModal').hidden) &&
-            (!$('shareDashboardModal') || $('shareDashboardModal').hidden)
+            (!$('shareDashboardModal') || $('shareDashboardModal').hidden) &&
+            (!$('newVaultKeyModal') || $('newVaultKeyModal').hidden)
         );
     }
 
     function syncBodyModalClass() {
         document.body.classList.toggle('modal-open', hasOpenModal());
+    }
+
+    function openNewVaultKeyModal(keyStr) {
+        const modal = $('newVaultKeyModal');
+        if (!modal || !keyStr) return;
+        if ($('newVaultKeyCode')) $('newVaultKeyCode').textContent = keyStr;
+        if ($('newVaultKeyCopyBtn')) $('newVaultKeyCopyBtn').textContent = 'Copy key';
+        modal.hidden = false;
+        syncBodyModalClass();
+        if ($('newVaultKeyCopyBtn')) $('newVaultKeyCopyBtn').focus();
+    }
+
+    function closeNewVaultKeyModal() {
+        const modal = $('newVaultKeyModal');
+        if (!modal) return;
+        modal.hidden = true;
+        if ($('newVaultKeyCode')) $('newVaultKeyCode').textContent = '';
+        syncBodyModalClass();
     }
 
     function closeShareModal() {
@@ -1004,6 +1066,8 @@
         closeDropModal();
         closeVersionModal();
         closeFilePreview();
+        closeNewVaultKeyModal();
+        clearSessionStorage();
         resetConfirmButton($('delVaultBtn'));
         resetConfirmButton($('trashEmptyBtn'));
         $('driveWorkspace').hidden = true;
@@ -1099,6 +1163,8 @@
         $('keyBox').hidden = false;
         $('accessPanel').hidden = true;
         $('driveWorkspace').hidden = false;
+        saveSessionKey(activeKeyString);
+        saveSessionFolder(driveFolderId);
         if ($('workspaceFeedbackMount') && $('feedbackBar')) {
             $('workspaceFeedbackMount').appendChild($('feedbackBar'));
         }
@@ -1203,11 +1269,9 @@
             $('keyIn').value = '';
             lastKey = '';
             activateVaultSession(rootKey, derived.authKeyB64, info.version || 1, info.expiresAt, initNodes, [], initRecent, [], [], []);
+            openNewVaultKeyModal(activeKeyString);
 
-            setMsg(
-                'ok',
-                'Đã khởi tạo kho mới (' + formatTtlDuration(ttlChoice.ttlSeconds) + '). Hãy copy và lưu giữ key ở thanh trên!'
-            );
+            setMsg('ok', 'Đã tạo kho mới.');
         } catch (err) {
             setMsg('err', err.message);
         } finally {
@@ -1233,7 +1297,7 @@
     /* Mở Kho từ Key có sẵn / Copy Key / Đóng Kho                          */
     /* ------------------------------------------------------------------ */
 
-    async function openVaultByKey(rawKey, keepCurrentFolder) {
+    async function openVaultByKey(rawKey, keepCurrentFolder, opts) {
         if (busy) return;
         busy = true;
 
@@ -1283,6 +1347,11 @@
                 driveFolderId = prevFolder;
                 driveViewTab = prevViewTab;
                 renderDriveWorkspace();
+            } else if (opts && opts.restoreFolder && opts.restoreFolder !== ROOT_ID) {
+                if (driveNodes.some((n) => n && n.id === opts.restoreFolder && n.type === 'folder')) {
+                    driveFolderId = opts.restoreFolder;
+                    renderDriveWorkspace();
+                }
             }
             if (typeof ZKCrypto.purgeExpiredTrashEntries === 'function' && driveTrash.length > 0) {
                 const trashCheck = ZKCrypto.purgeExpiredTrashEntries(driveTrash, Date.now());
@@ -1331,19 +1400,25 @@
     $('copyBtn').addEventListener('click', async () => {
         const key = $('keyOut').textContent;
         if (!key) return;
-        try {
-            await navigator.clipboard.writeText(key);
-        } catch {
-            const ta = document.createElement('textarea');
-            ta.value = key;
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand('copy');
-            ta.remove();
-        }
+        await copyPlainText(key);
         $('copyBtn').textContent = 'Đã copy';
         setTimeout(() => { $('copyBtn').textContent = 'Copy key'; }, 1600);
     });
+
+    if ($('newVaultKeyCopyBtn')) {
+        $('newVaultKeyCopyBtn').addEventListener('click', async () => {
+            const key = ($('newVaultKeyCode') && $('newVaultKeyCode').textContent) || activeKeyString;
+            if (!key) return;
+            await copyPlainText(key);
+            $('newVaultKeyCopyBtn').textContent = 'Đã copy!';
+            setTimeout(() => {
+                if ($('newVaultKeyCopyBtn')) $('newVaultKeyCopyBtn').textContent = 'Copy key';
+            }, 2000);
+        });
+    }
+    if ($('newVaultKeyCloseBtn')) $('newVaultKeyCloseBtn').addEventListener('click', closeNewVaultKeyModal);
+    if ($('newVaultKeyXBtn')) $('newVaultKeyXBtn').addEventListener('click', closeNewVaultKeyModal);
+    if ($('newVaultKeyBackdrop')) $('newVaultKeyBackdrop').addEventListener('click', closeNewVaultKeyModal);
 
     if ($('toggleKeyBtn')) {
         $('toggleKeyBtn').addEventListener('click', () => {
@@ -2262,6 +2337,9 @@
         if (driveFolderId !== ROOT_ID && !driveNodes.some((n) => n.id === driveFolderId && n.type === 'folder')) {
             driveFolderId = ROOT_ID;
         }
+        if (activeKeyString) {
+            saveSessionFolder(driveFolderId);
+        }
 
         const existingNodeIds = new Set(driveNodes.map((n) => n.id));
         for (const selId of Array.from(selectedNodeIds)) {
@@ -2938,9 +3016,11 @@
         $('previewProgress').value = 0;
         $('previewLoading').hidden = false;
 
-        $('previewShortcuts').textContent = kind === 'image'
-            ? 'Esc đóng · ← → chuyển tệp · + - phóng to · R xoay'
-            : 'Esc đóng · ← → chuyển tệp';
+        if ($('previewShortcuts')) {
+            $('previewShortcuts').textContent = kind === 'image'
+                ? 'Esc đóng · ← → chuyển tệp · + - phóng to · R xoay'
+                : 'Esc đóng · ← → chuyển tệp';
+        }
 
         updatePreviewPeerControls();
 
@@ -4265,6 +4345,11 @@
         if (e.key === 'Escape' && $('shareDashboardModal') && !$('shareDashboardModal').hidden) {
             e.preventDefault();
             closeShareDashboardModal();
+            return;
+        }
+        if (e.key === 'Escape' && $('newVaultKeyModal') && !$('newVaultKeyModal').hidden) {
+            e.preventDefault();
+            closeNewVaultKeyModal();
             return;
         }
         if (e.key === 'Escape' && $('versionModal') && !$('versionModal').hidden) {
@@ -6723,6 +6808,13 @@
             openSharedLinkFromHash(initialShareKey);
         } else if (initialDropToken) {
             openDropLinkFromHash(initialDropToken);
+        } else {
+            const savedKey = loadSessionKey();
+            if (savedKey && ZKKeycode.isValid(savedKey)) {
+                lastKey = savedKey;
+                $('accessPanel').hidden = true;
+                openVaultByKey(savedKey, false, { restoreFolder: loadSessionFolder() });
+            }
         }
 
         fetch('/api/health')

@@ -156,9 +156,15 @@ function createMemoryS3() {
         // 1. Kiểm tra mặc định Không tự huỷ và tạo kho mới chỉ bằng 1 click
         check((await cdp.eval(`document.getElementById('createTtlSelect').value`)) === '0',
             'mặc định thời gian tự huỷ khi tạo kho là Không tự huỷ (0)');
+        check((await cdp.eval(`document.title`)) === 'ZK-Vault', 'tiêu đề trang gọn đúng chuẩn ZK-Vault');
         await cdp.eval(`document.getElementById('createVaultBtn').click()`);
         check(await cdp.waitFor(`!document.getElementById('driveWorkspace').hidden && !document.getElementById('keyBox').hidden`),
             'bấm Tạo kho mới mở ngay không gian Drive và hiện key');
+        check(await cdp.waitFor(`!document.getElementById('newVaultKeyModal').hidden && document.getElementById('newVaultKeyCode').textContent === document.getElementById('keyOut').textContent`),
+            'hiển thị popup nhắc copy key ngay sau khi tạo kho mới');
+        await cdp.eval(`document.getElementById('newVaultKeyCloseBtn').click()`);
+        check(await cdp.waitFor(`document.getElementById('newVaultKeyModal').hidden`),
+            'đóng popup nhắc copy key để thao tác kho');
         check((await cdp.eval(`document.getElementById('driveExpiry').textContent`)) === 'Không tự huỷ',
             'kho mới tạo hiển thị đúng trạng thái Không tự huỷ');
 
@@ -238,6 +244,11 @@ function createMemoryS3() {
             'danh sách kho hiển thị rõ 3 khối cho tệp 9 MB');
 
         await shot(cdp, path.join(DOCS, 'screenshot-send.png'));
+
+        // Kiểm tra F5 / Reload trang vẫn giữ nguyên phiên kho đang mở (không văng ra màn hình tạo kho)
+        await cdp.send('Page.reload', { ignoreCache: true });
+        check(await cdp.waitFor(`!document.getElementById('driveWorkspace').hidden && document.getElementById('accessPanel').hidden && document.getElementById('keyOut').textContent === ${JSON.stringify(keyText)} && /2 thư mục · 2 tệp/.test(document.getElementById('driveStats').textContent)`),
+            'reload lại trang vẫn tự khôi phục đúng kho đang mở');
 
         /* -------- Tab 2: Mở lại kho bằng key, tìm kiếm, tải tệp 9 MB & xoá -------- */
         const tab2 = await openTab(origin + '/');
@@ -838,8 +849,8 @@ function createMemoryS3() {
         await tab2.cdp.eval(`document.getElementById('lockVaultBtn').click()`);
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && !document.getElementById('accessPanel').hidden`),
             'đóng kho và đồng bộ recentAccess vào Drive Manifest 0x05');
-        check(await tab2.cdp.eval(`window.localStorage.length === 0`),
-            'Zero-Knowledge: không lưu bất kỳ dữ liệu nào trong localStorage');
+        check(await tab2.cdp.eval(`window.localStorage.length === 0 && window.sessionStorage.length === 0`),
+            'Zero-Knowledge: không lưu localStorage và dọn sạch sessionStorage khi đóng kho');
 
         await tab2.cdp.eval(`(function(){
             const el = document.getElementById('keyIn');

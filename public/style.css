@@ -3057,3 +3057,53 @@ body.modal-open {
     color: var(--muted);
     word-break: break-word;
 }
+
+/* Hộp thoại nhắc lưu key sau khi tạo kho mới */
+.key-modal-dialog {
+    position: relative;
+    z-index: 1;
+    width: min(480px, 100%);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.key-modal-body {
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.key-modal-warn {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ink-2);
+}
+
+.key-modal-code {
+    display: block;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--ink);
+    word-break: break-all;
+    user-select: all;
+}
+
+.key-modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+}
