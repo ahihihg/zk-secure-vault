@@ -26,6 +26,7 @@
  *   GET    /api/share          Bearer <shareAuthKey>                             trả shares/<shareId>.zks
  *   GET    /api/share/chunk    Bearer <shareAuthKey> ?index=<n>                  trả khối .part chỉ-đọc của tệp
  *   GET    /api/health
+ *   GET    /api/ready
  */
 'use strict';
 
@@ -36,7 +37,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
-const { createS3Client } = require('./s3.js');
+const { createS3Client, validateProductionS3Config } = require('./s3.js');
 
 function envNonNegNumber(name, fallback) {
     const raw = process.env[name];
@@ -77,7 +78,16 @@ const DEFAULTS = {
     s3DeleteConcurrency: Math.max(1, Math.floor(envNonNegNumber('S3_DELETE_CONCURRENCY', 16))),
     s3DeleteRetryBaseMs: Math.max(10, Math.floor(envNonNegNumber('S3_DELETE_RETRY_BASE_MS', 5000))),
     sweepIntervalMs: 10 * 60 * 1000,
-    deleteFlushIntervalMs: 30 * 1000
+    deleteFlushIntervalMs: 30 * 1000,
+    keepAliveTimeoutMs: Math.max(1000, Math.floor(envNonNegNumber('HTTP_KEEP_ALIVE_TIMEOUT_MS', 61000))),
+    headersTimeoutMs: Math.max(2000, Math.floor(envNonNegNumber('HTTP_HEADERS_TIMEOUT_MS', 65000))),
+    requestTimeoutMs: Math.max(1000, Math.floor(envNonNegNumber('HTTP_REQUEST_TIMEOUT_MS', 120000))),
+    shutdownTimeoutMs: Math.max(1000, Math.floor(envNonNegNumber('SHUTDOWN_TIMEOUT_MS', 15000))),
+    enableHsts: process.env.ENABLE_HSTS === '1' || (process.env.ENABLE_HSTS !== '0' && String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production'),
+    hstsMaxAgeSeconds: Math.max(0, Math.floor(envNonNegNumber('HSTS_MAX_AGE_SECONDS', 31536000))),
+    exposeErrorDetails: String(process.env.NODE_ENV || '').trim().toLowerCase() === 'development',
+    accessLog: process.env.ACCESS_LOG === '1' || (process.env.ACCESS_LOG !== '0' && String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production'),
+    logWriter: null
 };
 
 const SECURITY_HEADERS = {
@@ -154,6 +164,9 @@ function createServer(options = {}) {
     const dataDir = cfg.dataDir || path.join(__dirname, '..', 'data');
     const publicDir = cfg.publicDir || path.join(__dirname, '..', 'public');
     const now = cfg.now || (() => Date.now());
+    const responseSecurityHeaders = cfg.enableHsts
+        ? { ...SECURITY_HEADERS, 'Strict-Transport-Security': `max-age=${cfg.hstsMaxAgeSeconds}; includeSubDomains` }
+        : SECURITY_HEADERS;
     const s3 = cfg.s3;
 
     if (!s3) {
@@ -486,6 +499,22 @@ function createServer(options = {}) {
     const qStaleDropBlobs = db.prepare(
         "SELECT blob_id, secret_id FROM drop_blobs WHERE item_id = '' AND created_at <= ?"
     );
+    const qHealthPing = db.prepare('SELECT 1 AS ok');
+
+    function logEvent(level, fields = {}) {
+        const entry = {
+            ts: new Date(now()).toISOString(),
+            level,
+            service: 'zk-vault-drive',
+            ...fields
+        };
+        if (typeof cfg.logWriter === 'function') {
+            try { cfg.logWriter(level, entry); } catch { /* bỏ qua */ }
+            return;
+        }
+        const stream = (level === 'error' || level === 'warn') ? process.stderr : process.stdout;
+        try { stream.write(JSON.stringify(entry) + '\n'); } catch { /* bỏ qua */ }
+    }
 
     const chunkObjectKey = (secretId, blobId, index) => `${secretId}/${blobId}/${index}.part`;
     const shareObjectKey = (shareId) => `shares/${shareId}.zks`;
@@ -769,7 +798,7 @@ function createServer(options = {}) {
     function json(res, status, payload) {
         const body = Buffer.from(JSON.stringify(payload));
         res.writeHead(status, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Length': body.length,
             'Cache-Control': 'no-store'
@@ -1065,7 +1094,7 @@ function createServer(options = {}) {
     function sendPayloadTooLarge(req, res, message) {
         const payload = Buffer.from(JSON.stringify({ error: 'PAYLOAD_TOO_LARGE', message }));
         res.writeHead(413, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Length': payload.length,
             'Cache-Control': 'no-store',
@@ -1370,7 +1399,7 @@ function createServer(options = {}) {
         const manifestVersion = meta ? meta.manifest_version : 1;
 
         res.writeHead(200, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/octet-stream',
             'Content-Length': body.length,
             'Cache-Control': 'no-store',
@@ -1754,7 +1783,7 @@ function createServer(options = {}) {
         }
 
         res.writeHead(200, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/octet-stream',
             'Content-Length': body.length,
             'Cache-Control': 'no-store'
@@ -2239,7 +2268,7 @@ function createServer(options = {}) {
         }
 
         res.writeHead(200, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/octet-stream',
             'Content-Length': body.length,
             'Cache-Control': 'no-store',
@@ -2299,7 +2328,7 @@ function createServer(options = {}) {
         }
 
         res.writeHead(200, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/octet-stream',
             'Content-Length': body.length,
             'Cache-Control': 'no-store'
@@ -2639,7 +2668,7 @@ function createServer(options = {}) {
         const remainingItems = Math.max(0, dropRow.max_items - pendingCount - activeUnsubmitted);
         const effectiveMaxDropBytes = computeEffectiveMaxDropBytes(dropRow, effectiveMaxFileBytes);
         res.writeHead(200, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': 'application/octet-stream',
             'Content-Length': body.length,
             'Cache-Control': 'no-store',
@@ -2928,7 +2957,7 @@ function createServer(options = {}) {
         if (stat.isDirectory()) return fail(res, 404, 'NOT_FOUND', 'Không tìm thấy trang.');
 
         res.writeHead(200, {
-            ...SECURITY_HEADERS,
+            ...responseSecurityHeaders,
             'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
             'Content-Length': stat.size,
             'Cache-Control': 'no-cache'
@@ -2941,12 +2970,86 @@ function createServer(options = {}) {
         return undefined;
     }
 
-    /* ---------------- router ---------------- */
+    /* ---------------- readiness & router ---------------- */
+
+    async function handleReady(req, res) {
+        if (closing) {
+            return json(res, 503, {
+                ok: false,
+                service: 'zk-vault-drive',
+                status: 'shutting_down',
+                checks: { db: false, s3: false },
+                pendingS3Deletes: null,
+                time: now()
+            });
+        }
+
+        let dbOk = false;
+        let pendingS3Deletes = null;
+        try {
+            dbOk = qHealthPing.get()?.ok === 1;
+            pendingS3Deletes = qCountPendingS3Deletes.get().cnt;
+        } catch (err) {
+            logEvent('error', { event: 'ready_db_error', error: err && err.message ? err.message : String(err) });
+        }
+
+        let s3Ok = false;
+        try {
+            if (typeof s3.headBucket === 'function') {
+                await s3.headBucket();
+            } else if (typeof s3.ensureBucket === 'function') {
+                await s3.ensureBucket();
+            } else {
+                await s3.getObject('__ready_probe__');
+            }
+            s3Ok = true;
+        } catch (err) {
+            logEvent('error', { event: 'ready_s3_error', error: err && err.message ? err.message : String(err) });
+        }
+
+        const ready = dbOk && s3Ok;
+        return json(res, ready ? 200 : 503, {
+            ok: ready,
+            service: 'zk-vault-drive',
+            checks: { db: dbOk, s3: s3Ok },
+            pendingS3Deletes,
+            time: now()
+        });
+    }
 
     const server = http.createServer(async (req, res) => {
+        const rawReqId = req.headers['x-request-id'];
+        const requestId = (typeof rawReqId === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(rawReqId.trim()))
+            ? rawReqId.trim()
+            : crypto.randomBytes(8).toString('hex');
+        res.setHeader('X-Request-Id', requestId);
+
+        const startedAt = Date.now();
+        let safePath = '/';
+        if (closing) {
+            res.setHeader('Connection', 'close');
+        }
+        res.on('finish', () => {
+            if (cfg.accessLog) {
+                logEvent('info', {
+                    event: 'http_request',
+                    requestId,
+                    method: req.method,
+                    path: safePath,
+                    status: res.statusCode,
+                    durationMs: Date.now() - startedAt,
+                    ip: clientIp(req)
+                });
+            }
+            if (closing) {
+                setImmediate(() => server.closeIdleConnections?.());
+            }
+        });
+
         try {
             const urlObj = new URL(req.url, 'http://localhost');
             const { pathname } = urlObj;
+            safePath = pathname;
 
             if (pathname === '/api/health') {
                 return json(res, 200, {
@@ -2966,6 +3069,11 @@ function createServer(options = {}) {
                     maxTtlSeconds: cfg.maxTtlSeconds,
                     time: now()
                 });
+            }
+            if (pathname === '/api/ready') {
+                if (req.method === 'GET') return await handleReady(req, res);
+                res.setHeader('Allow', 'GET');
+                return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
             }
             if (pathname === '/api/secret') {
                 if (req.method === 'POST') return await handlePost(req, res);
@@ -3050,27 +3158,60 @@ function createServer(options = {}) {
             }
             return fail(res, 405, 'METHOD_NOT_ALLOWED', 'Phương thức không được hỗ trợ.');
         } catch (err) {
-            if (!res.headersSent) fail(res, 500, 'INTERNAL', 'Lỗi máy chủ: ' + err.message);
-            else res.destroy();
+            logEvent('error', {
+                event: 'http_error',
+                requestId,
+                method: req.method,
+                path: safePath,
+                error: err && err.message ? err.message : String(err)
+            });
+            if (!res.headersSent) {
+                fail(
+                    res,
+                    500,
+                    'INTERNAL',
+                    cfg.exposeErrorDetails ? ('Lỗi máy chủ: ' + (err && err.message ? err.message : String(err))) : 'Lỗi máy chủ nội bộ.'
+                );
+            } else {
+                res.destroy();
+            }
             return undefined;
         }
     });
 
+    server.keepAliveTimeout = cfg.keepAliveTimeoutMs;
+    server.headersTimeout = Math.max(cfg.headersTimeoutMs, cfg.keepAliveTimeoutMs + 1000);
+    server.requestTimeout = cfg.requestTimeoutMs;
+
     const closeOriginal = server.close.bind(server);
+    let closeStarted = false;
+    let closedDone = false;
+    const closeWaiters = [];
     server.close = (cb) => {
+        if (closedDone) {
+            if (cb) queueMicrotask(cb);
+            return;
+        }
+        if (cb) closeWaiters.push(cb);
+        if (closeStarted) return;
+        closeStarted = true;
         closing = true;
         clearTimeout(startupSweepTimer);
         clearInterval(sweeper);
         clearInterval(deleteFlusher);
         clearInterval(bucketCleaner);
-        server.closeIdleConnections?.();
         closeOriginal(() => {
             const pendingFlush = flushInFlight ? flushInFlight.catch(() => {}) : Promise.resolve();
             pendingFlush.finally(() => {
                 try { db.close(); } catch { /* bỏ qua */ }
-                if (cb) cb();
+                closedDone = true;
+                while (closeWaiters.length > 0) {
+                    const waiter = closeWaiters.shift();
+                    try { waiter(); } catch { /* bỏ qua */ }
+                }
             });
         });
+        server.closeIdleConnections?.();
     };
 
     return {
@@ -3147,9 +3288,75 @@ async function ensureMinioReady(s3Client) {
     );
 }
 
+function validateProductionConfig(cfg, s3Cfg, env = process.env) {
+    return validateProductionS3Config(s3Cfg || {}, env);
+}
+
+function attachShutdownHandlers(server, options = {}) {
+    const proc = options.proc || process;
+    const timeoutMs = Math.max(100, Number(options.timeoutMs ?? DEFAULTS.shutdownTimeoutMs));
+    const exit = options.exit || ((code) => process.exit(code));
+    const log = options.log || ((level, fields) => {
+        const stream = level === 'error' || level === 'warn' ? process.stderr : process.stdout;
+        try {
+            stream.write(JSON.stringify({
+                ts: new Date().toISOString(),
+                level,
+                service: 'zk-vault-drive',
+                ...fields
+            }) + '\n');
+        } catch { /* bỏ qua */ }
+    });
+
+    let shuttingDown = false;
+    const onSignal = (signal) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        log('info', { event: 'shutdown_start', signal });
+
+        const timer = setTimeout(() => {
+            log('error', { event: 'shutdown_timeout', signal, timeoutMs });
+            try { server.closeAllConnections?.(); } catch { /* bỏ qua */ }
+            exit(1);
+        }, timeoutMs);
+        timer.unref?.();
+
+        try {
+            server.close(() => {
+                clearTimeout(timer);
+                log('info', { event: 'shutdown_complete', signal });
+                exit(0);
+            });
+        } catch (err) {
+            clearTimeout(timer);
+            log('error', { event: 'shutdown_error', signal, error: err && err.message ? err.message : String(err) });
+            exit(1);
+        }
+    };
+
+    const onSigterm = () => onSignal('SIGTERM');
+    const onSigint = () => onSignal('SIGINT');
+    proc.on('SIGTERM', onSigterm);
+    proc.on('SIGINT', onSigint);
+
+    return function detachShutdownHandlers() {
+        proc.off?.('SIGTERM', onSigterm);
+        proc.off?.('SIGINT', onSigint);
+        proc.removeListener?.('SIGTERM', onSigterm);
+        proc.removeListener?.('SIGINT', onSigint);
+    };
+}
+
 if (require.main === module) {
     (async () => {
         const s3Client = createS3Client();
+        try {
+            validateProductionConfig(DEFAULTS, s3Client.cfg, process.env);
+        } catch (err) {
+            console.error('[LỖI CẤU HÌNH PRODUCTION]', err.message);
+            process.exit(1);
+        }
+
         try {
             await ensureMinioReady(s3Client);
         } catch (err) {
@@ -3158,6 +3365,7 @@ if (require.main === module) {
         }
 
         const { server, cfg, dataDir } = createServer({ s3: s3Client });
+        attachShutdownHandlers(server, { timeoutMs: cfg.shutdownTimeoutMs });
         server.listen(cfg.port, cfg.host, () => {
             console.log('ZK-Vault Drive chạy tại http://' + cfg.host + ':' + cfg.port);
             console.log('  hạn mức kho: ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB / kho (tệp tối đa ' +
@@ -3171,4 +3379,4 @@ if (require.main === module) {
     })();
 }
 
-module.exports = { createServer, ensureMinioReady };
+module.exports = { createServer, ensureMinioReady, validateProductionConfig, attachShutdownHandlers };

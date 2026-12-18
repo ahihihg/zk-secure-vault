@@ -123,6 +123,14 @@ function createS3Client(options = {}) {
         return undefined;
     }
 
+    /** Kiểm tra nhanh kết nối & quyền truy cập bucket trên S3/MinIO (không tự tạo bucket). */
+    async function headBucket() {
+        const headReq = signRequest('HEAD', '');
+        const headRes = await fetch(headReq.url, { method: 'HEAD', headers: headReq.headers, signal: requestSignal() });
+        if (headRes.status === 200) return true;
+        throw new Error(`MinIO HEAD bucket thất bại (HTTP ${headRes.status}).`);
+    }
+
     /** Kiểm tra và tự động tạo bucket trên MinIO nếu chưa tồn tại. */
     async function ensureBucket() {
         const headReq = signRequest('HEAD', '');
@@ -186,6 +194,7 @@ function createS3Client(options = {}) {
     return {
         cfg,
         signRequest,
+        headBucket,
         ensureBucket,
         putObject,
         getObject,
@@ -193,4 +202,21 @@ function createS3Client(options = {}) {
     };
 }
 
-module.exports = { createS3Client, DEFAULTS };
+/**
+ * Kiểm tra cấu hình xác thực S3 khi chạy ở môi trường production (NODE_ENV=production).
+ */
+function validateProductionS3Config(cfg = {}, env = process.env) {
+    if (String(env.NODE_ENV || '').trim().toLowerCase() !== 'production') {
+        return true;
+    }
+    const accessKey = String(cfg.accessKey || '').trim();
+    const secretKey = String(cfg.secretKey || '');
+    if (!accessKey || !secretKey || accessKey === 'minioadmin' || secretKey === 'minioadmin' || secretKey.length < 8) {
+        throw new Error(
+            'Không thể khởi động với NODE_ENV=production khi vẫn dùng thông tin xác thực S3/MinIO mặc định hoặc quá yếu (minioadmin / < 8 ký tự). Hãy đặt S3_ACCESS_KEY và S3_SECRET_KEY hợp lệ.'
+        );
+    }
+    return true;
+}
+
+module.exports = { createS3Client, validateProductionS3Config, DEFAULTS };

@@ -93,6 +93,18 @@ node src/server.js
 | `TRUST_PROXY_HEADER` / `TRUST_PROXY_HOPS` | *(trống)* / `1` | Header proxy tin cậy do proxy ghi đè cứng (vd `CF-Connecting-IP`, `X-Real-IP`); hoặc số hop tin cậy tính từ phải sang trái trong `X-Forwarded-For` |
 | `MAX_RATE_BUCKETS` | `50000` | Số lượng phần tử tối đa của bảng đếm Rate Limit trong RAM để chống OOM |
 | `S3_DELETE_CONCURRENCY` | `16` | Số kết nối xoá S3/MinIO song song tối đa của hàng đợi xoá bền vững (`pending_s3_deletes`) |
+| `NODE_ENV` | *(trống)* | Đặt `production` để siết cấu hình: chặn credential S3 mặc định (`minioadmin`), ẩn chi tiết lỗi 500, tự bật HSTS và access log |
+| `ENABLE_HSTS` / `HSTS_MAX_AGE_SECONDS` | `1` ở production / `31536000` | Gửi header `Strict-Transport-Security` (`0` để tắt khi không terminate TLS qua HTTPS) |
+| `ACCESS_LOG` | `1` ở production | Ghi log HTTP dạng JSON có cấu trúc (`X-Request-Id`, `method`, `path`, `status`, `durationMs`, không log token/secret) |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` / `HTTP_HEADERS_TIMEOUT_MS` / `HTTP_REQUEST_TIMEOUT_MS` | `61000` / `65000` / `120000` | Timeout kết nối HTTP để tránh `502` sau Reverse Proxy và chống treo socket |
+| `SHUTDOWN_TIMEOUT_MS` | `15000` (15 giây) | Thời gian chờ tối đa khi nhận `SIGTERM`/`SIGINT` để xả `pending_s3_deletes` và đóng SQLite sạch |
+
+### Cách 4: Chạy bằng Docker (Production)
+Sao chép [`.env.example`](.env.example) thành `.env`, đổi `S3_ACCESS_KEY`/`S3_SECRET_KEY`, sau đó build container từ [`Dockerfile`](Dockerfile):
+```bash
+docker build -t zk-secure-vault .
+docker run -d --name zk-vault --env-file .env -p 127.0.0.1:8787:8787 -v zk_data:/app/data zk-secure-vault
+```
 
 > **Lưu ý về trình duyệt:** Tính năng ghi thẳng khối giải mã ra đĩa (`showSaveFilePicker`) hoạt động trên **Chrome / Edge** ở `http://127.0.0.1`, `http://localhost` hoặc `https://...`. Các trình duyệt chưa hỗ trợ API này (như Firefox/Safari) tự động chuyển sang tải bằng Blob cho tệp/ZIP `≤ 250 MB`.
 

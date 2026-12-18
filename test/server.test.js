@@ -12,9 +12,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const { EventEmitter } = require('node:events');
 
-const { createServer, ensureMinioReady } = require('../src/server.js');
-const { createS3Client } = require('../src/s3.js');
+const { createServer, ensureMinioReady, validateProductionConfig, attachShutdownHandlers } = require('../src/server.js');
+const { createS3Client, validateProductionS3Config } = require('../src/s3.js');
 const zk = require('../src/crypto.js');
 const keycode = require('../src/keycode.js');
 
@@ -2879,5 +2880,243 @@ test('P0.5 hàng đợi xoá S3 bền vững (pending_s3_deletes), giới hạn 
         await new Promise((r) => v2.server.close(r));
     } finally {
         fs.rmSync(sharedDir, { recursive: true, force: true });
+    }
+});
+
+test('P1.1 cấu hình HTTP timeouts chuẩn, đóng idempotent & attachShutdownHandlers xử lý SIGTERM/timeout', async () => {
+    const s = await startServer({
+        keepAliveTimeoutMs: 12_000,
+        headersTimeoutMs: 10_000, // thấp hơn keepAlive -> server phải tự nâng > keepAliveTimeout
+        requestTimeoutMs: 45_000
+    });
+    try {
+        assert.equal(s.vault.server.keepAliveTimeout, 12_000);
+        assert.ok(s.vault.server.headersTimeout > s.vault.server.keepAliveTimeout);
+        assert.equal(s.vault.server.requestTimeout, 45_000);
+
+        // Kiểm tra idempotent server.close khi gọi 2 lần song song
+        let c1 = 0;
+        let c2 = 0;
+        await Promise.all([
+            new Promise((resolve) => s.vault.server.close(() => { c1++; resolve(); })),
+            new Promise((resolve) => s.vault.server.close(() => { c2++; resolve(); }))
+        ]);
+        assert.equal(c1, 1);
+        assert.equal(c2, 1);
+    } finally {
+        await s.close();
+    }
+
+    // Kiểm tra attachShutdownHandlers nhận SIGTERM -> đóng sạch và exit(0)
+    const s2 = await startServer();
+    try {
+        const fakeProc = new EventEmitter();
+        const logs = [];
+        let exitCode = null;
+        let resolveExit;
+        const exited = new Promise((r) => { resolveExit = r; });
+
+        const detach = attachShutdownHandlers(s2.vault.server, {
+            proc: fakeProc,
+            timeoutMs: 2000,
+            log: (level, entry) => logs.push({ level, entry }),
+            exit: (code) => { exitCode = code; resolveExit(); }
+        });
+
+        fakeProc.emit('SIGTERM');
+        fakeProc.emit('SIGTERM'); // lần 2 phải bị bỏ qua
+        await exited;
+        detach();
+
+        assert.equal(exitCode, 0);
+        assert.equal(logs.filter((l) => l.entry.event === 'shutdown_start').length, 1);
+        assert.equal(logs.filter((l) => l.entry.event === 'shutdown_complete').length, 1);
+    } finally {
+        await s2.close();
+    }
+
+    // Kiểm tra timeout cưỡng bức khi server.close treo -> exit(1)
+    const fakeProc2 = new EventEmitter();
+    const timeoutLogs = [];
+    let forcedExit = null;
+    let closeAllCalled = false;
+    let resolveTimeoutExit;
+    const timeoutExited = new Promise((r) => { resolveTimeoutExit = r; });
+
+    const hungServer = {
+        close() { /* cố tình treo không gọi callback */ },
+        closeAllConnections() { closeAllCalled = true; }
+    };
+    const detach2 = attachShutdownHandlers(hungServer, {
+        proc: fakeProc2,
+        timeoutMs: 100,
+        log: (level, entry) => timeoutLogs.push({ level, entry }),
+        exit: (code) => { forcedExit = code; resolveTimeoutExit(); }
+    });
+    fakeProc2.emit('SIGINT');
+    await timeoutExited;
+    detach2();
+
+    assert.equal(forcedExit, 1);
+    assert.equal(closeAllCalled, true);
+    assert.ok(timeoutLogs.some((l) => l.entry.event === 'shutdown_timeout'));
+});
+
+test('P1.2 che chi tiết lỗi 500 mặc định, gắn X-Request-Id & log JSON có cấu trúc không lộ secret', async () => {
+    const logs = [];
+    const mem = createMemoryS3();
+    const errS3 = {
+        ...mem,
+        async getObject(key) {
+            if (key.endsWith('.zkv')) {
+                throw new Error('SECRET_INTERNAL_SQL_PATH_/var/lib/zkv/secret.db');
+            }
+            return mem.getObject(key);
+        }
+    };
+    const s = await startServer({
+        s3: errS3,
+        accessLog: true,
+        logWriter: (level, entry) => logs.push({ level, entry })
+    });
+    try {
+        const rootKey = zk.randomKey();
+        const sealed = await zk.encryptDriveManifest({ nodes: [] }, rootKey);
+        const postRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(sealed.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-Request-Id': 'req-test-123'
+            }),
+            body: packFramedManifest([], sealed.container)
+        });
+        assert.equal(postRes.status, 201);
+        assert.equal(postRes.headers.get('x-request-id'), 'req-test-123');
+
+        const getRes = await fetch(`${s.base}/api/secret`, {
+            headers: auth(sealed.authKeyB64)
+        });
+        assert.equal(getRes.status, 500);
+        const reqId = getRes.headers.get('x-request-id');
+        assert.ok(reqId && reqId.length >= 8);
+        const errBody = await getRes.json();
+        assert.equal(errBody.error, 'INTERNAL');
+        assert.equal(errBody.message, 'Lỗi máy chủ nội bộ.');
+        assert.equal(errBody.message.includes('SECRET_INTERNAL'), false);
+
+        // Log có structured JSON cho cả http_error và http_request, tuyệt đối không chứa token/authKey
+        const errLog = logs.find((l) => l.level === 'error' && l.entry.event === 'http_error');
+        assert.ok(errLog);
+        assert.equal(errLog.entry.requestId, reqId);
+        assert.ok(errLog.entry.error.includes('SECRET_INTERNAL'));
+
+        const reqLogs = logs.filter((l) => l.level === 'info' && l.entry.event === 'http_request');
+        assert.ok(reqLogs.length >= 2);
+        const dumped = JSON.stringify(logs);
+        assert.equal(dumped.includes(sealed.authKeyB64), false);
+    } finally {
+        await s.close();
+    }
+});
+
+test('P1.3 chặn credential S3 mặc định ở production & bật HSTS có kiểm soát', async () => {
+    // Non-production cho phép mặc định
+    assert.equal(validateProductionS3Config({ accessKey: 'minioadmin', secretKey: 'minioadmin' }, { NODE_ENV: 'development' }), true);
+    assert.equal(validateProductionConfig({}, { accessKey: 'minioadmin', secretKey: 'minioadmin' }, { NODE_ENV: 'test' }), true);
+
+    // Production từ chối minioadmin hoặc secret ngắn
+    assert.throws(
+        () => validateProductionS3Config({ accessKey: 'minioadmin', secretKey: 'minioadmin' }, { NODE_ENV: 'production' }),
+        /minioadmin/
+    );
+    assert.throws(
+        () => validateProductionS3Config({ accessKey: 'prod-key', secretKey: 'short' }, { NODE_ENV: 'production' }),
+        /8 ký tự/
+    );
+    assert.equal(
+        validateProductionConfig({}, { accessKey: 'prod-access-key', secretKey: 'super-strong-s3-secret' }, { NODE_ENV: 'production' }),
+        true
+    );
+
+    // HSTS tắt mặc định ở môi trường test, bật khi enableHsts = true
+    const sDev = await startServer({ enableHsts: false });
+    try {
+        const resDev = await fetch(`${sDev.base}/api/health`);
+        await resDev.arrayBuffer();
+        assert.equal(resDev.headers.get('strict-transport-security'), null);
+    } finally {
+        await sDev.close();
+    }
+
+    const sHsts = await startServer({ enableHsts: true, hstsMaxAgeSeconds: 86400 });
+    try {
+        const resHsts = await fetch(`${sHsts.base}/api/health`);
+        await resHsts.arrayBuffer();
+        assert.equal(resHsts.headers.get('strict-transport-security'), 'max-age=86400; includeSubDomains');
+        const staticHsts = await fetch(`${sHsts.base}/`);
+        await staticHsts.arrayBuffer();
+        assert.equal(staticHsts.headers.get('strict-transport-security'), 'max-age=86400; includeSubDomains');
+    } finally {
+        await sHsts.close();
+    }
+});
+
+test('P1.4 GET /api/ready kiểm tra thật SQLite + S3 (headBucket) và trả 503 khi mất kết nối', async () => {
+    let bucketHealthy = true;
+    const mem = createMemoryS3();
+    const probingS3 = {
+        ...mem,
+        async headBucket() {
+            if (!bucketHealthy) throw new Error('S3 upstream down');
+            return true;
+        }
+    };
+
+    const s = await startServer({ s3: probingS3, logWriter: () => {} });
+    try {
+        const okRes = await fetch(`${s.base}/api/ready`);
+        assert.equal(okRes.status, 200);
+        const okBody = await okRes.json();
+        assert.equal(okBody.ok, true);
+        assert.deepEqual(okBody.checks, { db: true, s3: true });
+        assert.equal(okBody.pendingS3Deletes, 0);
+
+        // Sai HTTP method -> 405
+        const methodRes = await fetch(`${s.base}/api/ready`, { method: 'POST' });
+        assert.equal(methodRes.status, 405);
+
+        // S3 lỗi -> 503 nhưng không rò rỉ nội dung lỗi nội bộ S3 ra JSON
+        bucketHealthy = false;
+        const failRes = await fetch(`${s.base}/api/ready`);
+        assert.equal(failRes.status, 503);
+        const failBody = await failRes.json();
+        assert.equal(failBody.ok, false);
+        assert.deepEqual(failBody.checks, { db: true, s3: false });
+        assert.equal(JSON.stringify(failBody).includes('upstream down'), false);
+    } finally {
+        await s.close();
+    }
+
+    // Kiểm tra phương thức createS3Client().headBucket() trên mock HTTP server
+    let mockStatus = 200;
+    const mockHttp = http.createServer((req, res) => {
+        res.statusCode = req.method === 'HEAD' ? mockStatus : 405;
+        res.end();
+    });
+    await new Promise((r) => mockHttp.listen(0, '127.0.0.1', r));
+    try {
+        const port = mockHttp.address().port;
+        const s3 = createS3Client({
+            endpoint: `http://127.0.0.1:${port}`,
+            bucket: 'zk-test',
+            accessKey: 'acc',
+            secretKey: 'sec-123456'
+        });
+        assert.equal(await s3.headBucket(), true);
+        mockStatus = 503;
+        await assert.rejects(() => s3.headBucket(), /HTTP 503/);
+    } finally {
+        mockHttp.closeAllConnections?.();
+        await new Promise((r) => mockHttp.close(r));
     }
 });

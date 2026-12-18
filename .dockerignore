@@ -1,0 +1,15 @@
+.git
+.github
+.agents
+.env
+.env.*
+!.env.example
+data
+docs
+reports
+test
+node_modules
+_tmp
+_scratch
+*.log
+.DS_Store

@@ -56,7 +56,8 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 
 | Method | Đường dẫn | Mô tả |
 |---|---|---|
-| `GET` | `/api/health` | Trả JSON trạng thái server, backend `minio-s3`, cấu hình `maxFileBytes`, `maxVaultBytes`, `maxChunkBytes`, TTL mặc định/min/max |
+| `GET` | `/api/health` | Trả JSON trạng thái server, backend `minio-s3`, cấu hình `maxFileBytes`, `maxVaultBytes`, `maxGlobalBytes`, `maxGlobalOrphanBytes`, `maxDropBytes`, `maxChunkBytes`, TTL mặc định/min/max |
+| `GET` | `/api/ready` | Readiness probe kiểm tra thật kết nối SQLite (`SELECT 1`) và S3/MinIO (`headBucket`), trả `200` hoặc `503` kèm số lượng `pendingS3Deletes` |
 | `GET` / `HEAD` | `/`, `/*`, `/crypto.js`, `/keycode.js`, `/zip.js`, `/diff.js`, `/search.js` | Phục vụ file tĩnh trong `public/` cùng 5 mô-đun chia sẻ từ `src/` (`SOURCE_ASSETS`) dưới bộ header CSP chặt. `HEAD` chỉ trả header, không trả body; URL mã hoá lỗi (`URIError`) trả `400 BAD_REQUEST` |
 
 ---
@@ -126,7 +127,8 @@ Theo cấu hình `DEFAULTS` trong `src/server.js`:
 | `409` | `VAULT_EXISTS` / `VERSION_CONFLICT` / `BLOB_CONFLICT` / `SHARE_EXISTS` / `DROP_EXISTS` | Kho đã tồn tại khi `POST /api/secret`, phiên bản Manifest bị thiết bị khác cập nhật trước, trùng `blobId` khi tải lên Drop Box, hoặc trùng ID chia sẻ/hòm nhận |
 | `413` | `PAYLOAD_TOO_LARGE` / `DROP_QUOTA_EXCEEDED` | Vượt giới hạn dung lượng gói, khối, tệp, toàn kho hoặc tổng dung lượng chờ của hòm nhận tệp |
 | `429` | `RATE_LIMITED` / `UPLOAD_QUOTA_EXCEEDED` | Gửi quá giới hạn tần suất trong 1 phút hoặc vượt hạn mức dung lượng tải lên theo giờ của IP |
-| `500` | `INTERNAL` | Lỗi hệ thống nội bộ hoặc mất kết nối S3/MinIO (kiểm tra `S3_TIMEOUT_MS` hoặc trạng thái MinIO) |
+| `500` | `INTERNAL` | Lỗi hệ thống nội bộ hoặc mất kết nối S3/MinIO (trả thông báo chung ở production, chi tiết ghi ra structured log kèm `X-Request-Id`) |
+| `503` | `status: 'shutting_down'` / `ok: false` | `GET /api/ready` trả `503` khi tiến trình đang tắt (`shutting_down`) hoặc kết nối SQLite / S3 chưa sẵn sàng |
 | `507` | `STORAGE_FULL` | Dung lượng lưu trữ toàn server (`MAX_GLOBAL_MB`) hoặc khối tạm chưa gắn kho (`MAX_ORPHAN_MB`) đã chạm trần |
 
 👉 Xem giải thích ý nghĩa các khái niệm HTTP/API tại [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).
