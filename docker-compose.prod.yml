@@ -1,0 +1,50 @@
+services:
+  zk-vault:
+    build: .
+    container_name: zk-vault
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:${PORT:-8787}:${PORT:-8787}"
+    volumes:
+      - ./data/app:/app/data
+    networks:
+      - zkv-net
+
+  minio:
+    profiles: ["minio"]
+    image: pgsty/minio:latest
+    container_name: zk-vault-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD}
+    command: server /data --console-address ":9001"
+    volumes:
+      - ./data/minio:/data
+    networks:
+      - zkv-net
+
+  caddy:
+    profiles: ["caddy"]
+    image: caddy:2-alpine
+    container_name: zk-vault-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - zk-vault
+    networks:
+      - zkv-net
+
+networks:
+  zkv-net:
+
+volumes:
+  caddy_data:
+  caddy_config:

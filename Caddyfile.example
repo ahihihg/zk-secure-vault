@@ -1,0 +1,17 @@
+# Sao chép thành `Caddyfile` và thay `vault.example.com` bằng tên miền thật của bạn.
+# Nếu chạy Caddy bằng profile `--profile caddy` trong docker-compose.prod.yml: giữ `reverse_proxy zk-vault:8787`.
+# Nếu cài Caddy trực tiếp trên host Linux: đổi thành `reverse_proxy 127.0.0.1:8787`.
+
+vault.example.com {
+    # Chặn truy cập công khai tới readiness probe nội bộ
+    respond /api/ready 403
+
+    # Cho phép tải khối 4 MB + Drive Manifest framed body (>= 16 MB)
+    request_body {
+        max_size 16MB
+    }
+
+    reverse_proxy zk-vault:8787 {
+        header_up X-Real-IP {remote_host}
+    }
+}
