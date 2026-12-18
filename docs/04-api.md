@@ -18,9 +18,9 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 
 | Method | Đường dẫn | Header / Query bắt buộc | Body | Mô tả |
 |---|---|---|---|---|
-| `POST` | `/api/secret` | *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`application/vnd.zkv.framed+octet-stream`: `[4B metaLen][JSON {"blobIds":[]}][Drive Manifest 0x05 ≤ 10 MB]`) hoặc `0x05` thô | Khởi tạo kho mới (`manifest_version = 1`) |
+| `POST` | `/api/secret` | *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`application/vnd.zkv.framed+octet-stream`: `[4B metaLen][JSON {"blobIds":[]}][Drive Manifest 0x05 ≤ 10 MB]`) hoặc `0x05` thô | Khởi tạo kho mới (`manifest_version = 1`; trả `409 VAULT_EXISTS` nếu kho đã tồn tại) |
 | `GET` | `/api/secret` | — | — | Tải `<id>.zkv`, kèm response header `X-ZKV-Version` & `X-ZKV-Expires` |
-| `PUT` | `/api/secret` | `X-ZKV-If-Version` *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Drive Manifest 0x05 ≤ 10 MB]`) hoặc `0x05` thô | Cập nhật bản đồ kho, kiểm tra `409` & dọn các khối không còn giữ |
+| `PUT` | `/api/secret` | `X-ZKV-If-Version` *(bắt buộc, ≥ 1)* *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Drive Manifest 0x05 ≤ 10 MB]`) hoặc `0x05` thô | Cập nhật bản đồ kho tuần tự theo khoá kho (`withVaultLock` + CAS), kiểm tra `409` & xếp hàng dọn khối cũ |
 | `PATCH` | `/api/secret/expiry` | `X-ZKV-TTL` hoặc JSON `{ "ttlSeconds": <n> }` | *(tuỳ chọn JSON)* | Đổi thời gian tự huỷ (`0` = Không tự huỷ, `60..315360000` giây); chỉ gia hạn khối `committed = 1` |
 | `DELETE` | `/api/secret` | — | — | Xoá vĩnh viễn kho, mọi khối `.part`, mọi chia sẻ và hòm nhận gắn với kho |
 | `PUT` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` `0x04` (`≤ 8 MB`) | Tải lên một lát cắt tệp (thường `≤ 4 MB` plaintext + 17B) |
@@ -48,7 +48,7 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 | `DELETE` | `/api/drop` | `vaultAuthKey` | `?dropId=<32hex>` | — | Thu hồi Hòm nhận tệp và xoá sạch mọi bài còn chờ duyệt |
 | `GET` | `/api/drop/items` | `vaultAuthKey` | *(tuỳ chọn `?dropId=<32hex>`)* | — | Tải danh sách phong bì `0x07` (`envelopeB64`) chờ chủ kho duyệt |
 | `DELETE` | `/api/drop/item` | `vaultAuthKey` | `?itemId=<32hex>` *(thêm `&keepBlob=1` khi đã nhập vào kho)* | — | Đánh dấu đã nhập vào kho (`keepBlob=1`) hoặc từ chối xoá sạch khối |
-| `GET` | `/api/drop` | `dropAuthKey` | — | — | Người gửi tải gói `0x08` kèm hạn mức tối đa & số bài đã nhận |
+| `GET` | `/api/drop` | `dropAuthKey` | — | — | Người gửi tải gói `0x08` kèm hạn mức tối đa (`X-ZKV-Drop-Max-File-Bytes`, `X-ZKV-Drop-Max-Total-Bytes`) & số bài còn lại |
 | `PUT` | `/api/drop/chunk` | `dropAuthKey` | `?blobId=<32hex>&index=<n>` | Gói khối `.part` `0x04` | Người gửi tải lên khối `≤ 4 MB` (chặn ghi đè `blobId` có sẵn bằng `409 BLOB_CONFLICT`) |
 | `POST` | `/api/drop/submit` | `dropAuthKey` | `X-ZKV-Blob-Id` | Phong bì ECIES `0x07` (`≤ 64 KB`) | Chốt nộp bài sau khi đã tải lên liên tục các khối `0..N-1` |
 
@@ -82,11 +82,11 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
   ```
 
 ### 2. `PUT /api/secret` — Cập nhật Bản đồ Kho & Thu gom rác chọn lọc
-- **Cơ chế xử lý tuần tự trên Server:**
-  1. Kiểm tra `X-ZKV-If-Version` khớp `vault_meta.manifest_version` — nếu sai lệch do máy khác vừa lưu trước đó, trả ngay **`409 VERSION_CONFLICT`**.
+- **Cơ chế xử lý tuần tự trên Server (`withVaultLock` + Transaction Outbox):**
+  1. Bắt buộc có header `X-ZKV-If-Version` (số nguyên dương — thiếu hoặc sai định dạng trả `400 BAD_VERSION_HEADER`), đồng thời giữ khoá tuần tự theo từng `secretId` để chặn race condition (TOCTOU) giữa các yêu cầu lưu đồng thời và kiểm tra khớp `vault_meta.manifest_version` — nếu sai lệch trả ngay **`409 VERSION_CONFLICT`**.
   2. Giải nén Framed Body lấy danh sách `blobIds` (bao gồm cả tệp đang hoạt động, `versions[]` lịch sử và `trash[]` còn giữ lại — tối đa `2.000` tệp, không làm phình HTTP Header): mỗi `blobId` phải có đủ và liên tục các khối `0..N-1` (`400 INCOMPLETE_CHUNKS` nếu thiếu bất kỳ mảnh nào).
-  3. Lưu gói `<id>.zkv` (`0x05`) mới lên S3, đánh dấu `committed = 1` và gia hạn TTL cho các khối giữ lại, tăng `manifest_version + 1`.
-  4. **Thu gom rác (`syncAndPurgeVaultBlobs`):** Xoá sạch khỏi SQLite + S3 mọi khối `.part` không còn nằm trong `blobIds` *(trừ khối đang chờ trong `drop_blobs`)* và thu hồi các liên kết chia sẻ gắn với `blobId` bị xoá.
+  3. Lưu gói `<id>.zkv` (`0x05`) mới lên S3, cập nhật `vault_meta` bằng Compare-And-Swap (`manifest_version + 1`), đánh dấu `committed = 1` và gia hạn TTL cho các khối giữ lại trong một SQLite transaction.
+  4. **Thu gom rác bền vững (`syncAndPurgeVaultBlobsInTx` + `pending_s3_deletes`):** Mọi khoá S3 cần xoá (khối `.part`, chia sẻ bị thu hồi, kho hết hạn) được ghi vào bảng hàng đợi `pending_s3_deletes` trong cùng transaction trước khi `flushPendingS3Deletes()` thực thi với concurrency giới hạn và retry backoff nếu S3 lỗi tạm thời.
 
 ### 3. `PUT /api/share` — Đồng bộ trực tiếp Thư mục đang chia sẻ
 - Khi chủ kho thay đổi tệp/thư mục con nằm trong một nhánh thư mục đã chia sẻ từ trước, trình duyệt dùng lại `shareKey` lưu kín trong `folderShares[]` của `<id>.zkv` để đóng gói bản đồ `0x06` mới và gọi `PUT /api/share` kèm `X-ZKV-Share-Id` và Framed Body chứa `blobIds` (hoặc `X-ZKV-Blob-Ids` ở chế độ legacy). Server lưu `shares/<shareId>.zks` (`0x06`), cập nhật bảng `share_blobs` và tăng `version` — người nhận vẫn dùng nguyên link `#s=…` cũ.
@@ -103,8 +103,8 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 
 Theo cấu hình `DEFAULTS` trong `src/server.js`:
 - **Kích thước gói:** Drive Manifest `≤ 10 MB`; khối `.part` đơn lẻ `≤ 8 MB` (chuẩn `4 MB`); Share Manifest `≤ 2 MB`; Drop Info `≤ 64 KB`; Drop Envelope `≤ 64 KB`.
-- **Hạn mức kho:** `2 GB / tệp` (`MAX_FILE_MB=2048`), `5 GB / kho` (`MAX_VAULT_MB=5120`), `2.000 tệp / kho`, `10.000 khối / tệp`, `200 chia sẻ / kho`, `100 hòm nhận / kho` (`100` bài mặc định, tối đa `500` bài/hòm).
-- **Rate Limit (theo IP trong cửa sổ 60 giây):** tối đa `30` yêu cầu `POST`, `120` yêu cầu `GET`, `1.200` lần `PUT` khối và `2.400` lần `GET` khối *(bật `TRUST_PROXY=1` nếu đứng sau Reverse Proxy)*.
+- **Hạn mức kho & Hệ thống:** `2 GB / tệp` (`MAX_FILE_MB=2048`), `5 GB / kho` (`MAX_VAULT_MB=5120`), `50 GB / toàn server` (`MAX_GLOBAL_MB=51200`), `10 GB` khối tải dở chưa gắn kho (`MAX_ORPHAN_MB=10240`), `1 GB / hòm nhận` (`MAX_DROP_MB=1024`), tối đa `10` tệp tải dở đồng thời/hòm (`MAX_DROP_UNSUBMITTED_BLOBS=10`, tự dọn sau `DROP_ORPHAN_TTL_SECONDS=7200` giây), `2.000 tệp / kho`, `10.000 khối / tệp`, `200 chia sẻ / kho`, `100 hòm nhận / kho` (`100` bài mặc định, tối đa `500` bài/hòm).
+- **Rate Limit (theo IP):** trong cửa sổ `60` giây tối đa `30` yêu cầu `POST`, `120` yêu cầu `GET`, `1.200` lần `PUT` khối và `2.400` lần `GET` khối; hạn mức dung lượng tải lên theo IP `10 GB / giờ` (`MAX_UPLOAD_MB_PER_HOUR=10240`) *(bật `TRUST_PROXY=1` nếu đứng sau Reverse Proxy)*.
 
 ---
 
@@ -113,19 +113,20 @@ Theo cấu hình `DEFAULTS` trong `src/server.js`:
 | HTTP | `error` | Nguyên nhân & Cách xử lý |
 |---|---|---|
 | `400` | `BAD_REQUEST` / `BAD_URL` | Thiếu tham số JSON/header hoặc đường dẫn URL chứa ký tự `%` lỗi mã hoá (`URIError`) |
-| `400` | `BAD_CONTAINER` / `BAD_VERSION` | Gói `/api/secret` ngắn hơn 29 byte hoặc byte đầu khác `0x05` |
+| `400` | `BAD_CONTAINER` / `BAD_VERSION` / `BAD_VERSION_HEADER` | Gói `/api/secret` ngắn hơn 29 byte, byte đầu khác `0x05`, hoặc thiếu/sai `X-ZKV-If-Version` khi `PUT /api/secret` |
 | `400` | `BAD_SHARE_CONTAINER` / `BAD_SHARE_ID` / `BAD_SHARE_KIND` / `BAD_SHARE_MODE` | Gói `0x06` sai định dạng, `shareId` không đúng 32 hex, `kind` khác `file\|folder` hoặc `mode` khác `ro` |
 | `400` | `BAD_DROP_CONTAINER` / `BAD_DROP_ENVELOPE` / `BAD_DROP_ID` / `BAD_DROP_ITEM_ID` / `BAD_DROP_LIMIT` | Gói `0x08` (< 29B) / phong bì `0x07` (< 94B) sai định dạng, sai mã 32 hex hoặc vượt giới hạn cài đặt |
 | `400` | `BAD_BLOB_ID` / `BAD_CHUNK` / `BAD_CHUNK_INDEX` / `BAD_TTL` | Sai mã `blobId` 32 hex, khối `.part` sai `0x04` (< 17B), `index` ngoài `0..9999` hoặc `TTL` ngoài phạm vi |
 | `400` | `INCOMPLETE_CHUNKS` | Chốt Manifest hoặc Submit Drop khi có `blobId` thiếu mảnh hoặc chỉ số khối không liên tục `0..N-1` |
 | `400` | `TOO_MANY_FILES` / `TOO_MANY_SHARES` / `TOO_MANY_DROPS` | Vượt 2.000 tệp, 200 liên kết chia sẻ hoặc 100 hòm nhận trên một kho |
 | `401` | `UNAUTHORIZED` | Thiếu header `Authorization: Bearer <token>` hoặc token sai độ dài / không hợp lệ |
-| `403` | `DROP_FULL` / `FORBIDDEN` | Hòm nhận đã đầy số lượt tối đa hoặc truy cập file tĩnh ngoài thư mục cho phép |
+| `403` | `DROP_FULL` / `DROP_TOO_MANY_PENDING` / `FORBIDDEN` | Hòm nhận đã đầy số lượt tối đa (tính cả tệp đang tải dở), có quá nhiều tệp tải dở chưa nộp, hoặc truy cập file tĩnh ngoài thư mục cho phép |
 | `404` | `NOT_FOUND` / `EXPIRED` | Kho, khối, chia sẻ hoặc hòm nhận không tồn tại, đã bị thu hồi hoặc đã quá hạn TTL |
 | `405` | `METHOD_NOT_ALLOWED` | Gửi sai HTTP method tới một endpoint hợp lệ |
-| `409` | `VERSION_CONFLICT` / `BLOB_CONFLICT` / `SHARE_EXISTS` / `DROP_EXISTS` | Phiên bản Manifest bị thiết bị khác cập nhật trước, trùng `blobId` khi tải lên Drop Box, hoặc trùng ID chia sẻ/hòm nhận |
-| `413` | `PAYLOAD_TOO_LARGE` | Vượt giới hạn dung lượng gói, khối, tệp hoặc toàn kho |
-| `429` | `RATE_LIMITED` | Gửi quá giới hạn tần suất trong 1 phút |
+| `409` | `VAULT_EXISTS` / `VERSION_CONFLICT` / `BLOB_CONFLICT` / `SHARE_EXISTS` / `DROP_EXISTS` | Kho đã tồn tại khi `POST /api/secret`, phiên bản Manifest bị thiết bị khác cập nhật trước, trùng `blobId` khi tải lên Drop Box, hoặc trùng ID chia sẻ/hòm nhận |
+| `413` | `PAYLOAD_TOO_LARGE` / `DROP_QUOTA_EXCEEDED` | Vượt giới hạn dung lượng gói, khối, tệp, toàn kho hoặc tổng dung lượng chờ của hòm nhận tệp |
+| `429` | `RATE_LIMITED` / `UPLOAD_QUOTA_EXCEEDED` | Gửi quá giới hạn tần suất trong 1 phút hoặc vượt hạn mức dung lượng tải lên theo giờ của IP |
 | `500` | `INTERNAL` | Lỗi hệ thống nội bộ hoặc mất kết nối S3/MinIO (kiểm tra `S3_TIMEOUT_MS` hoặc trạng thái MinIO) |
+| `507` | `STORAGE_FULL` | Dung lượng lưu trữ toàn server (`MAX_GLOBAL_MB`) hoặc khối tạm chưa gắn kho (`MAX_ORPHAN_MB`) đã chạm trần |
 
 👉 Xem giải thích ý nghĩa các khái niệm HTTP/API tại [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).

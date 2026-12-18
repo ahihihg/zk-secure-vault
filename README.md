@@ -82,11 +82,17 @@ node src/server.js
 |---|---|---|
 | `PORT` / `HOST` | `8787` / `127.0.0.1` | Cổng và địa chỉ lắng nghe HTTP của Node.js server |
 | `MAX_FILE_MB` / `MAX_VAULT_MB` | `2048` (2 GB) / `5120` (5 GB) | Hạn mức dung lượng tối đa cho 1 tệp và cho toàn bộ 1 kho |
+| `MAX_GLOBAL_MB` / `MAX_ORPHAN_MB` | `51200` (50 GB) / `10240` (10 GB) | Trần tổng dung lượng toàn server và tổng khối tải dở chưa gắn kho (`0` = không giới hạn) |
+| `MAX_DROP_MB` / `MAX_DROP_UNSUBMITTED_BLOBS` / `DROP_ORPHAN_TTL_SECONDS` | `1024` (1 GB) / `10` / `7200` (2 giờ) | Trần dung lượng mỗi hòm nhận tệp, số tệp tải dở tối đa và thời gian tự dọn tệp tải dở trong hòm nhận |
+| `MAX_UPLOAD_MB_PER_HOUR` | `10240` (10 GB) | Hạn mức tổng dung lượng tải lên mỗi giờ trên từng địa chỉ IP (`0` = không giới hạn) |
 | `AUTO_START_MINIO` | Tự bật khi endpoint là local | Đặt `0` để không tự chạy `docker compose up -d` |
 | `S3_ENDPOINT` / `S3_BUCKET` / `S3_REGION` | `http://127.0.0.1:9000` / `zk-vault` / `us-east-1` | Địa chỉ dịch vụ S3/MinIO, tên bucket và vùng (với R2 dùng `auto`) |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` (`minioadmin`) | Thông tin xác thực vào S3/MinIO |
 | `S3_TIMEOUT_MS` | `30000` (30 giây) | Thời gian chờ tối đa cho mỗi yêu cầu mạng tới S3 (`AbortSignal.timeout`) |
-| `TRUST_PROXY` | `0` (tắt) | Đặt `1` khi chạy sau Reverse Proxy (Nginx/Caddy/Cloudflare) để đếm Rate Limit theo đúng IP thật trong `X-Forwarded-For` |
+| `TRUST_PROXY` | `0` (tắt) | Đặt `1` khi chạy sau Reverse Proxy (Nginx/Caddy/Cloudflare) để lấy IP thật |
+| `TRUST_PROXY_HEADER` / `TRUST_PROXY_HOPS` | *(trống)* / `1` | Header proxy tin cậy do proxy ghi đè cứng (vd `CF-Connecting-IP`, `X-Real-IP`); hoặc số hop tin cậy tính từ phải sang trái trong `X-Forwarded-For` |
+| `MAX_RATE_BUCKETS` | `50000` | Số lượng phần tử tối đa của bảng đếm Rate Limit trong RAM để chống OOM |
+| `S3_DELETE_CONCURRENCY` | `16` | Số kết nối xoá S3/MinIO song song tối đa của hàng đợi xoá bền vững (`pending_s3_deletes`) |
 
 > **Lưu ý về trình duyệt:** Tính năng ghi thẳng khối giải mã ra đĩa (`showSaveFilePicker`) hoạt động trên **Chrome / Edge** ở `http://127.0.0.1`, `http://localhost` hoặc `https://...`. Các trình duyệt chưa hỗ trợ API này (như Firefox/Safari) tự động chuyển sang tải bằng Blob cho tệp/ZIP `≤ 250 MB`.
 

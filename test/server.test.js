@@ -2130,3 +2130,754 @@ test('P0.1 framed manifest: vượt ngưỡng header 16 KB (600 blob), share fil
         await sLimited.close();
     }
 });
+
+test('P0.2 hạn mức toàn hệ thống (507), trần khối mồ côi, quota byte/IP và chống spam Hòm nhận tệp', async () => {
+    // 1) Global Storage Quota (507 STORAGE_FULL) + tự động dọn khối hết hạn trước khi từ chối
+    let clock = 1_700_000_000_000;
+    const sGlobal = await startServer({
+        now: () => clock,
+        maxTotalBytes: 200,
+        maxVaultBytes: 200,
+        maxGlobalBytes: 260,
+        maxGlobalOrphanBytes: 260,
+        orphanChunkTtlSeconds: 60,
+        rateMaxUploadBytes: 0
+    });
+    try {
+        const k1 = await zk.deriveKeys(zk.randomKey());
+        const k2 = await zk.deriveKeys(zk.randomKey());
+        const k3 = await zk.deriveKeys(zk.randomKey());
+        const p1 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+        const p2 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+        const p3 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+
+        const up1 = await fetch(`${sGlobal.base}/api/secret/chunk?blobId=${p1.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(k1.authKeyB64), body: p1.parts[0]
+        });
+        assert.equal(up1.status, 201);
+
+        const up2 = await fetch(`${sGlobal.base}/api/secret/chunk?blobId=${p2.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(k2.authKeyB64), body: p2.parts[0]
+        });
+        assert.equal(up2.status, 201);
+
+        // 117 + 117 + 117 = 351 > 260 -> chặn ngay 507 STORAGE_FULL dù là kho khác hoàn toàn
+        const up3Blocked = await fetch(`${sGlobal.base}/api/secret/chunk?blobId=${p3.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(k3.authKeyB64), body: p3.parts[0]
+        });
+        assert.equal(up3Blocked.status, 507);
+        assert.equal((await up3Blocked.json()).error, 'STORAGE_FULL');
+
+        // Hết hạn 60s -> lần upload mới tự gọi sweepExpired() dọn chỗ và cho phép lưu tiếp
+        clock += 61_000;
+        const up3Recovered = await fetch(`${sGlobal.base}/api/secret/chunk?blobId=${p3.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(k3.authKeyB64), body: p3.parts[0]
+        });
+        assert.equal(up3Recovered.status, 201);
+    } finally {
+        await sGlobal.close();
+    }
+
+    // 2) Global Orphan Quota (maxGlobalOrphanBytes): kho đã commit không chiếm quota mồ côi, nhưng rác vô danh bị chặn ở trần orphan
+    const sOrphan = await startServer({
+        maxTotalBytes: 300,
+        maxVaultBytes: 300,
+        maxGlobalBytes: 1000,
+        maxGlobalOrphanBytes: 180,
+        rateMaxUploadBytes: 0
+    });
+    try {
+        const rootOwner = zk.randomKey();
+        const owner = await zk.deriveKeys(rootOwner);
+        const committedSplit = await zk.splitAndEncryptBytes(new Uint8Array(120), { chunkSize: 1024 }); // ~137 B
+        assert.equal(
+            (await fetch(`${sOrphan.base}/api/secret/chunk?blobId=${committedSplit.cipher.blobId}&index=0`, {
+                method: 'PUT', headers: auth(owner.authKeyB64), body: committedSplit.parts[0]
+            })).status,
+            201
+        );
+        const drive = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_com', type: 'file', parentId: 'root', name: 'com.bin',
+                mime: 'application/octet-stream', size: committedSplit.size, blobId: committedSplit.cipher.blobId,
+                fileKey: committedSplit.cipher.fileKey, noncePrefix: committedSplit.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootOwner);
+        assert.equal(
+            (await fetch(`${sOrphan.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+                body: packFramedManifest(drive.blobIds, drive.container)
+            })).status,
+            201
+        );
+
+        // Sau khi commit, orphan = 0 B -> anon1 (~137 B <= 180 B) tải lên được
+        const anon1 = await zk.deriveKeys(zk.randomKey());
+        const anon2 = await zk.deriveKeys(zk.randomKey());
+        const a1 = await zk.splitAndEncryptBytes(new Uint8Array(120), { chunkSize: 1024 });
+        const a2 = await zk.splitAndEncryptBytes(new Uint8Array(120), { chunkSize: 1024 });
+
+        assert.equal(
+            (await fetch(`${sOrphan.base}/api/secret/chunk?blobId=${a1.cipher.blobId}&index=0`, {
+                method: 'PUT', headers: auth(anon1.authKeyB64), body: a1.parts[0]
+            })).status,
+            201
+        );
+        // anon2 sẽ đẩy orphan lên 274 B > 180 B -> 507 STORAGE_FULL (dù global 411 < 1000)
+        const resAnon2 = await fetch(`${sOrphan.base}/api/secret/chunk?blobId=${a2.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(anon2.authKeyB64), body: a2.parts[0]
+        });
+        assert.equal(resAnon2.status, 507);
+        assert.equal((await resAnon2.json()).error, 'STORAGE_FULL');
+    } finally {
+        await sOrphan.close();
+    }
+
+    // 3) Giữ chỗ In-Flight đồng thời: 4 request PUT song song vào S3 chậm không thể vượt trần maxGlobalBytes
+    const baseMemS3 = createMemoryS3();
+    const slowS3 = {
+        ...baseMemS3,
+        async putObject(key, data) {
+            await new Promise((r) => setTimeout(r, 40));
+            return baseMemS3.putObject(key, data);
+        }
+    };
+    const sConcurrent = await startServer({
+        s3: slowS3,
+        maxTotalBytes: 300,
+        maxVaultBytes: 300,
+        maxGlobalBytes: 250,
+        maxGlobalOrphanBytes: 250,
+        rateMaxUploadBytes: 0
+    });
+    try {
+        const bursts = await Promise.all([0, 1, 2, 3].map(async () => {
+            const k = await zk.deriveKeys(zk.randomKey());
+            const sp = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+            return fetch(`${sConcurrent.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                method: 'PUT', headers: auth(k.authKeyB64), body: sp.parts[0]
+            });
+        }));
+        const statuses = bursts.map((r) => r.status).sort();
+        // 2 request thành công (234 B <= 250 B), 2 request còn lại bị chặn 507 (không burst vượt trần)
+        assert.deepEqual(statuses, [201, 201, 507, 507]);
+    } finally {
+        await sConcurrent.close();
+    }
+
+    // 4) Hạn mức byte tải lên theo IP / cửa sổ thời gian (429 UPLOAD_QUOTA_EXCEEDED)
+    let ipClock = 1_700_000_000_000;
+    const sIpQuota = await startServer({
+        now: () => ipClock,
+        maxTotalBytes: 1000,
+        maxVaultBytes: 1000,
+        maxGlobalBytes: 10000,
+        rateMaxUploadBytes: 250,
+        uploadByteWindowMs: 60_000
+    });
+    try {
+        const k = await zk.deriveKeys(zk.randomKey());
+        const b1 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+        const b2 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+        const b3 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+
+        assert.equal((await fetch(`${sIpQuota.base}/api/secret/chunk?blobId=${b1.cipher.blobId}&index=0`, { method: 'PUT', headers: auth(k.authKeyB64), body: b1.parts[0] })).status, 201);
+        assert.equal((await fetch(`${sIpQuota.base}/api/secret/chunk?blobId=${b2.cipher.blobId}&index=0`, { method: 'PUT', headers: auth(k.authKeyB64), body: b2.parts[0] })).status, 201);
+        const r3 = await fetch(`${sIpQuota.base}/api/secret/chunk?blobId=${b3.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(k.authKeyB64), body: b3.parts[0]
+        });
+        assert.equal(r3.status, 429);
+        assert.equal((await r3.json()).error, 'UPLOAD_QUOTA_EXCEEDED');
+
+        ipClock += 61_000;
+        const r3After = await fetch(`${sIpQuota.base}/api/secret/chunk?blobId=${b3.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(k.authKeyB64), body: b3.parts[0]
+        });
+        assert.equal(r3After.status, 201);
+    } finally {
+        await sIpQuota.close();
+    }
+
+    // 5) Bảo vệ Hòm nhận tệp (#d=...): đếm cả drop_blobs chưa submit, chặn spam song song, giới hạn dung lượng Drop Box và dọn sớm dropOrphanTtlSeconds
+    let dropClock = 1_700_000_000_000;
+    const sDrop = await startServer({
+        now: () => dropClock,
+        maxTotalBytes: 400,
+        maxVaultBytes: 1000,
+        maxDropBytes: 350,
+        maxDropUnsubmittedBlobs: 2,
+        dropOrphanTtlSeconds: 120,
+        orphanChunkTtlSeconds: 86400,
+        rateMaxUploadBytes: 0
+    });
+    try {
+        const rootKey = zk.randomKey();
+        const owner = await zk.deriveKeys(rootKey);
+        const ownerDrive = await zk.encryptDriveManifest({ nodes: [] }, rootKey);
+        assert.equal(
+            (await fetch(`${sDrop.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+                body: packFramedManifest(ownerDrive.blobIds, ownerDrive.container)
+            })).status,
+            201
+        );
+
+        const dropToken = zk.randomKey();
+        const dropDerived = await zk.deriveDropKeys(dropToken);
+        const kp = await zk.generateDropKeyPair();
+        const dropInfo = await zk.encryptDropInfo({
+            title: 'Drop chống spam',
+            description: '',
+            pubKey: kp.pubKeyB64,
+            createdAt: dropClock
+        }, dropToken);
+        assert.equal(
+            (await fetch(`${sDrop.base}/api/drop`, {
+                method: 'POST',
+                headers: auth(owner.authKeyB64, {
+                    'X-ZKV-Drop-Id': dropInfo.dropId,
+                    'X-ZKV-Drop-Max-Items': '3'
+                }),
+                body: dropInfo.container
+            })).status,
+            201
+        );
+
+        // Kiểm tra header X-ZKV-Drop-Max-Total-Bytes trên GET /api/drop
+        const infoRes = await fetch(`${sDrop.base}/api/drop`, { headers: auth(dropDerived.authKeyB64) });
+        assert.equal(infoRes.status, 200);
+        assert.equal(infoRes.headers.get('x-zkv-drop-max-total-bytes'), '350');
+        assert.equal(infoRes.headers.get('x-zkv-drop-remaining-items'), '3');
+
+        // Tải dở 2 blob chưa submit (mỗi blob 2 khối = 200 B? dùng 100 B = 117 B mỗi blob, mỗi blob có thể thêm chunk khác của chính nó)
+        const u1 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 60 }); // 2 khối: ~77 B + ~57 B = ~134 B
+        const u2 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 60 }); // 2 khối: ~134 B
+        const u3 = await zk.splitAndEncryptBytes(new Uint8Array(100), { chunkSize: 1024 }); // ~117 B
+
+        assert.equal((await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u1.cipher.blobId}&index=0`, { method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u1.parts[0] })).status, 201);
+        assert.equal((await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u2.cipher.blobId}&index=0`, { method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u2.parts[0] })).status, 201);
+
+        // Blob u1 vẫn được phép tải nốt khối index=1 của chính nó
+        assert.equal((await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u1.cipher.blobId}&index=1`, { method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u1.parts[1] })).status, 201);
+
+        // Mở blob thứ 3 chưa submit -> vượt maxDropUnsubmittedBlobs=2 -> 403 DROP_TOO_MANY_PENDING
+        const rTooManyPending = await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u3.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u3.parts[0]
+        });
+        assert.equal(rTooManyPending.status, 403);
+        assert.equal((await rTooManyPending.json()).error, 'DROP_TOO_MANY_PENDING');
+
+        // Submit u1 -> giải phóng 1 slot unsubmitted, nhưng u3 (~117 B) + u1 (~134 B) + u2 (~77 B) = 328 B <= 350 B; thử u2 tải tiếp khối 1 (+57 B => 385 B > 350 B) bị chặn 413 DROP_QUOTA_EXCEEDED
+        const env1 = await zk.encryptDropEnvelope({
+            name: 'u1.bin', mime: 'application/octet-stream', size: u1.size,
+            blobId: u1.cipher.blobId, fileKey: u1.cipher.fileKey, noncePrefix: u1.cipher.noncePrefix,
+            chunkSize: 60, totalChunks: 2, submittedAt: dropClock
+        }, kp.pubKeyB64);
+        assert.equal((await fetch(`${sDrop.base}/api/drop/submit`, {
+            method: 'POST', headers: auth(dropDerived.authKeyB64, { 'X-ZKV-Blob-Id': u1.cipher.blobId }), body: env1.container
+        })).status, 201);
+
+        // Lúc này: pendingCount = 1 (u1), activeUnsubmitted = 1 (u2). Mở u3 thêm: pending + unsubmitted = 2 < 3 -> cho phép.
+        // Nhưng thử bơm u3 kích thước 200 B (vượt trần tổng Drop Box 350 B) -> bị chặn 413 DROP_QUOTA_EXCEEDED mà kho chủ (1000 B) vẫn tải bình thường!
+        const uHuge = await zk.splitAndEncryptBytes(new Uint8Array(200), { chunkSize: 1024 }); // ~217 B; 134 + 77 + 217 = 428 > 350
+        const rDropQuota = await fetch(`${sDrop.base}/api/drop/chunk?blobId=${uHuge.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(dropDerived.authKeyB64), body: uHuge.parts[0]
+        });
+        assert.equal(rDropQuota.status, 413);
+        assert.equal((await rDropQuota.json()).error, 'DROP_QUOTA_EXCEEDED');
+
+        // Chủ kho vẫn tải lên kho mình bình thường dù Drop Box đã gần đầy trần riêng (350 B << 1000 B)
+        const ownerFile = await zk.splitAndEncryptBytes(new Uint8Array(250), { chunkSize: 1024 });
+        assert.equal((await fetch(`${sDrop.base}/api/secret/chunk?blobId=${ownerFile.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(owner.authKeyB64), body: ownerFile.parts[0]
+        })).status, 201);
+
+        // Giả lập u3 mở tiếp để chiếm đủ 3/3 slot (1 submitted + 2 unsubmitted = max_items 3) -> blob thứ 4 bị chặn 403 DROP_FULL
+        assert.equal((await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u3.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u3.parts[0]
+        })).status, 201);
+        const u4 = await zk.splitAndEncryptBytes(new Uint8Array(10), { chunkSize: 1024 });
+        const rDropFull = await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u4.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u4.parts[0]
+        });
+        assert.equal(rDropFull.status, 403);
+        assert.equal((await rDropFull.json()).error, 'DROP_FULL');
+
+        // Sau dropOrphanTtlSeconds (120s), các drop_blobs chưa submit (u2, u3) hết hạn sớm hơn nhiều so với 24h -> tự giải phóng slot & dung lượng để u4 tải lên!
+        dropClock += 121_000;
+        assert.equal((await fetch(`${sDrop.base}/api/drop/chunk?blobId=${u4.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(dropDerived.authKeyB64), body: u4.parts[0]
+        })).status, 201);
+
+        // Chạy sweepExpired() -> u2, u3 (chưa submit đã quá hạn 120s) bị xoá sạch khỏi S3, còn u1 (đã submit) và u4 (mới tải) vẫn được giữ
+        sDrop.vault.sweepExpired();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(sDrop.s3.objects.has(`${owner.id}/${u2.cipher.blobId}/0.part`), false);
+        assert.equal(sDrop.s3.objects.has(`${owner.id}/${u3.cipher.blobId}/0.part`), false);
+        assert.equal(sDrop.s3.objects.has(`${owner.id}/${u1.cipher.blobId}/0.part`), true);
+        assert.equal(sDrop.s3.objects.has(`${owner.id}/${u4.cipher.blobId}/0.part`), true);
+
+        // Chờ thêm 121s cho u4 quá hạn -> khi chủ kho lưu PUT /api/secret, syncAndPurgeVaultBlobs cũng tự dọn u4 thay vì bảo vệ vô thời hạn, vẫn giữ u1
+        dropClock += 121_000;
+        const ownerSaveDrive = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_own', type: 'file', parentId: 'root', name: 'own.bin',
+                mime: 'application/octet-stream', size: ownerFile.size, blobId: ownerFile.cipher.blobId,
+                fileKey: ownerFile.cipher.fileKey, noncePrefix: ownerFile.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+        assert.equal((await fetch(`${sDrop.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(owner.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-If-Version': '1'
+            }),
+            body: packFramedManifest(ownerSaveDrive.blobIds, ownerSaveDrive.container)
+        })).status, 200);
+        assert.equal(sDrop.s3.objects.has(`${owner.id}/${u4.cipher.blobId}/0.part`), false);
+        assert.equal(sDrop.s3.objects.has(`${owner.id}/${u1.cipher.blobId}/0.part`), true);
+    } finally {
+        await sDrop.close();
+    }
+});
+
+test('P0.3 chống giả mạo IP Reverse Proxy (X-Forwarded-For / trustProxyHeader) & giới hạn kích thước Map', async () => {
+    // 1) Lấy IP từ phải sang trái theo trustProxyHops=1 -> bỏ qua IP giả mạo ở đầu X-Forwarded-For
+    const sRightMost = await startServer({ trustProxy: true, trustProxyHops: 1, rateMaxPost: 1 });
+    try {
+        const r1 = await fetch(`${sRightMost.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '1.1.1.1, 203.0.113.50' }
+        });
+        assert.equal(r1.status, 401);
+
+        // Attacker đổi IP giả mạo ở bên trái nhưng hop thật bên phải vẫn là 203.0.113.50 -> bị chặn 429
+        const r2Spoofed = await fetch(`${sRightMost.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '2.2.2.2, 203.0.113.50' }
+        });
+        assert.equal(r2Spoofed.status, 429);
+
+        // IP thật khác ở bên phải -> không bị ảnh hưởng
+        const rOther = await fetch(`${sRightMost.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '1.1.1.1, 203.0.113.99' }
+        });
+        assert.equal(rOther.status, 401);
+    } finally {
+        await sRightMost.close();
+    }
+
+    // 2) Cấu hình 2 hop proxy tin cậy (CDN -> Nginx -> Node)
+    const sTwoHops = await startServer({ trustProxy: true, trustProxyHops: 2, rateMaxPost: 1 });
+    try {
+        const r1 = await fetch(`${sTwoHops.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '9.9.9.9, 198.51.100.7, 10.0.0.5' }
+        });
+        assert.equal(r1.status, 401);
+
+        const r2 = await fetch(`${sTwoHops.base}/api/secret`, {
+            method: 'POST',
+            headers: { 'X-Forwarded-For': '8.8.8.8, 198.51.100.7, 10.0.0.9' }
+        });
+        assert.equal(r2.status, 429);
+    } finally {
+        await sTwoHops.close();
+    }
+
+    // 3) Đọc header chuyên dụng do Proxy ghi đè cứng (vd CF-Connecting-IP), bỏ qua X-Forwarded-For giả mạo
+    const sHeader = await startServer({ trustProxy: true, trustProxyHeader: 'cf-connecting-ip', rateMaxPost: 1 });
+    try {
+        const r1 = await fetch(`${sHeader.base}/api/secret`, {
+            method: 'POST',
+            headers: {
+                'X-Forwarded-For': '1.1.1.1',
+                'CF-Connecting-IP': '203.0.113.77'
+            }
+        });
+        assert.equal(r1.status, 401);
+
+        const r2 = await fetch(`${sHeader.base}/api/secret`, {
+            method: 'POST',
+            headers: {
+                'X-Forwarded-For': '2.2.2.2',
+                'CF-Connecting-IP': '203.0.113.77'
+            }
+        });
+        assert.equal(r2.status, 429);
+    } finally {
+        await sHeader.close();
+    }
+
+    // 4) Giới hạn kích thước buckets Map (maxRateBuckets) chống OOM khi bị flood IP giả
+    const sBounded = await startServer({ trustProxy: true, maxRateBuckets: 100, rateMaxGet: 10 });
+    try {
+        for (let i = 0; i < 150; i++) {
+            await fetch(`${sBounded.base}/api/health`, {
+                headers: { 'X-Forwarded-For': `198.51.100.${i}` }
+            });
+        }
+        assert.ok(sBounded.vault.getStats().rateBuckets <= 100);
+    } finally {
+        await sBounded.close();
+    }
+});
+
+test('P0.4 chặn POST ghi đè kho (409 VAULT_EXISTS), bắt buộc X-ZKV-If-Version & tuần tự hoá PUT đồng thời', async () => {
+    let clock = 1_700_000_000_000;
+    const baseMemS3 = createMemoryS3();
+    const slowManifestS3 = {
+        ...baseMemS3,
+        async putObject(key, data) {
+            if (key.endsWith('.zkv')) {
+                await new Promise((r) => setTimeout(r, 40));
+            }
+            return baseMemS3.putObject(key, data);
+        }
+    };
+
+    const s = await startServer({ s3: slowManifestS3, now: () => clock });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+
+        const splitInit = await zk.splitAndEncryptBytes(Buffer.from('Tệp gốc'), { chunkSize: 1024 });
+
+        assert.equal(
+            (await fetch(`${s.base}/api/secret/chunk?blobId=${splitInit.cipher.blobId}&index=0`, {
+                method: 'PUT', headers: auth(derived.authKeyB64), body: splitInit.parts[0]
+            })).status,
+            201
+        );
+
+        const driveV1 = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_init', type: 'file', parentId: 'root', name: 'init.txt',
+                mime: 'text/plain', size: splitInit.size, blobId: splitInit.cipher.blobId,
+                fileKey: splitInit.cipher.fileKey, noncePrefix: splitInit.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+
+        assert.equal(
+            (await fetch(`${s.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(driveV1.authKeyB64, {
+                    'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                    'X-ZKV-TTL': '120'
+                }),
+                body: packFramedManifest(driveV1.blobIds, driveV1.container)
+            })).status,
+            201
+        );
+
+        // 1) POST /api/secret lần 2 trên cùng kho đang sống -> phải bị chặn 409 VAULT_EXISTS (không được ghi đè!)
+        const emptyDrive = await zk.encryptDriveManifest({ nodes: [] }, rootKey);
+        const dupPostRes = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(emptyDrive.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest([], emptyDrive.container)
+        });
+        assert.equal(dupPostRes.status, 409);
+        assert.equal((await dupPostRes.json()).error, 'VAULT_EXISTS');
+
+        // 2) PUT /api/secret thiếu X-ZKV-If-Version -> bị chặn 400 BAD_VERSION_HEADER
+        const missingIfVer = await fetch(`${s.base}/api/secret`, {
+            method: 'PUT',
+            headers: auth(driveV1.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest(driveV1.blobIds, driveV1.container)
+        });
+        assert.equal(missingIfVer.status, 400);
+        assert.equal((await missingIfVer.json()).error, 'BAD_VERSION_HEADER');
+
+        // 3) Hai PUT đồng thời cùng X-ZKV-If-Version: 1 (một giữ blobA, một giữ blobB) -> chính xác 1 thắng (200), 1 thua (409) và manifest trên S3 khớp 100% với chunk còn sống!
+        const splitA = await zk.splitAndEncryptBytes(Buffer.from('Tệp A'), { chunkSize: 1024 });
+        const splitB = await zk.splitAndEncryptBytes(Buffer.from('Tệp B'), { chunkSize: 1024 });
+        for (const sp of [splitA, splitB]) {
+            assert.equal(
+                (await fetch(`${s.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                    method: 'PUT', headers: auth(derived.authKeyB64), body: sp.parts[0]
+                })).status,
+                201
+            );
+        }
+
+        const driveA = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_a', type: 'file', parentId: 'root', name: 'a.txt',
+                mime: 'text/plain', size: splitA.size, blobId: splitA.cipher.blobId,
+                fileKey: splitA.cipher.fileKey, noncePrefix: splitA.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+        const driveB = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_b', type: 'file', parentId: 'root', name: 'b.txt',
+                mime: 'text/plain', size: splitB.size, blobId: splitB.cipher.blobId,
+                fileKey: splitB.cipher.fileKey, noncePrefix: splitB.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+
+        const [resA, resB] = await Promise.all([
+            fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(derived.authKeyB64, {
+                    'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                    'X-ZKV-If-Version': '1'
+                }),
+                body: packFramedManifest(driveA.blobIds, driveA.container)
+            }),
+            fetch(`${s.base}/api/secret`, {
+                method: 'PUT',
+                headers: auth(derived.authKeyB64, {
+                    'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                    'X-ZKV-If-Version': '1'
+                }),
+                body: packFramedManifest(driveB.blobIds, driveB.container)
+            })
+        ]);
+
+        const statuses = [resA.status, resB.status].sort();
+        assert.deepEqual(statuses, [200, 409]);
+        const loserJson = await (resA.status === 409 ? resA : resB).json();
+        assert.equal(loserJson.error, 'VERSION_CONFLICT');
+        assert.equal(loserJson.currentVersion, 2);
+
+        // Kiểm tra dữ liệu thực tế trên S3 khớp hoàn toàn, không bị lỗi "manifest trỏ vào blob vừa bị xoá"
+        const getWinner = await fetch(`${s.base}/api/secret`, { headers: auth(derived.authKeyB64) });
+        assert.equal(getWinner.status, 200);
+        assert.equal(getWinner.headers.get('x-zkv-version'), '2');
+        const winnerManifest = await zk.decryptDriveManifest(new Uint8Array(await getWinner.arrayBuffer()), rootKey);
+        assert.equal(winnerManifest.nodes.length, 1);
+        const survivingBlobId = winnerManifest.nodes[0].blobId;
+        const survivingChunk = await fetch(
+            `${s.base}/api/secret/chunk?blobId=${survivingBlobId}&index=0`,
+            { headers: auth(derived.authKeyB64) }
+        );
+        assert.equal(survivingChunk.status, 200);
+
+        // 4) Khi kho hết hạn, POST /api/secret lại với cùng key được phép dọn kho cũ và tạo mới 201
+        clock += 121_000;
+        const repostAfterExpire = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(emptyDrive.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest([], emptyDrive.container)
+        });
+        assert.equal(repostAfterExpire.status, 201);
+    } finally {
+        await s.close();
+    }
+});
+
+test('P0.5 hàng đợi xoá S3 bền vững (pending_s3_deletes), giới hạn concurrency, huỷ khi ghi đè & dọn lúc khởi động', async () => {
+    // 1) Lỗi deleteObject tạm thời -> giữ key trong pending_s3_deletes với exponential backoff và xoá sạch khi S3 phục hồi
+    let clock = 1_700_000_000_000;
+    let failDeletes = true;
+    const mem1 = createMemoryS3();
+    const flakyS3 = {
+        ...mem1,
+        async deleteObject(key) {
+            if (failDeletes) throw new Error('Simulated S3 503');
+            return mem1.deleteObject(key);
+        }
+    };
+
+    const s1 = await startServer({
+        s3: flakyS3,
+        now: () => clock,
+        s3DeleteRetryBaseMs: 1000
+    });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const sp = await zk.splitAndEncryptBytes(Buffer.from('dữ liệu cần xoá bền vững'), { chunkSize: 1024 });
+        assert.equal(
+            (await fetch(`${s1.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+                method: 'PUT', headers: auth(derived.authKeyB64), body: sp.parts[0]
+            })).status,
+            201
+        );
+        const drive = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_1', type: 'file', parentId: 'root', name: 'del.txt',
+                mime: 'text/plain', size: sp.size, blobId: sp.cipher.blobId,
+                fileKey: sp.cipher.fileKey, noncePrefix: sp.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s1.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(derived.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+                body: packFramedManifest(drive.blobIds, drive.container)
+            })).status,
+            201
+        );
+
+        // Xoá kho khi S3 đang lỗi -> SQLite đã xoá, còn S3 key nằm bền vững trong pending_s3_deletes
+        assert.equal((await fetch(`${s1.base}/api/secret`, { method: 'DELETE', headers: auth(derived.authKeyB64) })).status, 200);
+        assert.equal(s1.vault.getStats().pendingS3Deletes, 2); // <id>.zkv + <id>/<blobId>/0.part
+        assert.equal(mem1.objects.has(`${derived.id}.zkv`), true);
+
+        // S3 phục hồi nhưng chưa tới hạn retry backoff (1000ms) -> chưa xoá; tua đồng hồ -> flush xoá sạch!
+        failDeletes = false;
+        assert.equal(await s1.vault.flushPendingS3Deletes(), 0);
+        clock += 1500;
+        const flushed = await s1.vault.flushPendingS3Deletes();
+        assert.equal(flushed, 2);
+        assert.equal(s1.vault.getStats().pendingS3Deletes, 0);
+        assert.equal(mem1.objects.has(`${derived.id}.zkv`), false);
+        assert.equal(mem1.objects.has(`${derived.id}/${sp.cipher.blobId}/0.part`), false);
+    } finally {
+        await s1.close();
+    }
+
+    // 2) Giới hạn concurrency khi xoá nhiều khối (s3DeleteConcurrency: 3)
+    const mem2 = createMemoryS3();
+    let activeDeletes = 0;
+    let peakDeletes = 0;
+    const meteredS3 = {
+        ...mem2,
+        async deleteObject(key) {
+            activeDeletes++;
+            if (activeDeletes > peakDeletes) peakDeletes = activeDeletes;
+            await new Promise((r) => setTimeout(r, 20));
+            activeDeletes--;
+            return mem2.deleteObject(key);
+        }
+    };
+    const s2 = await startServer({ s3: meteredS3, s3DeleteConcurrency: 3 });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const sp = await zk.splitAndEncryptBytes(new Uint8Array(15 * 100), { chunkSize: 100 }); // 15 khối
+        for (let i = 0; i < sp.parts.length; i++) {
+            assert.equal(
+                (await fetch(`${s2.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=${i}`, {
+                    method: 'PUT', headers: auth(derived.authKeyB64), body: sp.parts[i]
+                })).status,
+                201
+            );
+        }
+        const drive = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_15', type: 'file', parentId: 'root', name: 'multi.bin',
+                mime: 'application/octet-stream', size: sp.size, blobId: sp.cipher.blobId,
+                fileKey: sp.cipher.fileKey, noncePrefix: sp.cipher.noncePrefix,
+                chunkSize: 100, totalChunks: 15
+            }]
+        }, rootKey);
+        assert.equal(
+            (await fetch(`${s2.base}/api/secret`, {
+                method: 'POST',
+                headers: auth(derived.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+                body: packFramedManifest(drive.blobIds, drive.container)
+            })).status,
+            201
+        );
+        assert.equal((await fetch(`${s2.base}/api/secret`, { method: 'DELETE', headers: auth(derived.authKeyB64) })).status, 200);
+        assert.ok(peakDeletes >= 1 && peakDeletes <= 3);
+        assert.equal(mem2.objects.size, 0);
+        assert.equal(s2.vault.getStats().pendingS3Deletes, 0);
+    } finally {
+        await s2.close();
+    }
+
+    // 3) Ghi đè lại cùng objectKey đang chờ xoá -> huỷ lệnh xoá cũ để không xoá nhầm dữ liệu mới
+    let failReupDeletes = true;
+    const mem3 = createMemoryS3();
+    const reupS3 = {
+        ...mem3,
+        async deleteObject(key) {
+            if (failReupDeletes) throw new Error('Temp fail');
+            return mem3.deleteObject(key);
+        }
+    };
+    const s3Server = await startServer({ s3: reupS3, s3DeleteRetryBaseMs: 10 });
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const sp = await zk.splitAndEncryptBytes(Buffer.from('reupload-test'), { chunkSize: 1024 });
+        const chunkKey = `${derived.id}/${sp.cipher.blobId}/0.part`;
+
+        // Tải khối -> tạo kho -> xoá kho khi S3 đang lỗi deleteObject -> chunkKey nằm trong hàng đợi xoá
+        assert.equal((await fetch(`${s3Server.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(derived.authKeyB64), body: sp.parts[0]
+        })).status, 201);
+        const drive = await zk.encryptDriveManifest({
+            nodes: [{
+                id: 'n_r', type: 'file', parentId: 'root', name: 'r.txt',
+                mime: 'text/plain', size: sp.size, blobId: sp.cipher.blobId,
+                fileKey: sp.cipher.fileKey, noncePrefix: sp.cipher.noncePrefix,
+                chunkSize: 1024, totalChunks: 1
+            }]
+        }, rootKey);
+        assert.equal((await fetch(`${s3Server.base}/api/secret`, {
+            method: 'POST', headers: auth(derived.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest(drive.blobIds, drive.container)
+        })).status, 201);
+        assert.equal((await fetch(`${s3Server.base}/api/secret`, { method: 'DELETE', headers: auth(derived.authKeyB64) })).status, 200);
+        assert.equal(s3Server.vault.getStats().pendingS3Deletes, 2);
+
+        // Ghi đè lại đúng chunkKey đó rồi S3 phục hồi và flush -> chunkKey mới vẫn phải còn nguyên trên S3!
+        assert.equal((await fetch(`${s3Server.base}/api/secret/chunk?blobId=${sp.cipher.blobId}&index=0`, {
+            method: 'PUT', headers: auth(derived.authKeyB64), body: sp.parts[0]
+        })).status, 201);
+        failReupDeletes = false;
+        await new Promise((r) => setTimeout(r, 25));
+        await s3Server.vault.flushPendingS3Deletes();
+        assert.equal(mem3.objects.has(chunkKey), true);
+        assert.equal(mem3.objects.has(`${derived.id}.zkv`), false);
+        assert.equal(s3Server.vault.getStats().pendingS3Deletes, 0);
+    } finally {
+        await s3Server.close();
+    }
+
+    // 4) Khởi động lại server trên cùng dataDir có kho hết hạn & hàng đợi xoá -> tự dọn sạch ngay khi boot
+    const sharedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zkv-boot-sweep-'));
+    const memBoot = createMemoryS3();
+    let failBootDel = true;
+    const bootS3 = {
+        ...memBoot,
+        async deleteObject(key) {
+            if (failBootDel) throw new Error('Offline before restart');
+            return memBoot.deleteObject(key);
+        }
+    };
+    let bootClock = 1_700_000_000_000;
+    try {
+        const v1 = createServer({ dataDir: sharedDir, s3: bootS3, now: () => bootClock });
+        await new Promise((r) => v1.server.listen(0, '127.0.0.1', r));
+        const base1 = 'http://127.0.0.1:' + v1.server.address().port;
+
+        const rootKey = zk.randomKey();
+        const sealed = await zk.encryptDriveManifest({ nodes: [] }, rootKey);
+        assert.equal((await fetch(`${base1}/api/secret`, {
+            method: 'POST',
+            headers: auth(sealed.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-TTL': '60'
+            }),
+            body: packFramedManifest([], sealed.container)
+        })).status, 201);
+        await new Promise((r) => v1.server.close(r));
+
+        // Bật lại server ở thời điểm đã quá hạn 60s -> startup sweep tự dọn và flush xoá trên S3
+        failBootDel = false;
+        bootClock += 120_000;
+        const v2 = createServer({ dataDir: sharedDir, s3: bootS3, now: () => bootClock });
+        await new Promise((r) => v2.server.listen(0, '127.0.0.1', r));
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(memBoot.objects.has(`${sealed.id}.zkv`), false);
+        assert.equal(v2.getStats().pendingS3Deletes, 0);
+        await new Promise((r) => v2.server.close(r));
+    } finally {
+        fs.rmSync(sharedDir, { recursive: true, force: true });
+    }
+});

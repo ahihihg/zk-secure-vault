@@ -626,7 +626,7 @@
 
                 const info = await res.json().catch(() => ({}));
                 const err = new Error(info.message || ('Tải khối thất bại (HTTP ' + res.status + ').'));
-                if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+                if ((res.status >= 400 && res.status < 500 && res.status !== 429) || res.status === 507) {
                     err.noRetry = true;
                     throw err;
                 }
