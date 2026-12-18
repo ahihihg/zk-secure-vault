@@ -3063,32 +3063,46 @@ test('P1.3 chặn credential S3 mặc định ở production & bật HSTS có ki
 
 test('P1.4 GET /api/ready kiểm tra thật SQLite + S3 (headBucket) và trả 503 khi mất kết nối', async () => {
     let bucketHealthy = true;
+    let headBucketCalls = 0;
+    let clock = 1_700_000_000_000;
     const mem = createMemoryS3();
     const probingS3 = {
         ...mem,
         async headBucket() {
+            headBucketCalls++;
             if (!bucketHealthy) throw new Error('S3 upstream down');
             return true;
         }
     };
 
-    const s = await startServer({ s3: probingS3, logWriter: () => {} });
+    const s = await startServer({ s3: probingS3, logWriter: () => {}, now: () => clock, readyCacheMs: 2000 });
     try {
+        assert.ok(s.vault.db.prepare('PRAGMA busy_timeout').get().timeout >= 5000);
+
         const okRes = await fetch(`${s.base}/api/ready`);
         assert.equal(okRes.status, 200);
         const okBody = await okRes.json();
         assert.equal(okBody.ok, true);
         assert.deepEqual(okBody.checks, { db: true, s3: true });
         assert.equal(okBody.pendingS3Deletes, 0);
+        assert.equal(headBucketCalls, 1);
+
+        // Gọi lại liên tiếp trong cửa sổ readyCacheMs -> dùng cache, không spam S3
+        const okResCached = await fetch(`${s.base}/api/ready`);
+        assert.equal(okResCached.status, 200);
+        await okResCached.arrayBuffer();
+        assert.equal(headBucketCalls, 1);
 
         // Sai HTTP method -> 405
         const methodRes = await fetch(`${s.base}/api/ready`, { method: 'POST' });
         assert.equal(methodRes.status, 405);
 
-        // S3 lỗi -> 503 nhưng không rò rỉ nội dung lỗi nội bộ S3 ra JSON
+        // Hết cửa sổ cache & S3 lỗi -> gọi lại headBucket() và trả 503 nhưng không rò rỉ lỗi nội bộ S3 ra JSON
+        clock += 2500;
         bucketHealthy = false;
         const failRes = await fetch(`${s.base}/api/ready`);
         assert.equal(failRes.status, 503);
+        assert.equal(headBucketCalls, 2);
         const failBody = await failRes.json();
         assert.equal(failBody.ok, false);
         assert.deepEqual(failBody.checks, { db: true, s3: false });

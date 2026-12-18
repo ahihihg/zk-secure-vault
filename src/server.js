@@ -87,6 +87,7 @@ const DEFAULTS = {
     hstsMaxAgeSeconds: Math.max(0, Math.floor(envNonNegNumber('HSTS_MAX_AGE_SECONDS', 31536000))),
     exposeErrorDetails: String(process.env.NODE_ENV || '').trim().toLowerCase() === 'development',
     accessLog: process.env.ACCESS_LOG === '1' || (process.env.ACCESS_LOG !== '0' && String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production'),
+    readyCacheMs: Math.floor(envNonNegNumber('READY_CACHE_MS', 3000)),
     logWriter: null
 };
 
@@ -181,6 +182,8 @@ function createServer(options = {}) {
     const db = new DatabaseSync(path.join(dataDir, 'vault.db'));
     db.exec(`
         PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS secrets (
             id          TEXT PRIMARY KEY,
             created_at  INTEGER NOT NULL,
@@ -2972,7 +2975,50 @@ function createServer(options = {}) {
 
     /* ---------------- readiness & router ---------------- */
 
+    let lastS3ReadyAt = 0;
+    let lastS3ReadyOk = false;
+    let s3ReadyInFlight = null;
+
+    async function probeS3Readiness() {
+        const current = now();
+        if (cfg.readyCacheMs > 0 && lastS3ReadyAt > 0 && (current - lastS3ReadyAt) < cfg.readyCacheMs) {
+            return lastS3ReadyOk;
+        }
+        if (s3ReadyInFlight) {
+            return await s3ReadyInFlight;
+        }
+
+        s3ReadyInFlight = (async () => {
+            let ok = false;
+            try {
+                if (typeof s3.headBucket === 'function') {
+                    await s3.headBucket();
+                } else if (typeof s3.ensureBucket === 'function') {
+                    await s3.ensureBucket();
+                } else {
+                    await s3.getObject('__ready_probe__');
+                }
+                ok = true;
+            } catch (err) {
+                logEvent('error', { event: 'ready_s3_error', error: err && err.message ? err.message : String(err) });
+            }
+            lastS3ReadyOk = ok;
+            lastS3ReadyAt = now();
+            return ok;
+        })();
+
+        try {
+            return await s3ReadyInFlight;
+        } finally {
+            s3ReadyInFlight = null;
+        }
+    }
+
     async function handleReady(req, res) {
+        if (limited(clientIp(req), 'get')) {
+            return fail(res, 429, 'RATE_LIMITED', 'Quá nhiều yêu cầu. Thử lại sau giây lát.');
+        }
+
         if (closing) {
             return json(res, 503, {
                 ok: false,
@@ -2993,20 +3039,7 @@ function createServer(options = {}) {
             logEvent('error', { event: 'ready_db_error', error: err && err.message ? err.message : String(err) });
         }
 
-        let s3Ok = false;
-        try {
-            if (typeof s3.headBucket === 'function') {
-                await s3.headBucket();
-            } else if (typeof s3.ensureBucket === 'function') {
-                await s3.ensureBucket();
-            } else {
-                await s3.getObject('__ready_probe__');
-            }
-            s3Ok = true;
-        } catch (err) {
-            logEvent('error', { event: 'ready_s3_error', error: err && err.message ? err.message : String(err) });
-        }
-
+        const s3Ok = await probeS3Readiness();
         const ready = dbOk && s3Ok;
         return json(res, ready ? 200 : 503, {
             ok: ready,

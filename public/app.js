@@ -6715,7 +6715,7 @@
     /* ------------------------------------------------------------------ */
 
     if (!window.ZKCrypto || !window.ZKKeycode) {
-        setMsg('err', 'Không tải được thư viện mã hoá. Hãy mở qua http://localhost.');
+        setMsg('err', 'Không tải được thư viện mã hoá. Hãy tải lại trang hoặc kiểm tra kết nối HTTPS tới máy chủ.');
     } else {
         const initialShareKey = parseShareKeyFromHash();
         const initialDropToken = parseDropTokenFromHash();
