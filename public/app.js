@@ -5208,16 +5208,6 @@
             b.el.classList.toggle('is-active', active);
             b.el.setAttribute('aria-pressed', active ? 'true' : 'false');
         }
-        const hintEl = $('shareFolderPermHint');
-        if (hintEl) {
-            if (nextPerm === 'drop') {
-                hintEl.textContent = 'Người gửi chỉ tải tệp lên (mã hoá một chiều), không xem được tệp trong thư mục.';
-            } else if (nextPerm === 'rw') {
-                hintEl.textContent = 'Người nhận xem/tải tệp hiện có và gửi thêm tệp mới vào thư mục (bạn duyệt trước khi nhập kho).';
-            } else {
-                hintEl.textContent = 'Người nhận chỉ xem và tải tệp trong thư mục này, tự động đồng bộ.';
-            }
-        }
         if ($('shareFolderDropNoteRow')) {
             $('shareFolderDropNoteRow').hidden = nextPerm === 'ro';
         }

@@ -3797,13 +3797,6 @@ body.modal-open {
     font-weight: 600;
 }
 
-.share-perm-hint {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--muted);
-}
-
 .share-drop-note-row {
     display: flex;
     flex-direction: column;
