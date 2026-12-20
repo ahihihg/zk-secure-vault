@@ -1179,6 +1179,50 @@ function createMemoryS3() {
             URL.createObjectURL = window.__origCreateObjUrl;
         })()`);
 
+        // === Tải lên song song đa tệp (worker pool + khử trùng tên tất định) ===
+        await tab2.cdp.eval(`(function(){
+            const dt = new DataTransfer();
+            const entries = [
+                ['song-song.txt', 'NOI-DUNG-DUP-0'],
+                ['batch-1.txt', 'NOI-DUNG-B1'],
+                ['batch-2.txt', 'NOI-DUNG-B2'],
+                ['song-song.txt', 'NOI-DUNG-DUP-1'],
+                ['batch-3.txt', 'NOI-DUNG-B3'],
+                ['batch-4.txt', 'NOI-DUNG-B4']
+            ];
+            for (const [name, text] of entries) {
+                dt.items.add(new File([text], name, { type: 'text/plain' }));
+            }
+            const inp = document.getElementById('driveUploadIn');
+            inp.files = dt.files;
+            inp.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab2.cdp.waitFor(`/Đã tải lên 6 tệp/.test(document.getElementById('statusMsg').textContent)`, 15000),
+            'tải lên song song 6 tệp trong 1 đợt thành công qua worker pool');
+        check(await tab2.cdp.eval(`(function(){
+            const text = document.getElementById('driveList').textContent;
+            return ['song-song.txt', 'song-song (1).txt', 'batch-1.txt', 'batch-2.txt', 'batch-3.txt', 'batch-4.txt']
+                .every((n) => text.includes(n));
+        })()`),
+            'khử trùng tên tất định (song-song.txt & song-song (1).txt) khi tải song song');
+        // Mở song-song.txt và song-song (1).txt kiểm tra nội dung giải mã không bị lẫn giữa các worker
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const r0 = rows.find((r) => r.querySelector('.drive-name-btn')?.textContent.trim() === 'song-song.txt');
+            r0.querySelector('.drive-name-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden && document.getElementById('noteNameInput').value === 'song-song.txt' && document.getElementById('noteContentInput').value === 'NOI-DUNG-DUP-0'`, 10000),
+            'giải mã song-song.txt khớp đúng nội dung gốc');
+        await tab2.cdp.eval(`document.getElementById('noteCancelBtn').click()`);
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const r1 = rows.find((r) => r.querySelector('.drive-name-btn')?.textContent.trim() === 'song-song (1).txt');
+            r1.querySelector('.drive-name-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('noteEditorPanel').hidden && document.getElementById('noteNameInput').value === 'song-song (1).txt' && document.getElementById('noteContentInput').value === 'NOI-DUNG-DUP-1'`, 10000),
+            'giải mã song-song (1).txt khớp đúng nội dung gốc, không bị tráo giữa worker');
+        await tab2.cdp.eval(`document.getElementById('noteCancelBtn').click()`);
+
         // === Sổ kho mã hoá cục bộ (Local Keyring: PIN + WebAuthn PRF) ===
         // 1) Trên 127.0.0.1: tự động vô hiệu hoá WebAuthn PRF, chọn sẵn Mã PIN và nhắc mở qua localhost
         await tab2.cdp.eval(`document.getElementById('saveToKeyringBtn').click()`);

@@ -94,9 +94,9 @@
         '150': '150%',
         '200': '200%'
     };
-    const UPLOAD_CONCURRENCY = 3;
+    const UPLOAD_CONCURRENCY = 6;
     const DOWNLOAD_CONCURRENCY = 4;
-    const MAX_CHUNK_RETRIES = 3;
+    const MAX_CHUNK_RETRIES = 4;
     const FRAMED_MANIFEST_CONTENT_TYPE = 'application/vnd.zkv.framed+octet-stream';
 
     function packFramedManifest(blobIds, containerBytes) {
@@ -681,16 +681,154 @@
                     err.noRetry = true;
                     throw err;
                 }
+                if (res.status === 429) {
+                    const retryAfterRaw = res.headers && typeof res.headers.get === 'function'
+                        ? res.headers.get('Retry-After')
+                        : '';
+                    const retryAfterSec = Number(retryAfterRaw);
+                    err.retryDelayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+                        ? Math.min(5000, Math.round(retryAfterSec * 1000))
+                        : 500 * attempt;
+                }
                 lastErr = err;
             } catch (err) {
                 if (err.noRetry) throw err;
                 lastErr = err;
             }
             if (attempt < MAX_CHUNK_RETRIES) {
-                await sleep(250 * attempt);
+                const waitMs = (lastErr && lastErr.retryDelayMs) ? lastErr.retryDelayMs : (250 * attempt);
+                await sleep(waitMs);
             }
         }
         throw lastErr || new Error('Không thể tải khối dữ liệu lên server.');
+    }
+
+    function formatTransferSpeed(bytes, elapsedMs) {
+        if (!Number.isFinite(bytes) || !Number.isFinite(elapsedMs) || bytes <= 0 || elapsedMs < 150) {
+            return '';
+        }
+        const bytesPerSec = bytes / (elapsedMs / 1000);
+        if (bytesPerSec >= 1024 * 1024) {
+            return (bytesPerSec / (1024 * 1024)).toFixed(1) + ' MB/s';
+        }
+        if (bytesPerSec >= 1024) {
+            return Math.round(bytesPerSec / 1024) + ' KB/s';
+        }
+        return Math.round(bytesPerSec) + ' B/s';
+    }
+
+    async function uploadFilesBatchInChunks(fileEntries, authKeyB64, onProgress, chunkUrlBuilder) {
+        const list = Array.isArray(fileEntries) ? fileEntries : [];
+        if (list.length === 0) return [];
+
+        const chunkSize = ZKCrypto.DEFAULT_CHUNK_BYTES;
+        const jobs = list.map((entry) => {
+            const source = entry && entry.file !== undefined ? entry.file : entry;
+            const isRawBytes = source instanceof Uint8Array;
+            const totalSize = isRawBytes ? source.byteLength : source.size;
+            const totalChunks = ZKCrypto.countChunksForSize(totalSize, chunkSize);
+            return {
+                source,
+                isRawBytes,
+                safeName: (entry && entry.safeName) || (source && source.name) || 'tệp',
+                totalSize,
+                totalChunks,
+                cipherPromise: null,
+                cipher: null,
+                completedChunks: 0
+            };
+        });
+
+        let totalChunksAll = 0;
+        for (const j of jobs) totalChunksAll += j.totalChunks;
+
+        let nextFileIdx = 0;
+        let nextChunkIdx = 0;
+        let uploadedBytes = 0;
+        let completedFiles = 0;
+        let abortError = null;
+        const totalFiles = jobs.length;
+
+        function claimNextTask() {
+            while (nextFileIdx < jobs.length) {
+                const jobIdx = nextFileIdx;
+                const job = jobs[jobIdx];
+                if (nextChunkIdx < job.totalChunks) {
+                    const chunkIdx = nextChunkIdx++;
+                    if (nextChunkIdx >= job.totalChunks) {
+                        nextFileIdx++;
+                        nextChunkIdx = 0;
+                    }
+                    return { job, chunkIdx };
+                }
+                nextFileIdx++;
+                nextChunkIdx = 0;
+            }
+            return null;
+        }
+
+        async function worker() {
+            while (!abortError) {
+                const task = claimNextTask();
+                if (!task) return;
+                const { job, chunkIdx } = task;
+
+                try {
+                    if (!job.cipherPromise) {
+                        job.cipherPromise = ZKCrypto.createFileCipher({ chunkSize }).then((c) => {
+                            job.cipher = c;
+                            return c;
+                        });
+                    }
+                    const cipher = await job.cipherPromise;
+                    if (abortError) return;
+
+                    const start = chunkIdx * chunkSize;
+                    const end = Math.min(start + chunkSize, job.totalSize);
+                    const plainSlice = job.isRawBytes
+                        ? job.source.subarray(start, end)
+                        : new Uint8Array(await job.source.slice(start, end).arrayBuffer());
+                    const isLast = chunkIdx === job.totalChunks - 1;
+
+                    const encryptedPart = await ZKCrypto.encryptChunk(plainSlice, cipher, chunkIdx, isLast);
+                    const url = chunkUrlBuilder
+                        ? chunkUrlBuilder(cipher.blobId, chunkIdx)
+                        : '/api/secret/chunk?blobId=' + encodeURIComponent(cipher.blobId) + '&index=' + chunkIdx;
+
+                    await putSingleChunkWithRetry(url, authKeyB64, encryptedPart);
+
+                    uploadedBytes += plainSlice.byteLength;
+                    job.completedChunks++;
+                    if (job.completedChunks === job.totalChunks) {
+                        completedFiles++;
+                    }
+                    if (onProgress) {
+                        onProgress({
+                            uploadedBytes,
+                            completedFiles,
+                            totalFiles,
+                            lastFileName: job.safeName
+                        });
+                    }
+                } catch (err) {
+                    abortError = abortError || err;
+                    return;
+                }
+            }
+        }
+
+        const workerCount = Math.min(UPLOAD_CONCURRENCY, totalChunksAll);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        if (abortError) throw abortError;
+
+        return jobs.map((job) => ({
+            blobId: job.cipher.blobId,
+            fileKey: job.cipher.fileKey,
+            noncePrefix: job.cipher.noncePrefix,
+            chunkSize,
+            totalChunks: job.totalChunks
+        }));
     }
 
     async function uploadBlobBytesInChunks(sourceFileOrBytes, authKeyB64, onChunkDone, chunkUrlBuilder) {
@@ -1217,25 +1355,34 @@
             const rootKey = ZKCrypto.randomKey();
             const derived = await ZKCrypto.deriveKeys(rootKey);
             const initNodes = [];
-            let uploadedBytes = 0;
             const now = Date.now();
-
+            const planned = [];
+            const nameCheckNodes = [];
             for (let i = 0; i < files.length; i++) {
                 const f = files[i];
-                const safeName = deduplicateSiblingName(initNodes, ROOT_ID, 'file', f.name);
-                const meta = await uploadBlobBytesInChunks(f, derived.authKeyB64, (chunkBytes) => {
-                    uploadedBytes += chunkBytes;
-                    const pct = totalInitBytes > 0 ? Math.round((uploadedBytes / totalInitBytes) * 100) : 100;
-                    setProgress(pct);
-                    setMsg(
-                        'info',
-                        'Đang mã hoá & tải tệp ' +
-                        (i + 1) + '/' + files.length + ' (' + pct + '% · ' +
-                        formatBytes(uploadedBytes) + ' / ' + formatBytes(totalInitBytes) + ')…',
-                        { spinner: true }
-                    );
-                });
+                const safeName = deduplicateSiblingName(nameCheckNodes, ROOT_ID, 'file', f.name);
+                nameCheckNodes.push({ type: 'file', parentId: ROOT_ID, name: safeName });
+                planned.push({ file: f, safeName });
+            }
 
+            const startedAt = performance.now();
+            const metas = await uploadFilesBatchInChunks(planned, derived.authKeyB64, (prog) => {
+                const pct = totalInitBytes > 0 ? Math.round((prog.uploadedBytes / totalInitBytes) * 100) : 100;
+                const speed = formatTransferSpeed(prog.uploadedBytes, performance.now() - startedAt);
+                setProgress(pct);
+                setMsg(
+                    'info',
+                    'Đang mã hoá & tải tệp (' +
+                    prog.completedFiles + '/' + prog.totalFiles + ' tệp · ' + pct + '% · ' +
+                    formatBytes(prog.uploadedBytes) + ' / ' + formatBytes(totalInitBytes) +
+                    (speed ? ' · ' + speed : '') + ')…',
+                    { spinner: true }
+                );
+            });
+
+            for (let i = 0; i < planned.length; i++) {
+                const { file: f, safeName } = planned[i];
+                const meta = metas[i];
                 initNodes.push({
                     id: ZKCrypto.randomNodeId('n'),
                     type: 'file',
@@ -4480,7 +4627,8 @@
 
         try {
             const workingNodes = driveNodes.map((n) => ({ ...n }));
-            let uploadedBytes = 0;
+            const nameCheckNodes = workingNodes.slice();
+            const planned = [];
             const now = Date.now();
 
             for (let i = 0; i < files.length; i++) {
@@ -4496,20 +4644,29 @@
                     }
                 }
 
-                const safeName = deduplicateSiblingName(workingNodes, targetParent, 'file', rawName);
-                const meta = await uploadBlobBytesInChunks(f, activeAuthKeyB64, (chunkBytes) => {
-                    uploadedBytes += chunkBytes;
-                    const pct = batchBytes > 0 ? Math.round((uploadedBytes / batchBytes) * 100) : 100;
-                    setProgress(pct);
-                    setMsg(
-                        'info',
-                        'Đang mã hoá & tải lên "' + safeName + '" (' +
-                        (i + 1) + '/' + files.length + ' · ' + pct + '% · ' +
-                        formatBytes(uploadedBytes) + ' / ' + formatBytes(batchBytes) + ')…',
-                        { spinner: true }
-                    );
-                });
+                const safeName = deduplicateSiblingName(nameCheckNodes, targetParent, 'file', rawName);
+                nameCheckNodes.push({ type: 'file', parentId: targetParent, name: safeName });
+                planned.push({ file: f, targetParent, safeName });
+            }
 
+            const startedAt = performance.now();
+            const metas = await uploadFilesBatchInChunks(planned, activeAuthKeyB64, (prog) => {
+                const pct = batchBytes > 0 ? Math.round((prog.uploadedBytes / batchBytes) * 100) : 100;
+                const speed = formatTransferSpeed(prog.uploadedBytes, performance.now() - startedAt);
+                setProgress(pct);
+                setMsg(
+                    'info',
+                    'Đang mã hoá & tải lên (' +
+                    prog.completedFiles + '/' + prog.totalFiles + ' tệp · ' + pct + '% · ' +
+                    formatBytes(prog.uploadedBytes) + ' / ' + formatBytes(batchBytes) +
+                    (speed ? ' · ' + speed : '') + ')…',
+                    { spinner: true }
+                );
+            });
+
+            for (let i = 0; i < planned.length; i++) {
+                const { file: f, targetParent, safeName } = planned[i];
+                const meta = metas[i];
                 workingNodes.push({
                     id: ZKCrypto.randomNodeId('n'),
                     type: 'file',
