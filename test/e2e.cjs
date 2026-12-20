@@ -1361,6 +1361,40 @@ function createMemoryS3() {
         check(await tab7.cdp.waitFor(`window.localStorage.length === 0 && document.getElementById('savedVaultsSection').hidden`),
             'xoá tất cả sổ kho WebAuthn PRF trả localStorage về 0 byte');
 
+        // === Kiểm thử giao diện điện thoại (390×844) ===
+        await tab7.cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+        await sleep(300);
+        check(await tab7.cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth`),
+            'giao diện di động 390px màn hình chào không tràn ngang');
+
+        await tab7.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
+            'mở kho thành công trên giao diện di động 390px');
+        await sleep(300);
+        check(await tab7.cdp.eval(`document.documentElement.scrollWidth <= window.innerWidth`),
+            'giao diện di động 390px trong kho không tràn ngang');
+        check(await tab7.cdp.eval(`getComputedStyle(document.getElementById('mobileMenuBtn')).display !== 'none' && getComputedStyle(document.getElementById('mobileBottomNav')).display !== 'none'`),
+            'hiển thị nút menu drawer và thanh điều hướng đáy trên điện thoại');
+
+        await tab7.cdp.eval(`document.getElementById('mobileMenuBtn').click()`);
+        await sleep(260);
+        check(await tab7.cdp.eval(`document.getElementById('driveWorkspace').classList.contains('is-drawer-open')`),
+            'mở thanh điều hướng trượt (off-canvas drawer) trên điện thoại');
+        await tab7.cdp.eval(`document.getElementById('sidebarBackdrop').click()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('driveWorkspace').classList.contains('is-drawer-open')`),
+            'chạm nền mờ đóng thanh điều hướng trượt trên điện thoại');
+
+        await tab7.cdp.eval(`document.getElementById('mobileNavTrashBtn').click()`);
+        check(await tab7.cdp.waitFor(`document.getElementById('mobileNavTrashBtn').classList.contains('is-active') && !document.getElementById('trashNoticeBar').hidden`),
+            'bấm Thùng rác trên thanh đáy chuyển sang giao diện Thùng rác');
+        await tab7.cdp.eval(`document.getElementById('mobileNavDriveBtn').click()`);
+        check(await tab7.cdp.waitFor(`document.getElementById('mobileNavDriveBtn').classList.contains('is-active') && document.getElementById('trashNoticeBar').hidden`),
+            'bấm Kho trên thanh đáy quay về không gian kho chính');
+
         // Mở lại kho trên tab2 để xoá kho trên server như kịch bản gốc
         await tab2.cdp.eval(`(function(){
             const el = document.getElementById('keyIn');

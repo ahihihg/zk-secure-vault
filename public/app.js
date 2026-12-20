@@ -1215,6 +1215,7 @@
         closeFilePreview();
         closeNewVaultKeyModal();
         closeSaveKeyringModal();
+        closeMobileDrawer();
         clearSessionStorage();
         resetConfirmButton($('delVaultBtn'));
         resetConfirmButton($('trashEmptyBtn'));
@@ -1234,6 +1235,7 @@
         if ($('trashNoticeBar')) $('trashNoticeBar').hidden = true;
         if ($('driveShareDashCount')) $('driveShareDashCount').hidden = true;
         if ($('driveTrashCount')) $('driveTrashCount').hidden = true;
+        if ($('mobileTrashBadge')) $('mobileTrashBadge').hidden = true;
         if ($('trashToolbar')) $('trashToolbar').hidden = true;
         activeKeyString = '';
         activeRootKey = null;
@@ -2302,12 +2304,76 @@
         });
     }
 
+    function setMobileDrawerOpen(open) {
+        const ws = $('driveWorkspace');
+        const btn = $('mobileMenuBtn');
+        const isOpen = Boolean(open && ws && !ws.hidden);
+        if (ws) ws.classList.toggle('is-drawer-open', isOpen);
+        if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        document.body.classList.toggle('drawer-open', isOpen);
+    }
+
+    function openMobileDrawer() {
+        setMobileDrawerOpen(true);
+    }
+
+    function closeMobileDrawer() {
+        setMobileDrawerOpen(false);
+    }
+
+    function toggleMobileDrawer() {
+        const ws = $('driveWorkspace');
+        const currentlyOpen = Boolean(ws && ws.classList.contains('is-drawer-open'));
+        setMobileDrawerOpen(!currentlyOpen);
+    }
+
+    if ($('mobileMenuBtn')) $('mobileMenuBtn').addEventListener('click', toggleMobileDrawer);
+    if ($('sidebarCloseBtn')) $('sidebarCloseBtn').addEventListener('click', closeMobileDrawer);
+    if ($('sidebarBackdrop')) $('sidebarBackdrop').addEventListener('click', closeMobileDrawer);
+    if ($('driveFolderTree')) {
+        $('driveFolderTree').addEventListener('click', (e) => {
+            if (e.target && e.target.closest('.tree-item')) {
+                closeMobileDrawer();
+            }
+        });
+    }
+    if ($('mobileNavDriveBtn')) {
+        $('mobileNavDriveBtn').addEventListener('click', () => {
+            if (!activeRootKey || busy) return;
+            closeMobileDrawer();
+            if (driveViewTab !== 'drive') {
+                driveViewTab = 'drive';
+                selectedNodeIds.clear();
+                renderDriveWorkspace();
+            } else if (driveFolderId !== ROOT_ID) {
+                driveFolderId = ROOT_ID;
+                saveSessionFolder(driveFolderId);
+                renderDriveWorkspace();
+            }
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+    }
+    if ($('mobileNavFolderBtn')) {
+        $('mobileNavFolderBtn').addEventListener('click', () => {
+            closeMobileDrawer();
+            if ($('driveNewFolderBtn')) $('driveNewFolderBtn').click();
+        });
+    }
+    if ($('mobileNavTrashBtn')) {
+        $('mobileNavTrashBtn').addEventListener('click', () => {
+            closeMobileDrawer();
+            if ($('driveTrashNavBtn')) $('driveTrashNavBtn').click();
+        });
+    }
+
     function applyTheme(dark) {
         if (dark) {
             document.documentElement.setAttribute('data-theme', 'dark');
         } else {
             document.documentElement.removeAttribute('data-theme');
         }
+        const metaTheme = $('themeColorMeta');
+        if (metaTheme) metaTheme.setAttribute('content', dark ? '#08111f' : '#0b74de');
         document.querySelectorAll('.theme-toggle-btn').forEach((btn) => {
             btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
         });
@@ -2701,6 +2767,17 @@
         const trashNav = $('driveTrashNavBtn');
         if (trashNav) {
             trashNav.classList.toggle('active', driveViewTab === 'trash');
+        }
+        const mobileTrashBadge = $('mobileTrashBadge');
+        if (mobileTrashBadge) {
+            mobileTrashBadge.hidden = driveTrash.length === 0;
+            mobileTrashBadge.textContent = String(driveTrash.length);
+        }
+        if ($('mobileNavDriveBtn')) {
+            $('mobileNavDriveBtn').classList.toggle('is-active', driveViewTab === 'drive');
+        }
+        if ($('mobileNavTrashBtn')) {
+            $('mobileNavTrashBtn').classList.toggle('is-active', driveViewTab === 'trash');
         }
     }
 
@@ -4084,6 +4161,7 @@
     /* ---------------- Tạo / Xem / Sửa tệp văn bản (.txt) ngay trong Drive ---------------- */
 
     $('driveNewNoteBtn').addEventListener('click', () => {
+        closeMobileDrawer();
         if (!activeRootKey || busy) return;
         closeInlineDriveAction();
         closeExpiryPanel();
@@ -4292,6 +4370,7 @@
     }
 
     $('driveNewFolderBtn').addEventListener('click', () => {
+        closeMobileDrawer();
         if (!activeRootKey || busy) return;
         closeNoteEditor();
         closeExpiryPanel();
@@ -4574,6 +4653,7 @@
     if ($('driveTrashNavBtn')) {
         $('driveTrashNavBtn').addEventListener('click', () => {
             if (!activeRootKey || busy) return;
+            closeMobileDrawer();
             driveViewTab = driveViewTab === 'trash' ? 'drive' : 'trash';
             selectedNodeIds.clear();
             $('driveSearch').value = '';
@@ -5253,6 +5333,11 @@
         if (e.key === 'Escape' && $('versionModal') && !$('versionModal').hidden) {
             e.preventDefault();
             closeVersionModal();
+            return;
+        }
+        if (e.key === 'Escape' && $('driveWorkspace') && $('driveWorkspace').classList.contains('is-drawer-open')) {
+            e.preventDefault();
+            closeMobileDrawer();
         }
     });
 
@@ -5507,7 +5592,12 @@
         refreshShareDashboard();
     }
 
-    if ($('driveShareDashBtn')) $('driveShareDashBtn').addEventListener('click', openShareDashboardModal);
+    if ($('driveShareDashBtn')) {
+        $('driveShareDashBtn').addEventListener('click', () => {
+            closeMobileDrawer();
+            openShareDashboardModal();
+        });
+    }
     if ($('shareDashCloseBtn')) $('shareDashCloseBtn').addEventListener('click', closeShareDashboardModal);
     if ($('shareDashBackdrop')) $('shareDashBackdrop').addEventListener('click', closeShareDashboardModal);
     if ($('shareDashRevokeAllBtn')) $('shareDashRevokeAllBtn').addEventListener('click', revokeAllSharesFromDashboard);
