@@ -1223,6 +1223,97 @@ function createMemoryS3() {
             'giải mã song-song (1).txt khớp đúng nội dung gốc, không bị tráo giữa worker');
         await tab2.cdp.eval(`document.getElementById('noteCancelBtn').click()`);
 
+        // === Chia sẻ thư mục 3 chế độ quyền: Chỉ đọc / Chỉ nhận tệp / Đọc & gửi thêm ===
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const folderRow = rows.find((r) => r.querySelector('.drive-name-btn')?.textContent.trim() === 'Đích hàng loạt');
+            folderRow.querySelector('.share-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareModal').hidden && !document.getElementById('shareFolderPermBlock').hidden`),
+            'mở hộp thoại chia sẻ thư mục hiển thị đủ 3 chế độ quyền');
+
+        // 1) Tạo liên kết Chỉ nhận tệp (drop) ngay trong hộp thoại chia sẻ thư mục
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('sharePermDropBtn').click();
+            document.getElementById('shareFolderDropDescIn').value = 'Chỉ nộp báo cáo';
+            document.getElementById('createShareLinkBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareResultBox').hidden && /#d=/.test(document.getElementById('shareLinkOutput').value)`, 10000),
+            'tạo liên kết Chỉ nhận tệp (#d=...) từ hộp thoại chia sẻ thư mục');
+        check(await tab2.cdp.waitFor(`/Chỉ nhận tệp/.test(document.getElementById('shareActiveList').textContent)`),
+            'danh sách liên kết thư mục hiển thị nhãn Chỉ nhận tệp');
+        await tab2.cdp.eval(`document.querySelector('#shareActiveList .revoke-drop-btn').click()`);
+        check(await tab2.cdp.waitFor(`!/Chỉ nhận tệp/.test(document.getElementById('shareActiveList').textContent)`),
+            'thu hồi liên kết Chỉ nhận tệp ngay trong hộp thoại chia sẻ thư mục');
+
+        // 2) Tạo liên kết Đọc & gửi thêm (rw)
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('sharePermRwBtn').click();
+            document.getElementById('shareFolderDropDescIn').value = 'Xem và gửi thêm tài liệu';
+            document.getElementById('createShareLinkBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareResultBox').hidden && /#s=/.test(document.getElementById('shareLinkOutput').value)`, 10000),
+            'tạo liên kết Đọc & gửi thêm (#s=...) từ hộp thoại chia sẻ thư mục');
+        const rwShareUrl = await tab2.cdp.eval(`document.getElementById('shareLinkOutput').value`);
+        check(await tab2.cdp.waitFor(`/Đọc & gửi thêm/.test(document.getElementById('shareActiveList').textContent)`),
+            'danh sách liên kết thư mục hiển thị nhãn Đọc & gửi thêm');
+        await tab2.cdp.eval(`document.getElementById('shareModalCloseBtn').click()`);
+
+        // 3) Người nhận mở tab8 bằng link rw, xem thư mục & gửi thêm tệp dong-gop.txt
+        const tab8 = await openTab(rwShareUrl);
+        tabs.push(tab8.ws);
+        await tab8.cdp.eval(`window.__cspViolations = []; window.addEventListener('securitypolicyviolation', e => window.__cspViolations.push(e.violatedDirective));`);
+        check(await tab8.cdp.waitFor(`!document.getElementById('shareStage').hidden && !document.getElementById('shareFolderUploadBox').hidden && /Đọc & gửi thêm/.test(document.getElementById('shareViewModeBadge').textContent)`, 10000),
+            'người nhận mở liên kết Đọc & gửi thêm thấy khung gửi thêm tệp');
+        await tab8.cdp.eval(`(function(){
+            const dt = new DataTransfer();
+            dt.items.add(new File(['NOI-DUNG-DONG-GOP'], 'dong-gop.txt', { type: 'text/plain' }));
+            const inp = document.getElementById('shareFolderUploadIn');
+            inp.files = dt.files;
+            inp.dispatchEvent(new Event('change'));
+        })()`);
+        check(await tab8.cdp.waitFor(`!document.getElementById('shareFolderSentList').hidden && /dong-gop\\.txt/.test(document.getElementById('shareFolderSentList').textContent)`, 15000),
+            'người nhận gửi thêm tệp dong-gop.txt qua liên kết Đọc & gửi thêm thành công');
+
+        // 4) Chủ kho mở lại kho để tải hộp thư chờ, duyệt nhập dong-gop.txt vào "Đích hàng loạt"
+        await tab2.cdp.eval(`document.getElementById('lockVaultBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('accessPanel').hidden`), 'đóng kho để làm mới hộp nhận tệp');
+        await tab2.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden && !document.getElementById('dropInboxBanner').hidden`, 10000),
+            'chủ kho tự động nhận thông báo tệp dong-gop.txt từ liên kết Đọc & gửi thêm');
+        await tab2.cdp.eval(`document.getElementById('dropInboxToggleBtn').click()`);
+        check(await tab2.cdp.waitFor(`/dong-gop\\.txt/.test(document.getElementById('dropInboxList').textContent)`),
+            'hộp nhận tệp hiển thị đúng dong-gop.txt');
+        await tab2.cdp.eval(`document.querySelector('#dropInboxList .drop-import-one-btn').click()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('dropInboxBanner').hidden`, 10000),
+            'chủ kho duyệt nhập dong-gop.txt vào thư mục đích thành công');
+
+        // 5) Người nhận bấm Làm mới: thấy ngay dong-gop.txt và vẫn giữ quyền Đọc & gửi thêm (không bị hạ cấp về ro)
+        await tab8.cdp.eval(`document.getElementById('shareViewRefreshBtn').click()`);
+        check(await tab8.cdp.waitFor(`/dong-gop\\.txt/.test(document.getElementById('shareFolderList').textContent) && !document.getElementById('shareFolderUploadBox').hidden`, 10000),
+            'sau khi đồng bộ, liên kết Đọc & gửi thêm vẫn giữ nguyên khung gửi tệp và hiển thị tệp mới');
+
+        // 6) Chủ kho thu hồi liên kết rw -> vô hiệu hoá cả kênh đọc lẫn kênh gửi thêm
+        await tab2.cdp.eval(`(function(){
+            const rows = Array.from(document.querySelectorAll('#driveList .drive-row'));
+            const folderRow = rows.find((r) => r.querySelector('.drive-name-btn')?.textContent.trim() === 'Đích hàng loạt');
+            folderRow.querySelector('.share-item-btn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('shareModal').hidden && /Đọc & gửi thêm/.test(document.getElementById('shareActiveList').textContent)`),
+            'mở lại hộp thoại chia sẻ thư mục thấy liên kết Đọc & gửi thêm');
+        await tab2.cdp.eval(`document.querySelector('#shareActiveList .revoke-share-btn').click()`);
+        check(await tab2.cdp.waitFor(`!/Đọc & gửi thêm/.test(document.getElementById('shareActiveList').textContent)`),
+            'thu hồi liên kết Đọc & gửi thêm thành công');
+        await tab2.cdp.eval(`document.getElementById('shareModalCloseBtn').click()`);
+
+        await tab8.cdp.send('Page.reload', { ignoreCache: true });
+        check(await tab8.cdp.waitFor(`!document.getElementById('shareViewError').hidden && /thu hồi|không tồn tại|hết hạn/i.test(document.getElementById('shareViewErrorText').textContent)`, 10000),
+            'liên kết Đọc & gửi thêm sau khi thu hồi bị chặn hoàn toàn');
+
         // === Sổ kho mã hoá cục bộ (Local Keyring: PIN + WebAuthn PRF) ===
         // 1) Trên 127.0.0.1: tự động vô hiệu hoá WebAuthn PRF, chọn sẵn Mã PIN và nhắc mở qua localhost
         await tab2.cdp.eval(`document.getElementById('saveToKeyringBtn').click()`);
@@ -1421,7 +1512,7 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
             'key của kho đã xoá không còn mở lại được nữa');
 
-        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors, tab6.cdp.errors, tab7.cdp.errors);
+        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors, tab6.cdp.errors, tab7.cdp.errors, tab8.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');
 
         const cspViolations = (await cdp.eval(`window.__cspViolations || []`))
@@ -1429,7 +1520,8 @@ function createMemoryS3() {
             .concat(await tab3.cdp.eval(`window.__cspViolations || []`))
             .concat(await tab5.cdp.eval(`window.__cspViolations || []`))
             .concat(await tab6.cdp.eval(`window.__cspViolations || []`))
-            .concat(await tab7.cdp.eval(`window.__cspViolations || []`));
+            .concat(await tab7.cdp.eval(`window.__cspViolations || []`))
+            .concat(await tab8.cdp.eval(`window.__cspViolations || []`));
         check(cspViolations.length === 0, 'không có vi phạm CSP', cspViolations.join('; '));
 
         console.log(fails ? '\n' + fails + ' kiểm tra THẤT BẠI' : '\nTất cả kiểm tra đều đạt');

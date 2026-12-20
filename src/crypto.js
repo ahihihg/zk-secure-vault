@@ -738,7 +738,18 @@
             seenShareIds.add(shareId);
 
             const createdAt = Number.isFinite(Number(entry.createdAt)) ? Number(entry.createdAt) : nowTs;
-            cleanBindings.push({ shareId, folderId, shareKey, createdAt });
+            const binding = { shareId, folderId, shareKey, createdAt };
+            if (entry.mode === 'rw') {
+                binding.mode = 'rw';
+            }
+            if (entry.dropId != null && String(entry.dropId).trim() !== '') {
+                const dropId = String(entry.dropId).trim();
+                if (!BLOB_ID_RE.test(dropId)) {
+                    throw new VaultError('dropId trong folderShares không hợp lệ.', 'BAD_MANIFEST');
+                }
+                binding.dropId = dropId;
+            }
+            cleanBindings.push(binding);
         }
 
         return cleanBindings;
@@ -1208,7 +1219,7 @@
         if (kind === 'folder') {
             const rootFolderId = raw.rootFolderId ? String(raw.rootFolderId).trim().slice(0, 64) : '';
             const { nodes, blobIds } = await validateDriveNodes(Array.isArray(raw.nodes) ? raw.nodes : []);
-            return {
+            const out = {
                 schema: 1,
                 kind: 'folder',
                 mode,
@@ -1218,6 +1229,26 @@
                 blobIds,
                 updatedAt
             };
+            if (raw.drop != null) {
+                if (!raw.drop || typeof raw.drop !== 'object') {
+                    throw new VaultError('Thông tin hòm nhận tệp trong Share Manifest không hợp lệ.', 'BAD_SHARE');
+                }
+                const dropId = String(raw.drop.dropId || '').trim();
+                if (!BLOB_ID_RE.test(dropId)) {
+                    throw new VaultError('dropId trong Share Manifest không hợp lệ.', 'BAD_SHARE');
+                }
+                const dropToken = bytesToBase64Url(normalizeDropTokenBytes(raw.drop.dropToken));
+                const pubKey = bytesToBase64Url(normalizeDropPubKeyBytes(raw.drop.pubKey));
+                const description = typeof raw.drop.description === 'string'
+                    ? raw.drop.description.trim().slice(0, 500)
+                    : '';
+                out.drop = { dropId, dropToken, pubKey, description };
+            }
+            return out;
+        }
+
+        if (mode === 'rw') {
+            throw new VaultError('Chế độ chia sẻ rw chỉ hỗ trợ cho thư mục.', 'BAD_SHARE_MODE');
         }
 
         const size = Number(raw.size);

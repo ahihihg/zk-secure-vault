@@ -3753,3 +3753,129 @@ body.modal-open {
     color: var(--accent);
     font-weight: 600;
 }
+
+/* Quyền chia sẻ thư mục (Chỉ đọc / Chỉ nhận tệp / Đọc & gửi thêm) */
+.share-folder-perm-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line-soft);
+}
+
+.share-perm-group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.share-perm-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink-2);
+    border-radius: 9px;
+    padding: 9px 10px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: normal;
+    text-align: center;
+    transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.share-perm-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--ink);
+}
+
+.share-perm-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent-ink);
+    font-weight: 600;
+}
+
+.share-perm-hint {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+
+.share-drop-note-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.share-mode-pill.is-rw {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-ink);
+    font-weight: 600;
+}
+
+.share-mode-pill.is-drop {
+    background: var(--tile-note-bg);
+    border-color: var(--line);
+    color: var(--tile-note-ink);
+    font-weight: 600;
+}
+
+.share-folder-upload-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+}
+
+.share-folder-upload-head {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.share-folder-upload-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--accent-ink);
+}
+
+.share-folder-upload-desc {
+    font-size: 12.5px;
+    color: var(--ink-2);
+}
+
+.share-folder-upload-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.share-upload-note {
+    flex: 1 1 220px;
+    background: var(--card);
+}
+
+@media (max-width: 560px) {
+    .share-perm-group {
+        grid-template-columns: 1fr;
+    }
+
+    .share-folder-upload-controls {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .share-folder-upload-controls .file-btn {
+        width: 100%;
+        min-height: 42px;
+    }
+}

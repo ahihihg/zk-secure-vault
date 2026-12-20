@@ -634,6 +634,21 @@
                                         placeholder="Tìm trong thư mục chia sẻ…" aria-label="Tìm trong thư mục chia sẻ">
                                 </div>
                             </div>
+                            <div class="share-folder-upload-box" id="shareFolderUploadBox" hidden>
+                                <div class="share-folder-upload-head">
+                                    <span class="share-folder-upload-title">Gửi thêm tệp vào thư mục này</span>
+                                    <span class="share-folder-upload-desc" id="shareFolderUploadDesc" hidden></span>
+                                </div>
+                                <div class="share-folder-upload-controls">
+                                    <input type="text" id="shareFolderUploadNoteIn" class="text-input share-upload-note" maxlength="500"
+                                        placeholder="Ghi chú gửi kèm (tuỳ chọn)…">
+                                    <label class="btn btn-primary btn-sm file-btn" for="shareFolderUploadIn">Gửi thêm tệp…</label>
+                                    <input type="file" id="shareFolderUploadIn" multiple hidden>
+                                </div>
+                                <progress class="progress" id="shareFolderUploadProgress" value="0" max="100" hidden></progress>
+                                <p class="msg" id="shareFolderUploadMsg" hidden></p>
+                                <div class="drop-sent-list" id="shareFolderSentList" hidden></div>
+                            </div>
                             <div class="drive-surface share-folder-surface">
                                 <div class="drive-list-head share-folder-head" aria-hidden="true">
                                     <span>Tên</span>
@@ -841,6 +856,21 @@
 
                 <div class="share-dialog-body">
                     <div class="share-section">
+                        <div class="share-folder-perm-block" id="shareFolderPermBlock" hidden>
+                            <span class="field-label">Quyền của liên kết thư mục:</span>
+                            <div class="share-perm-group" role="group" aria-label="Chọn quyền chia sẻ thư mục">
+                                <button class="share-perm-btn is-active" id="sharePermRoBtn" type="button" data-perm="ro" aria-pressed="true">Chỉ đọc</button>
+                                <button class="share-perm-btn" id="sharePermDropBtn" type="button" data-perm="drop" aria-pressed="false">Chỉ nhận tệp</button>
+                                <button class="share-perm-btn" id="sharePermRwBtn" type="button" data-perm="rw" aria-pressed="false">Đọc &amp; gửi thêm</button>
+                            </div>
+                            <p class="share-perm-hint" id="shareFolderPermHint">Người nhận chỉ xem và tải tệp trong thư mục này, tự động đồng bộ.</p>
+                            <div class="share-drop-note-row" id="shareFolderDropNoteRow" hidden>
+                                <label class="field-label" for="shareFolderDropDescIn">Hướng dẫn ngắn cho người gửi (tuỳ chọn)</label>
+                                <input type="text" id="shareFolderDropDescIn" class="text-input" maxlength="500"
+                                    placeholder="Ví dụ: Gửi báo cáo PDF và ghi rõ họ tên…">
+                            </div>
+                        </div>
+
                         <div class="share-create-row">
                             <div class="ttl-controls">
                                 <label class="inline-label" for="shareTtlSelect">Hạn liên kết:</label>

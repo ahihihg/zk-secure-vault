@@ -932,3 +932,69 @@ test('Local Keyring (0x09) WebAuthn PRF mode: HKDF + AES-256-GCM & chặn replay
     await assert.rejects(() => zk.decryptLocalKeyringWithPin({ ...prfEnv, mode: 'pin', iterations: 10000 }, '1234'), (err) => err.code === 'KEYRING_BAD_PIN');
     await assert.rejects(() => zk.decryptLocalKeyringWithPrf({ ...prfEnv, mode: 'pin' }, prfOutput), (err) => err.code === 'KEYRING_DECRYPT_FAILED');
 });
+
+test('Folder Share mode rw (0x06): nhúng kênh drop ECIES, giữ mode/dropId trong Drive Manifest & chặn file rw', async () => {
+    const rootKey = zk.randomKey();
+    const shareKey = zk.randomKey();
+    const dropToken = zk.randomKey();
+    const dropDerived = await zk.deriveDropKeys(dropToken);
+    const kp = await zk.generateDropKeyPair();
+    const folderId = zk.randomNodeId('f');
+
+    const sealedShare = await zk.encryptShareManifest({
+        kind: 'folder',
+        mode: 'rw',
+        rootFolderId: folderId,
+        name: 'Dự án cộng tác',
+        nodes: [],
+        drop: {
+            dropId: dropDerived.dropId,
+            dropToken: dropDerived.dropTokenB64,
+            pubKey: kp.pubKeyB64,
+            description: 'Gửi tài liệu bổ sung vào đây'
+        },
+        updatedAt: Date.now()
+    }, shareKey);
+
+    assert.equal(sealedShare.kind, 'folder');
+    assert.equal(sealedShare.mode, 'rw');
+
+    const decShare = await zk.decryptShareManifest(sealedShare.container, shareKey);
+    assert.equal(decShare.mode, 'rw');
+    assert.equal(decShare.drop.dropId, dropDerived.dropId);
+    assert.equal(decShare.drop.dropToken, dropDerived.dropTokenB64);
+    assert.equal(decShare.drop.pubKey, kp.pubKeyB64);
+    assert.equal(decShare.drop.description, 'Gửi tài liệu bổ sung vào đây');
+
+    const sealedDrive = await zk.encryptDriveManifest({
+        nodes: [{ id: folderId, type: 'folder', parentId: 'root', name: 'Dự án cộng tác' }],
+        folderShares: [{
+            shareId: sealedShare.shareId,
+            folderId,
+            shareKey: sealedShare.shareKeyB64,
+            mode: 'rw',
+            dropId: dropDerived.dropId,
+            createdAt: Date.now()
+        }]
+    }, rootKey);
+    const decDrive = await zk.decryptDriveManifest(sealedDrive.container, rootKey);
+    assert.equal(decDrive.folderShares.length, 1);
+    assert.equal(decDrive.folderShares[0].mode, 'rw');
+    assert.equal(decDrive.folderShares[0].dropId, dropDerived.dropId);
+
+    const fileSplit = await zk.splitAndEncryptBytes(new TextEncoder().encode('hello'));
+    await assert.rejects(() => zk.encryptShareManifest({
+        kind: 'file',
+        mode: 'rw',
+        nodeId: 'n_1',
+        name: 'note.txt',
+        mime: 'text/plain',
+        size: 5,
+        blobId: fileSplit.cipher.blobId,
+        fileKey: fileSplit.cipher.fileKey,
+        noncePrefix: fileSplit.cipher.noncePrefix,
+        chunkSize: fileSplit.cipher.chunkSize,
+        totalChunks: fileSplit.totalChunks,
+        updatedAt: Date.now()
+    }, shareKey), (err) => err.code === 'BAD_SHARE_MODE');
+});

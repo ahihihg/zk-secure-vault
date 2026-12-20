@@ -3134,3 +3134,100 @@ test('P1.4 GET /api/ready kiểm tra thật SQLite + S3 (headBucket) và trả 5
         await new Promise((r) => mockHttp.close(r));
     }
 });
+
+test('POST /api/share hỗ trợ mode rw cho thư mục và chặn mode rw cho tệp lẻ (400 BAD_SHARE_MODE)', async () => {
+    const s = await startServer();
+    try {
+        const rootKey = zk.randomKey();
+        const derived = await zk.deriveKeys(rootKey);
+        const fileSplit = await zk.splitAndEncryptBytes(new TextEncoder().encode('file-content'));
+
+        const putChunk = await fetch(`${s.base}/api/secret/chunk?blobId=${fileSplit.cipher.blobId}&index=0`, {
+            method: 'PUT',
+            headers: auth(derived.authKeyB64),
+            body: fileSplit.parts[0]
+        });
+        assert.equal(putChunk.status, 201);
+
+        const sealedDrive = await zk.encryptDriveManifest({
+            nodes: [
+                { id: 'f_rw', type: 'folder', parentId: 'root', name: 'Thư mục RW' },
+                {
+                    id: 'n_rw',
+                    type: 'file',
+                    parentId: 'f_rw',
+                    name: 'data.txt',
+                    mime: 'text/plain',
+                    size: 12,
+                    blobId: fileSplit.cipher.blobId,
+                    fileKey: fileSplit.cipher.fileKey,
+                    noncePrefix: fileSplit.cipher.noncePrefix,
+                    chunkSize: fileSplit.cipher.chunkSize,
+                    totalChunks: fileSplit.totalChunks
+                }
+            ]
+        }, rootKey);
+
+        const postVault = await fetch(`${s.base}/api/secret`, {
+            method: 'POST',
+            headers: auth(derived.authKeyB64, { 'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE }),
+            body: packFramedManifest(sealedDrive.blobIds, sealedDrive.container)
+        });
+        assert.equal(postVault.status, 201);
+
+        // Chặn mode rw trên chia sẻ tệp lẻ
+        const fileShareKey = zk.randomKey();
+        const fileDerived = await zk.deriveShareKeys(fileShareKey);
+        const badFileRw = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(derived.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': fileDerived.shareId,
+                'X-ZKV-Share-Kind': 'file',
+                'X-ZKV-Share-Mode': 'rw'
+            }),
+            body: packFramedManifest([fileSplit.cipher.blobId], new Uint8Array(40).fill(zk.VERSION_SHARE))
+        });
+        assert.equal(badFileRw.status, 400);
+        const badBody = await badFileRw.json();
+        assert.equal(badBody.error, 'BAD_SHARE_MODE');
+
+        // Cho phép mode rw trên chia sẻ thư mục
+        const folderShareKey = zk.randomKey();
+        const sealedFolder = await zk.encryptShareManifest({
+            kind: 'folder',
+            mode: 'rw',
+            rootFolderId: 'f_rw',
+            name: 'Thư mục RW',
+            nodes: [],
+            updatedAt: Date.now()
+        }, folderShareKey);
+
+        const postFolderRw = await fetch(`${s.base}/api/share`, {
+            method: 'POST',
+            headers: auth(derived.authKeyB64, {
+                'Content-Type': FRAMED_MANIFEST_CONTENT_TYPE,
+                'X-ZKV-Share-Id': sealedFolder.shareId,
+                'X-ZKV-Share-Kind': 'folder',
+                'X-ZKV-Share-Mode': 'rw'
+            }),
+            body: packFramedManifest([], sealedFolder.container)
+        });
+        assert.equal(postFolderRw.status, 201);
+
+        const getFolderRw = await fetch(`${s.base}/api/share`, {
+            headers: auth(sealedFolder.authKeyB64)
+        });
+        assert.equal(getFolderRw.status, 200);
+        assert.equal(getFolderRw.headers.get('x-zkv-share-mode'), 'rw');
+
+        const listShares = await fetch(`${s.base}/api/shares?kind=folder`, {
+            headers: auth(derived.authKeyB64)
+        });
+        assert.equal(listShares.status, 200);
+        const listJson = await listShares.json();
+        assert.equal(listJson.shares.some((x) => x.shareId === sealedFolder.shareId && x.mode === 'rw'), true);
+    } finally {
+        await s.close();
+    }
+});

@@ -137,7 +137,7 @@ const VERSION_DROP_ENVELOPE = 0x07;
 const VERSION_DROP_INFO = 0x08;
 const MIN_DROP_ENVELOPE_BYTES = 1 + 65 + 12 + 16; // 0x07 + ephPub(65B) + IV(12B) + tag(16B)
 const BLOB_ID_RE = /^[0-9a-f]{32}$/;
-const ALLOWED_SHARE_MODES = new Set(['ro']);
+const ALLOWED_SHARE_MODES = new Set(['ro', 'rw']);
 const ALLOWED_SHARE_KINDS = new Set(['file', 'folder']);
 
 /* ------------------------------------------------------------------ */
@@ -1924,7 +1924,10 @@ function createServer(options = {}) {
 
         const mode = String(req.headers['x-zkv-share-mode'] || 'ro').trim().toLowerCase();
         if (!ALLOWED_SHARE_MODES.has(mode)) {
-            return fail(res, 400, 'BAD_SHARE_MODE', 'Chế độ chia sẻ chưa hỗ trợ: "' + mode + '" (hiện hỗ trợ: ro).');
+            return fail(res, 400, 'BAD_SHARE_MODE', 'Chế độ chia sẻ chưa hỗ trợ: "' + mode + '" (hỗ trợ: ro, rw).');
+        }
+        if (kind === 'file' && mode === 'rw') {
+            return fail(res, 400, 'BAD_SHARE_MODE', 'Chế độ rw chỉ hỗ trợ cho chia sẻ thư mục.');
         }
 
         let ttlSeconds = 0;
