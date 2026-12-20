@@ -856,3 +856,79 @@ test('encryptDriveManifest / decryptDriveManifest lưu fileShares, trash[] (kèm
     assert.equal(expiredTrash.length, 1);
     assert.equal(expiredTrash[0].id, 't_expired');
 });
+
+test('Local Keyring (0x09) PIN mode: PBKDF2 + AES-256-GCM, chống sai PIN, sửa bit, khử trùng & giới hạn 50 mục', async () => {
+    assert.equal(zk.VERSION_LOCAL_KEYRING, 0x09);
+    assert.equal(zk.LOCAL_KEYRING_PBKDF2_ITERATIONS, 310000);
+    assert.equal(zk.MAX_KEYRING_ENTRIES, 50);
+
+    const k1 = zk.randomKey();
+    const k2 = zk.randomKey();
+    const key1 = 'ZKV1-' + zk.bytesToBase64Url(k1);
+    const key2 = 'ZKV1-' + zk.bytesToBase64Url(k2);
+
+    const env = await zk.encryptLocalKeyringWithPin([
+        { id: 'k_a', name: 'Kho cá nhân\u0007', key: key1, savedAt: 1000 },
+        { id: 'k_b', name: 'Kho công việc', key: key2, savedAt: 2000 },
+        { id: 'k_a2', name: 'Kho cá nhân mới', key: key1, savedAt: 3000 }
+    ], '2468', { iterations: 10000 });
+
+    assert.equal(env.v, 0x09);
+    assert.equal(env.mode, 'pin');
+    assert.equal(env.iterations, 10000);
+    assert.equal(JSON.stringify(env).includes('Kho cá nhân'), false);
+    assert.equal(JSON.stringify(env).includes(key1), false);
+
+    const dec = await zk.decryptLocalKeyringWithPin(env, '2468');
+    assert.equal(dec.length, 2);
+    assert.equal(dec[0].key, key2);
+    assert.equal(dec[1].key, key1);
+    assert.equal(dec[1].name, 'Kho cá nhân mới');
+
+    await assert.rejects(() => zk.decryptLocalKeyringWithPin(env, '9999'), (err) => err.code === 'KEYRING_BAD_PIN');
+    await assert.rejects(() => zk.encryptLocalKeyringWithPin(dec, '12', { iterations: 10000 }), (err) => err.code === 'BAD_PIN');
+    await assert.rejects(() => zk.encryptLocalKeyringWithPin([{ name: 'Lỗi', key: 'INVALID' }], '1234', { iterations: 10000 }), (err) => err.code === 'KEYRING_BAD_KEY');
+
+    const rawBytes = zk.base64UrlToBytes(env.dataB64u);
+    rawBytes[rawBytes.length - 1] ^= 0xff;
+    const tampered = { ...env, dataB64u: zk.bytesToBase64Url(rawBytes) };
+    await assert.rejects(() => zk.decryptLocalKeyringWithPin(tampered, '2468'), (err) => err.code === 'KEYRING_BAD_PIN');
+
+    const many = Array.from({ length: 55 }, (_, i) => ({
+        id: 'm_' + i,
+        name: 'Kho ' + i,
+        key: 'ZKV1-' + zk.bytesToBase64Url(zk.randomKey()),
+        savedAt: 10000 + i
+    }));
+    const capped = zk.normalizeKeyringEntries(many);
+    assert.equal(capped.length, 50);
+    assert.equal(capped[0].name, 'Kho 5');
+    assert.equal(capped[49].name, 'Kho 54');
+});
+
+test('Local Keyring (0x09) WebAuthn PRF mode: HKDF + AES-256-GCM & chặn replay chéo chế độ', async () => {
+    const k1 = zk.randomKey();
+    const key1 = 'ZKV1-' + zk.bytesToBase64Url(k1);
+    const prfOutput = crypto.getRandomValues(new Uint8Array(32));
+    const wrongPrf = crypto.getRandomValues(new Uint8Array(32));
+    const credIdB64u = zk.bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+
+    const prfEnv = await zk.encryptLocalKeyringWithPrf([
+        { id: 'p_1', name: 'Kho Windows Hello', key: key1, savedAt: 5000 }
+    ], prfOutput, { credIdB64u });
+
+    assert.equal(prfEnv.v, 0x09);
+    assert.equal(prfEnv.mode, 'webauthn-prf');
+    assert.equal(prfEnv.credIdB64u, credIdB64u);
+    assert.equal(JSON.stringify(prfEnv).includes('Kho Windows Hello'), false);
+    assert.equal(JSON.stringify(prfEnv).includes(key1), false);
+
+    const dec = await zk.decryptLocalKeyringWithPrf(prfEnv, prfOutput);
+    assert.equal(dec.length, 1);
+    assert.equal(dec[0].name, 'Kho Windows Hello');
+    assert.equal(dec[0].key, key1);
+
+    await assert.rejects(() => zk.decryptLocalKeyringWithPrf(prfEnv, wrongPrf), (err) => err.code === 'KEYRING_DECRYPT_FAILED');
+    await assert.rejects(() => zk.decryptLocalKeyringWithPin({ ...prfEnv, mode: 'pin', iterations: 10000 }, '1234'), (err) => err.code === 'KEYRING_BAD_PIN');
+    await assert.rejects(() => zk.decryptLocalKeyringWithPrf({ ...prfEnv, mode: 'pin' }, prfOutput), (err) => err.code === 'KEYRING_DECRYPT_FAILED');
+});

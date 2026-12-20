@@ -59,6 +59,7 @@
     const VERSION_SHARE = 0x06;         // gói nhị phân của Bản đồ Chia sẻ tệp (Share Manifest shares/<shareId>.zks)
     const VERSION_DROP_ENVELOPE = 0x07; // phong bì ECIES ECDH P-256 gửi tệp vào Hòm nhận tệp (.zke)
     const VERSION_DROP_INFO = 0x08;     // gói thông tin Hòm nhận tệp (drops/<dropId>.zkd)
+    const VERSION_LOCAL_KEYRING = 0x09; // sổ kho mã hoá cục bộ trên trình duyệt (chỉ opt-in, không gửi server)
     const DRIVE_ROOT_ID = 'root';
 
     const KEY_BYTES = 32;            // AES-256 (256 bit)
@@ -83,10 +84,18 @@
     const HKDF_INFO_DROP_AUTH = 'zkv1/drop/auth';
     const DROP_ID_DOMAIN = 'zkv1/drop/id';
     const HKDF_INFO_DROP_ENVELOPE = 'zkv1/drop/envelope';
+    const HKDF_INFO_KEYRING_PRF = 'zkv1/keyring/prf';
     const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+    const KEYRING_KEY_RE = /^ZKV1-[A-Za-z0-9_-]{43}$/;
     const SHARE_MODES = new Set(['ro', 'rw']);
     const MAX_FILE_VERSIONS = 10;
     const MAX_RECENT_ACCESS = 20;
+    const LOCAL_KEYRING_PBKDF2_ITERATIONS = 310000;
+    const LOCAL_KEYRING_MIN_ITERATIONS = 10000;
+    const LOCAL_KEYRING_MAX_ITERATIONS = 2000000;
+    const LOCAL_KEYRING_SALT_BYTES = 16;
+    const LOCAL_KEYRING_PRF_SALT_BYTES = 32;
+    const MAX_KEYRING_ENTRIES = 50;
 
     class VaultError extends Error {
         constructor(message, code) {
@@ -1842,12 +1851,274 @@
         return nextNode;
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Sổ kho mã hoá cục bộ trên trình duyệt (VERSION_LOCAL_KEYRING=0x09)  */
+    /* ------------------------------------------------------------------ */
+
+    function stripControlChars(text) {
+        let out = '';
+        const s = String(text == null ? '' : text);
+        for (let i = 0; i < s.length; i++) {
+            const code = s.charCodeAt(i);
+            if (code >= 0x20 && code !== 0x7f) out += s[i];
+        }
+        return out;
+    }
+
+    function normalizeKeyringEntries(entries) {
+        if (!Array.isArray(entries)) {
+            throw new VaultError('Danh sách sổ kho phải là mảng.', 'KEYRING_BAD_ENTRIES');
+        }
+        const byKey = new Map();
+        const now = Date.now();
+        for (let i = 0; i < entries.length; i++) {
+            const raw = entries[i];
+            if (!raw || typeof raw !== 'object') {
+                throw new VaultError('Mục sổ kho không hợp lệ.', 'KEYRING_BAD_ENTRIES');
+            }
+            const key = String(raw.key || '').trim();
+            if (!KEYRING_KEY_RE.test(key)) {
+                throw new VaultError('Key kho trong sổ không đúng định dạng ZKV1.', 'KEYRING_BAD_KEY');
+            }
+            const cleanName = stripControlChars(raw.name).trim().slice(0, 80) || 'Kho chưa đặt tên';
+            const cleanId = stripControlChars(raw.id).trim().slice(0, 64) || randomNodeId();
+            const savedAt = Number.isFinite(raw.savedAt) && raw.savedAt > 0 ? Math.floor(raw.savedAt) : now;
+            if (byKey.has(key)) byKey.delete(key);
+            byKey.set(key, {
+                id: cleanId,
+                name: cleanName,
+                key,
+                savedAt
+            });
+        }
+        const list = Array.from(byKey.values());
+        if (list.length <= MAX_KEYRING_ENTRIES) return list;
+        // Giữ tối đa 50 mục mới lưu gần nhất.
+        return list
+            .map((item, idx) => ({ item, idx }))
+            .sort((a, b) => (a.item.savedAt - b.item.savedAt) || (a.idx - b.idx))
+            .slice(-MAX_KEYRING_ENTRIES)
+            .map((w) => w.item);
+    }
+
+    function buildKeyringAad(mode) {
+        const suffix = mode === 'webauthn-prf' ? 'zkv1/keyring/webauthn-prf' : 'zkv1/keyring/pin';
+        const label = new TextEncoder().encode(suffix);
+        const aad = new Uint8Array(1 + label.length);
+        aad[0] = VERSION_LOCAL_KEYRING;
+        aad.set(label, 1);
+        return aad;
+    }
+
+    function assertValidKeyringPin(pin) {
+        if (typeof pin !== 'string') {
+            throw new VaultError('Mã PIN phải là chuỗi ký tự.', 'BAD_PIN');
+        }
+        if (pin.length < 4 || pin.length > 128) {
+            throw new VaultError('Mã PIN phải dài từ 4 đến 128 ký tự.', 'BAD_PIN');
+        }
+        return pin;
+    }
+
+    function assertValidKeyringIterations(iterations) {
+        const n = Number(iterations);
+        if (!Number.isInteger(n) || n < LOCAL_KEYRING_MIN_ITERATIONS || n > LOCAL_KEYRING_MAX_ITERATIONS) {
+            throw new VaultError(
+                'Số vòng lặp PBKDF2 phải là số nguyên từ ' + LOCAL_KEYRING_MIN_ITERATIONS + ' đến ' + LOCAL_KEYRING_MAX_ITERATIONS + '.',
+                'KEYRING_BAD_ITERATIONS'
+            );
+        }
+        return n;
+    }
+
+    async function deriveKeyringPinKey(pin, salt, iterations) {
+        const c = subtle();
+        const saltBytes = toBytes(salt, 'salt');
+        if (saltBytes.length < 16) {
+            throw new VaultError('Salt PBKDF2 phải dài ít nhất 16 byte.', 'KEYRING_BAD_SALT');
+        }
+        const safeIterations = assertValidKeyringIterations(iterations);
+        const keyMaterial = await c.subtle.importKey(
+            'raw',
+            new TextEncoder().encode(assertValidKeyringPin(pin)),
+            'PBKDF2',
+            false,
+            ['deriveKey']
+        );
+        return c.subtle.deriveKey(
+            {
+                name: 'PBKDF2',
+                hash: 'SHA-256',
+                salt: saltBytes,
+                iterations: safeIterations
+            },
+            keyMaterial,
+            { name: 'AES-GCM', length: KEY_BYTES * 8 },
+            false,
+            ['encrypt', 'decrypt']
+        );
+    }
+
+    async function deriveKeyringPrfKey(prfOutput, salt) {
+        const c = subtle();
+        const prfBytes = toBytes(prfOutput, 'prfOutput');
+        if (prfBytes.length < 16) {
+            throw new VaultError('Đầu ra WebAuthn PRF phải dài ít nhất 16 byte.', 'KEYRING_BAD_PRF');
+        }
+        const saltBytes = toBytes(salt, 'salt');
+        if (saltBytes.length < 16) {
+            throw new VaultError('Salt HKDF phải dài ít nhất 16 byte.', 'KEYRING_BAD_SALT');
+        }
+        const hkdfKey = await c.subtle.importKey('raw', prfBytes, 'HKDF', false, ['deriveKey']);
+        return c.subtle.deriveKey(
+            {
+                name: 'HKDF',
+                hash: 'SHA-256',
+                salt: saltBytes,
+                info: new TextEncoder().encode(HKDF_INFO_KEYRING_PRF)
+            },
+            hkdfKey,
+            { name: 'AES-GCM', length: KEY_BYTES * 8 },
+            false,
+            ['encrypt', 'decrypt']
+        );
+    }
+
+    async function sealKeyringPayload(entries, aesKey, mode) {
+        const c = subtle();
+        const normalized = normalizeKeyringEntries(entries);
+        const plaintext = new TextEncoder().encode(JSON.stringify({ v: 1, entries: normalized }));
+        const iv = c.getRandomValues(new Uint8Array(IV_BYTES));
+        const aad = buildKeyringAad(mode);
+        const cipherBuf = await c.subtle.encrypt(
+            { name: 'AES-GCM', iv, additionalData: aad, tagLength: TAG_BYTES * 8 },
+            aesKey,
+            plaintext
+        );
+        const sealed = concatBytes([new Uint8Array([VERSION_LOCAL_KEYRING]), iv, new Uint8Array(cipherBuf)]);
+        return {
+            entries: normalized,
+            dataB64u: bytesToBase64Url(sealed)
+        };
+    }
+
+    async function openKeyringPayload(dataB64u, aesKey, mode) {
+        const c = subtle();
+        let bytes;
+        try {
+            bytes = base64UrlToBytes(dataB64u);
+        } catch {
+            throw new VaultError('Dữ liệu sổ kho cục bộ bị lỗi định dạng.', 'KEYRING_DECRYPT_FAILED');
+        }
+        if (bytes.length < MIN_CONTAINER_BYTES || bytes[0] !== VERSION_LOCAL_KEYRING) {
+            throw new VaultError('Phiên bản hoặc kích thước sổ kho cục bộ không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        const iv = bytes.subarray(1, HEADER_BYTES);
+        const ciphertext = bytes.subarray(HEADER_BYTES);
+        const aad = buildKeyringAad(mode);
+        let plainBuf;
+        try {
+            plainBuf = await c.subtle.decrypt(
+                { name: 'AES-GCM', iv, additionalData: aad, tagLength: TAG_BYTES * 8 },
+                aesKey,
+                ciphertext
+            );
+        } catch {
+            throw new VaultError(
+                mode === 'pin' ? 'Mã PIN không đúng hoặc dữ liệu sổ kho đã bị sửa đổi.' : 'Không thể giải mã sổ kho bằng khoá thiết bị.',
+                mode === 'pin' ? 'KEYRING_BAD_PIN' : 'KEYRING_DECRYPT_FAILED'
+            );
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(new TextDecoder().decode(plainBuf));
+        } catch {
+            throw new VaultError('Nội dung sổ kho giải mã không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.entries)) {
+            throw new VaultError('Cấu trúc sổ kho giải mã không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        return normalizeKeyringEntries(parsed.entries);
+    }
+
+    async function encryptLocalKeyringWithPin(entries, pin, opts) {
+        const c = subtle();
+        const o = opts || {};
+        const iterations = o.iterations == null ? LOCAL_KEYRING_PBKDF2_ITERATIONS : assertValidKeyringIterations(o.iterations);
+        const salt = o.salt ? toBytes(o.salt, 'salt') : c.getRandomValues(new Uint8Array(LOCAL_KEYRING_SALT_BYTES));
+        const aesKey = await deriveKeyringPinKey(pin, salt, iterations);
+        const sealed = await sealKeyringPayload(entries, aesKey, 'pin');
+        return {
+            v: VERSION_LOCAL_KEYRING,
+            mode: 'pin',
+            iterations,
+            saltB64u: bytesToBase64Url(salt),
+            dataB64u: sealed.dataB64u,
+            updatedAt: Date.now()
+        };
+    }
+
+    async function decryptLocalKeyringWithPin(envelope, pin) {
+        if (!envelope || typeof envelope !== 'object' || envelope.v !== VERSION_LOCAL_KEYRING || envelope.mode !== 'pin') {
+            throw new VaultError('Phong bì sổ kho PIN không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        let salt;
+        try {
+            salt = base64UrlToBytes(envelope.saltB64u);
+        } catch {
+            throw new VaultError('Salt của sổ kho PIN không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        const aesKey = await deriveKeyringPinKey(pin, salt, envelope.iterations);
+        return openKeyringPayload(envelope.dataB64u, aesKey, 'pin');
+    }
+
+    async function encryptLocalKeyringWithPrf(entries, prfOutput, opts) {
+        const c = subtle();
+        const o = opts || {};
+        const salt = o.salt ? toBytes(o.salt, 'salt') : c.getRandomValues(new Uint8Array(LOCAL_KEYRING_PRF_SALT_BYTES));
+        const prfSalt = o.prfSalt ? toBytes(o.prfSalt, 'prfSalt') : c.getRandomValues(new Uint8Array(LOCAL_KEYRING_PRF_SALT_BYTES));
+        const credIdB64u = String(o.credIdB64u || '').trim();
+        const aesKey = await deriveKeyringPrfKey(prfOutput, salt);
+        const sealed = await sealKeyringPayload(entries, aesKey, 'webauthn-prf');
+        const envelope = {
+            v: VERSION_LOCAL_KEYRING,
+            mode: 'webauthn-prf',
+            saltB64u: bytesToBase64Url(salt),
+            prfSaltB64u: bytesToBase64Url(prfSalt),
+            dataB64u: sealed.dataB64u,
+            updatedAt: Date.now()
+        };
+        if (credIdB64u) envelope.credIdB64u = credIdB64u;
+        return envelope;
+    }
+
+    async function decryptLocalKeyringWithPrf(envelope, prfOutput) {
+        if (!envelope || typeof envelope !== 'object' || envelope.v !== VERSION_LOCAL_KEYRING || envelope.mode !== 'webauthn-prf') {
+            throw new VaultError('Phong bì sổ kho WebAuthn PRF không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        let salt;
+        try {
+            salt = base64UrlToBytes(envelope.saltB64u);
+        } catch {
+            throw new VaultError('Salt của sổ kho WebAuthn PRF không hợp lệ.', 'KEYRING_DECRYPT_FAILED');
+        }
+        const aesKey = await deriveKeyringPrfKey(prfOutput, salt);
+        return openKeyringPayload(envelope.dataB64u, aesKey, 'webauthn-prf');
+    }
+
     return {
         VERSION_CHUNK_PART,
         VERSION_DRIVE,
         VERSION_SHARE,
         VERSION_DROP_ENVELOPE,
         VERSION_DROP_INFO,
+        VERSION_LOCAL_KEYRING,
+        LOCAL_KEYRING_PBKDF2_ITERATIONS,
+        LOCAL_KEYRING_MIN_ITERATIONS,
+        LOCAL_KEYRING_MAX_ITERATIONS,
+        LOCAL_KEYRING_SALT_BYTES,
+        LOCAL_KEYRING_PRF_SALT_BYTES,
+        MAX_KEYRING_ENTRIES,
         DRIVE_ROOT_ID,
         KEY_BYTES,
         IV_BYTES,
@@ -1888,6 +2159,11 @@
         decryptDropInfo,
         encryptDropEnvelope,
         decryptDropEnvelope,
+        normalizeKeyringEntries,
+        encryptLocalKeyringWithPin,
+        decryptLocalKeyringWithPin,
+        encryptLocalKeyringWithPrf,
+        decryptLocalKeyringWithPrf,
         splitAndEncryptBytes,
         decryptAndJoinChunks,
         bytesToBase64Url,

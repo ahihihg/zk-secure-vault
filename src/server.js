@@ -3399,7 +3399,11 @@ if (require.main === module) {
         const { server, cfg, dataDir } = createServer({ s3: s3Client });
         attachShutdownHandlers(server, { timeoutMs: cfg.shutdownTimeoutMs });
         server.listen(cfg.port, cfg.host, () => {
-            console.log('ZK-Vault Drive chạy tại http://' + cfg.host + ':' + cfg.port);
+            if (cfg.host === '127.0.0.1') {
+                console.log('ZK-Vault Drive chạy tại http://localhost:' + cfg.port + ' (hoặc http://127.0.0.1:' + cfg.port + ')');
+            } else {
+                console.log('ZK-Vault Drive chạy tại http://' + cfg.host + ':' + cfg.port);
+            }
             console.log('  hạn mức kho: ' + Math.round(cfg.maxVaultBytes / (1024 * 1024)) + ' MB / kho (tệp tối đa ' +
                 Math.round(cfg.maxTotalBytes / (1024 * 1024)) + ' MB, chia khối 4 MB)');
             console.log('  tự huỷ     : ' + (cfg.ttlSeconds === 0

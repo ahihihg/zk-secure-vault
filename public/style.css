@@ -3107,3 +3107,195 @@ body.modal-open {
     gap: 10px;
     flex-wrap: wrap;
 }
+
+/* Sổ kho mã hoá cục bộ trên trình duyệt (Local Keyring) */
+.saved-vaults-section {
+    margin-top: 16px;
+}
+
+.keyring-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.keyring-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.keyring-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.keyring-title {
+    margin: 0;
+}
+
+.keyring-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.keyring-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    white-space: nowrap;
+}
+
+.keyring-unlock-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.keyring-pin-input {
+    flex: 1;
+    min-width: 140px;
+}
+
+.keyring-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.keyring-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--card);
+    border: 1px solid var(--line);
+}
+
+.keyring-row-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+}
+
+.keyring-row-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.keyring-row-key {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.keyring-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.keyring-rename-input {
+    width: 100%;
+    padding: 4px 8px;
+    font-size: 13px;
+}
+
+.keyring-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.keyring-mode-group {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 6px;
+}
+
+.keyring-mode-btn {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink-2);
+    border-radius: 9px;
+    padding: 9px 10px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.15s var(--ease), background 0.15s var(--ease), color 0.15s var(--ease);
+}
+
+.keyring-mode-btn:hover:not(:disabled) {
+    border-color: var(--ink-2);
+}
+
+.keyring-mode-btn.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.keyring-mode-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.keyring-pin-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 10px;
+}
+
+.keyring-note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--muted);
+}
+
+.keyring-msg {
+    margin: 0;
+}
+
+.btn-key-quiet.is-saved {
+    color: var(--accent);
+    font-weight: 600;
+}

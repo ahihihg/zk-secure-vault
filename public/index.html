@@ -82,6 +82,41 @@
                         <label class="field-label" for="keyIn">Chìa khoá kho (ZKV1)</label>
                         <input type="text" id="keyIn" class="key-input" spellcheck="false" autocomplete="off"
                             autocapitalize="off" autocorrect="off" placeholder="Dán key ZKV1-…">
+
+                        <div class="saved-vaults-section" id="savedVaultsSection" hidden>
+                            <div class="keyring-card" id="keyringLockedCard" hidden>
+                                <div class="keyring-head">
+                                    <div class="keyring-head-left">
+                                        <span class="field-label keyring-title">Kho đã lưu trên máy này</span>
+                                        <span class="keyring-badge" id="keyringModeBadge">Đã khoá</span>
+                                    </div>
+                                    <button class="btn-key-quiet" id="keyringWipeLockedBtn" type="button">Xoá sổ kho</button>
+                                </div>
+                                <div class="keyring-unlock-row" id="keyringPrfUnlockRow" hidden>
+                                    <button class="btn btn-primary btn-sm" id="keyringUnlockPrfBtn" type="button">Mở bằng khoá thiết bị</button>
+                                </div>
+                                <div class="keyring-unlock-row" id="keyringPinUnlockRow" hidden>
+                                    <input type="password" id="keyringUnlockPinIn" class="text-input keyring-pin-input"
+                                        inputmode="text" autocomplete="current-password" placeholder="Nhập mã PIN sổ kho…">
+                                    <button class="btn btn-primary btn-sm" id="keyringUnlockPinBtn" type="button">Mở khoá</button>
+                                </div>
+                                <p class="msg keyring-msg" id="keyringUnlockMsg" hidden></p>
+                            </div>
+
+                            <div class="keyring-card" id="keyringListCard" hidden>
+                                <div class="keyring-head">
+                                    <div class="keyring-head-left">
+                                        <span class="field-label keyring-title">Kho đã lưu trên máy này</span>
+                                        <span class="keyring-badge" id="keyringCountBadge">0</span>
+                                    </div>
+                                    <div class="keyring-head-actions">
+                                        <button class="btn-key-quiet" id="keyringLockBtn" type="button">Khoá lại</button>
+                                        <button class="btn-key-quiet" id="keyringClearAllBtn" type="button">Xoá tất cả</button>
+                                    </div>
+                                </div>
+                                <ul class="keyring-list" id="keyringVaultList" aria-label="Danh sách kho đã lưu cục bộ"></ul>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -234,6 +269,7 @@
                             </span>
                             <code class="key" id="keyOut" title="Chìa khoá duy nhất của kho — mất key là mất toàn bộ kho"></code>
                             <button class="btn-key-quiet" id="toggleKeyBtn" type="button" title="Hiện hoặc thu gọn toàn bộ key">Xem</button>
+                            <button class="btn-key-quiet" id="saveToKeyringBtn" type="button" title="Lưu key vào sổ kho mã hoá trên trình duyệt này">Lưu máy</button>
                             <button class="btn btn-primary btn-xs" id="copyBtn" type="button">Copy key</button>
                         </div>
 
@@ -985,7 +1021,72 @@
                     <code class="key-modal-code" id="newVaultKeyCode"></code>
                     <div class="key-modal-actions">
                         <button class="btn btn-primary" id="newVaultKeyCopyBtn" type="button">Copy key</button>
+                        <button class="btn btn-ghost" id="newVaultKeySaveLocalBtn" type="button">Lưu trên máy này</button>
                         <button class="btn btn-ghost" id="newVaultKeyCloseBtn" type="button">Đã lưu, vào kho</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ================= HỘP THOẠI LƯU KEY VÀO SỔ KHO CỤC BỘ ================= -->
+        <div class="preview-modal" id="saveKeyringModal" role="dialog" aria-modal="true" aria-labelledby="saveKeyringTitle" hidden>
+            <div class="preview-backdrop" id="saveKeyringBackdrop"></div>
+            <div class="key-modal-dialog">
+                <header class="preview-header">
+                    <div class="preview-title-wrap">
+                        <h2 class="preview-title" id="saveKeyringTitle">Lưu kho trên máy này</h2>
+                    </div>
+                    <button class="btn-icon-quiet preview-close-btn" id="saveKeyringXBtn" type="button" title="Đóng (Esc)" aria-label="Đóng hộp thoại lưu vào máy">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18"/>
+                            <line x1="6" y1="6" x2="18" y2="18"/>
+                        </svg>
+                    </button>
+                </header>
+                <div class="key-modal-body">
+                    <p class="keyring-note">Chỉ mã hoá và lưu trên trình duyệt này. Không gửi tên hay key lên server.</p>
+
+                    <div class="keyring-field">
+                        <label class="field-label" for="saveKeyringNameIn">Tên gợi nhớ cho kho</label>
+                        <input type="text" id="saveKeyringNameIn" class="text-input" maxlength="80" autocomplete="off"
+                            placeholder="Ví dụ: Tài liệu cá nhân, Dự án A…">
+                    </div>
+
+                    <div id="saveKeyringSetupBlock" hidden>
+                        <span class="field-label">Cách bảo vệ sổ kho</span>
+                        <div class="keyring-mode-group" role="group" aria-label="Chọn cách bảo vệ sổ kho">
+                            <button class="keyring-mode-btn" id="keyringModePrfBtn" type="button">Khoá thiết bị (PIN/Vân tay)</button>
+                            <button class="keyring-mode-btn is-active" id="keyringModePinBtn" type="button">Mã PIN cục bộ</button>
+                        </div>
+                        <p class="keyring-note" id="keyringPrfUnsupportedNote" hidden>Thiết bị hoặc trình duyệt này chưa hỗ trợ WebAuthn PRF — hãy dùng mã PIN cục bộ.</p>
+                        <div class="keyring-pin-fields" id="saveKeyringPinFields">
+                            <div class="keyring-field">
+                                <label class="field-label" for="saveKeyringPinIn">Tạo mã PIN (tối thiểu 4 ký tự)</label>
+                                <input type="password" id="saveKeyringPinIn" class="text-input" minlength="4" maxlength="128"
+                                    autocomplete="new-password" placeholder="Nhập mã PIN…">
+                            </div>
+                            <div class="keyring-field">
+                                <label class="field-label" for="saveKeyringPinConfirmIn">Nhập lại mã PIN</label>
+                                <input type="password" id="saveKeyringPinConfirmIn" class="text-input" minlength="4" maxlength="128"
+                                    autocomplete="new-password" placeholder="Xác nhận mã PIN…">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="saveKeyringUnlockBlock" hidden>
+                        <div class="keyring-field" id="saveKeyringExistingPinRow" hidden>
+                            <label class="field-label" for="saveKeyringExistingPinIn">Nhập mã PIN hiện tại để mở sổ kho</label>
+                            <input type="password" id="saveKeyringExistingPinIn" class="text-input"
+                                autocomplete="current-password" placeholder="Mã PIN sổ kho…">
+                        </div>
+                        <p class="keyring-note" id="saveKeyringExistingPrfHint" hidden>Sổ kho đang bảo vệ bằng khoá thiết bị. Bấm lưu sẽ xác thực trên thiết bị của bạn.</p>
+                    </div>
+
+                    <p class="msg keyring-msg" id="saveKeyringMsg" hidden></p>
+
+                    <div class="key-modal-actions">
+                        <button class="btn btn-primary" id="saveKeyringConfirmBtn" type="button">Lưu vào máy</button>
+                        <button class="btn btn-ghost" id="saveKeyringCancelBtn" type="button">Huỷ</button>
                     </div>
                 </div>
             </div>

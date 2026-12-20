@@ -16,6 +16,14 @@
     const ROOT_ID = ZKCrypto.DRIVE_ROOT_ID || 'root';
     const SESSION_KEY_STORAGE = 'zkv_active_key';
     const SESSION_FOLDER_STORAGE = 'zkv_active_folder';
+    const LOCAL_KEYRING_STORAGE = 'zkv_local_keyring_v1';
+
+    let unlockedKeyringEntries = null; // null = đang khoá, Array = đã mở khoá trên RAM
+    let unlockedKeyringAuth = null;    // { mode: 'pin', pin } | { mode: 'webauthn-prf', prfOutput, credIdB64u, prfSaltB64u }
+    let saveKeyringSelectedMode = 'pin';
+    let platformWebAuthnSupported = false;
+    let renamingKeyringId = '';
+    let keyringBusy = false;
 
     function saveSessionKey(keyStr) {
         try {
@@ -967,7 +975,8 @@
             (!$('versionModal') || $('versionModal').hidden) &&
             (!$('dropModal') || $('dropModal').hidden) &&
             (!$('shareDashboardModal') || $('shareDashboardModal').hidden) &&
-            (!$('newVaultKeyModal') || $('newVaultKeyModal').hidden)
+            (!$('newVaultKeyModal') || $('newVaultKeyModal').hidden) &&
+            (!$('saveKeyringModal') || $('saveKeyringModal').hidden)
         );
     }
 
@@ -1067,6 +1076,7 @@
         closeVersionModal();
         closeFilePreview();
         closeNewVaultKeyModal();
+        closeSaveKeyringModal();
         clearSessionStorage();
         resetConfirmButton($('delVaultBtn'));
         resetConfirmButton($('trashEmptyBtn'));
@@ -1110,6 +1120,7 @@
         driveSearchQuery = '';
         driveTypeFilter = 'all';
         lastKey = '';
+        renderSavedVaultsPanel();
     }
 
     function syncFilterChipUI() {
@@ -1168,6 +1179,7 @@
         if ($('workspaceFeedbackMount') && $('feedbackBar')) {
             $('workspaceFeedbackMount').appendChild($('feedbackBar'));
         }
+        syncSaveToKeyringBtn();
         renderDriveWorkspace();
         renderDropInbox();
     }
@@ -1417,8 +1429,724 @@
         });
     }
     if ($('newVaultKeyCloseBtn')) $('newVaultKeyCloseBtn').addEventListener('click', closeNewVaultKeyModal);
+    if ($('newVaultKeySaveLocalBtn')) {
+        $('newVaultKeySaveLocalBtn').addEventListener('click', () => {
+            closeNewVaultKeyModal();
+            openSaveKeyringModal();
+        });
+    }
     if ($('newVaultKeyXBtn')) $('newVaultKeyXBtn').addEventListener('click', closeNewVaultKeyModal);
     if ($('newVaultKeyBackdrop')) $('newVaultKeyBackdrop').addEventListener('click', closeNewVaultKeyModal);
+
+    /* ------------------------------------------------------------------ */
+    /* Sổ kho mã hoá cục bộ trên trình duyệt (Opt-in, WebAuthn PRF / PIN)  */
+    /* ------------------------------------------------------------------ */
+
+    function setKeyringMsg(elId, kind, text) {
+        const el = $(elId);
+        if (!el) return;
+        if (!kind || !text) {
+            el.hidden = true;
+            el.textContent = '';
+            return;
+        }
+        el.hidden = false;
+        el.className = 'msg keyring-msg ' + kind;
+        el.textContent = text;
+    }
+
+    function readLocalKeyringEnvelope() {
+        try {
+            if (!window.localStorage) return null;
+            const raw = window.localStorage.getItem(LOCAL_KEYRING_STORAGE);
+            if (!raw) return null;
+            const env = JSON.parse(raw);
+            if (!env || typeof env !== 'object') return null;
+            if (env.v !== ZKCrypto.VERSION_LOCAL_KEYRING) return null;
+            if (env.mode !== 'pin' && env.mode !== 'webauthn-prf') return null;
+            if (typeof env.saltB64u !== 'string' || typeof env.dataB64u !== 'string') return null;
+            return env;
+        } catch {
+            return null;
+        }
+    }
+
+    function writeLocalKeyringEnvelope(envelope) {
+        if (!window.localStorage) {
+            throw new Error('Trình duyệt không hỗ trợ hoặc đang chặn localStorage.');
+        }
+        window.localStorage.setItem(LOCAL_KEYRING_STORAGE, JSON.stringify(envelope));
+    }
+
+    function lockLocalKeyringState() {
+        unlockedKeyringEntries = null;
+        unlockedKeyringAuth = null;
+        renamingKeyringId = '';
+        if ($('keyringUnlockPinIn')) $('keyringUnlockPinIn').value = '';
+        setKeyringMsg('keyringUnlockMsg', null, '');
+        resetConfirmButton($('keyringClearAllBtn'));
+        resetConfirmButton($('keyringWipeLockedBtn'));
+        syncSaveToKeyringBtn();
+        renderSavedVaultsPanel();
+    }
+
+    function wipeLocalKeyringStorage() {
+        try {
+            if (window.localStorage) {
+                window.localStorage.removeItem(LOCAL_KEYRING_STORAGE);
+            }
+        } catch { /* bỏ qua */ }
+        lockLocalKeyringState();
+    }
+
+    async function persistUnlockedKeyring() {
+        if (!Array.isArray(unlockedKeyringEntries) || !unlockedKeyringAuth) return;
+        if (unlockedKeyringEntries.length === 0) {
+            wipeLocalKeyringStorage();
+            return;
+        }
+        let envelope;
+        if (unlockedKeyringAuth.mode === 'webauthn-prf') {
+            envelope = await ZKCrypto.encryptLocalKeyringWithPrf(
+                unlockedKeyringEntries,
+                unlockedKeyringAuth.prfOutput,
+                {
+                    credIdB64u: unlockedKeyringAuth.credIdB64u,
+                    prfSalt: ZKCrypto.base64UrlToBytes(unlockedKeyringAuth.prfSaltB64u)
+                }
+            );
+        } else {
+            envelope = await ZKCrypto.encryptLocalKeyringWithPin(
+                unlockedKeyringEntries,
+                unlockedKeyringAuth.pin
+            );
+        }
+        writeLocalKeyringEnvelope(envelope);
+        syncSaveToKeyringBtn();
+        renderSavedVaultsPanel();
+    }
+
+    function syncSaveToKeyringBtn() {
+        const btn = $('saveToKeyringBtn');
+        if (!btn) return;
+        const alreadySaved = Boolean(
+            activeKeyString &&
+            Array.isArray(unlockedKeyringEntries) &&
+            unlockedKeyringEntries.some((item) => item && item.key === activeKeyString)
+        );
+        btn.textContent = alreadySaved ? 'Đã lưu' : 'Lưu máy';
+        btn.classList.toggle('is-saved', alreadySaved);
+        btn.title = alreadySaved
+            ? 'Kho này đã có trong sổ kho trên trình duyệt (bấm để đổi tên gợi nhớ)'
+            : 'Lưu key vào sổ kho mã hoá trên trình duyệt này';
+    }
+
+    function maskVaultKey(keyStr) {
+        const s = String(keyStr || '');
+        if (s.length <= 14) return 'ZKV1-••••';
+        return s.slice(0, 8) + '••••' + s.slice(-6);
+    }
+
+    function mapWebAuthnError(err) {
+        if (err && err.code === 'PRF_UNSUPPORTED') return err.message;
+        if (err && err.name === 'NotAllowedError') {
+            return 'Bạn đã huỷ xác thực thiết bị hoặc hết thời gian chờ.';
+        }
+        if (err && err.name === 'InvalidStateError') {
+            return 'Khoá thiết bị này đã tồn tại hoặc không khả dụng.';
+        }
+        if (err && err.name === 'SecurityError') {
+            return getWebAuthnUnavailableReason() ||
+                'Tên miền hiện tại không hỗ trợ WebAuthn (không dùng được trên địa chỉ IP trực tiếp). Hãy mở qua localhost / tên miền HTTPS hoặc dùng Mã PIN cục bộ.';
+        }
+        return (err && err.message) || 'Không thể xác thực bằng khoá thiết bị.';
+    }
+
+    function isIpAddressHostname(hostname) {
+        const h = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+        if (!h) return false;
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+        return h.includes(':') || h.startsWith('[');
+    }
+
+    function isValidWebAuthnHostname(hostname) {
+        const h = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+        if (!h || isIpAddressHostname(h)) return false;
+        if (h === 'localhost' || h.endsWith('.localhost')) return true;
+        return h.includes('.');
+    }
+
+    function getWebAuthnUnavailableReason() {
+        if (!window.isSecureContext) {
+            return 'Cần truy cập qua HTTPS hoặc http://localhost để dùng khoá thiết bị.';
+        }
+        const host = String(window.location.hostname || '').trim().toLowerCase().replace(/\.$/, '');
+        if (isIpAddressHostname(host)) {
+            if (host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+                const portSuffix = window.location.port ? ':' + window.location.port : '';
+                return 'Trình duyệt không hỗ trợ WebAuthn trên địa chỉ IP (' + host + '). Hãy mở qua http://localhost' + portSuffix + ' hoặc tên miền HTTPS, hoặc dùng Mã PIN cục bộ.';
+            }
+            return 'Trình duyệt không hỗ trợ WebAuthn trên địa chỉ IP trực tiếp. Hãy truy cập qua tên miền HTTPS hoặc dùng Mã PIN cục bộ.';
+        }
+        return 'Thiết bị hoặc trình duyệt này chưa hỗ trợ WebAuthn PRF — hãy dùng mã PIN cục bộ.';
+    }
+
+    async function detectPlatformWebAuthn() {
+        try {
+            if (!window.isSecureContext) return false;
+            if (!isValidWebAuthnHostname(window.location.hostname)) return false;
+            if (typeof window.PublicKeyCredential !== 'function') return false;
+            if (typeof window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return false;
+            if (!navigator.credentials || typeof navigator.credentials.create !== 'function' || typeof navigator.credentials.get !== 'function') {
+                return false;
+            }
+            return Boolean(await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable());
+        } catch {
+            return false;
+        }
+    }
+
+    function createPrfUnsupportedError() {
+        const e = new Error('Thiết bị hoặc trình duyệt này chưa hỗ trợ WebAuthn PRF — hãy dùng mã PIN cục bộ.');
+        e.code = 'PRF_UNSUPPORTED';
+        return e;
+    }
+
+    async function getWebAuthnPrfOutput(credIdB64u, prfSaltB64u) {
+        const challenge = crypto.getRandomValues(new Uint8Array(32));
+        const prfSalt = ZKCrypto.base64UrlToBytes(prfSaltB64u);
+        const publicKey = {
+            challenge,
+            timeout: 60000,
+            userVerification: 'required',
+            extensions: {
+                prf: {
+                    eval: { first: prfSalt }
+                }
+            }
+        };
+        if (credIdB64u) {
+            publicKey.allowCredentials = [{
+                type: 'public-key',
+                id: ZKCrypto.base64UrlToBytes(credIdB64u)
+            }];
+        }
+        const assertion = await navigator.credentials.get({ publicKey });
+        if (!assertion) throw createPrfUnsupportedError();
+        const ext = typeof assertion.getClientExtensionResults === 'function'
+            ? assertion.getClientExtensionResults()
+            : null;
+        const first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
+        if (!first) throw createPrfUnsupportedError();
+        const prfBytes = first instanceof Uint8Array
+            ? first.slice()
+            : new Uint8Array(first instanceof ArrayBuffer ? first : first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength));
+        if (prfBytes.length < 16) throw createPrfUnsupportedError();
+        return prfBytes;
+    }
+
+    async function enrollWebAuthnPrf() {
+        const prfSalt = crypto.getRandomValues(new Uint8Array(ZKCrypto.LOCAL_KEYRING_PRF_SALT_BYTES));
+        const prfSaltB64u = ZKCrypto.bytesToBase64Url(prfSalt);
+        const challenge = crypto.getRandomValues(new Uint8Array(32));
+        const userId = crypto.getRandomValues(new Uint8Array(16));
+        const cred = await navigator.credentials.create({
+            publicKey: {
+                challenge,
+                rp: { name: 'ZK-Vault' },
+                user: {
+                    id: userId,
+                    name: 'zk-vault-local-keyring',
+                    displayName: 'ZK-Vault Sổ kho cục bộ'
+                },
+                pubKeyCredParams: [
+                    { type: 'public-key', alg: -7 },
+                    { type: 'public-key', alg: -257 }
+                ],
+                authenticatorSelection: {
+                    authenticatorAttachment: 'platform',
+                    userVerification: 'required',
+                    residentKey: 'preferred'
+                },
+                timeout: 60000,
+                extensions: {
+                    prf: {
+                        eval: { first: prfSalt }
+                    }
+                }
+            }
+        });
+        if (!cred || !cred.rawId) throw createPrfUnsupportedError();
+        const credIdB64u = ZKCrypto.bytesToBase64Url(new Uint8Array(cred.rawId));
+        const ext = typeof cred.getClientExtensionResults === 'function'
+            ? cred.getClientExtensionResults()
+            : null;
+        const first = ext && ext.prf && ext.prf.results && ext.prf.results.first;
+        if (first) {
+            const prfBytes = first instanceof Uint8Array
+                ? first.slice()
+                : new Uint8Array(first instanceof ArrayBuffer ? first : first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength));
+            if (prfBytes.length >= 16) {
+                return { credIdB64u, prfSaltB64u, prfOutput: prfBytes };
+            }
+        }
+        if (ext && ext.prf && ext.prf.enabled === true) {
+            const prfOutput = await getWebAuthnPrfOutput(credIdB64u, prfSaltB64u);
+            return { credIdB64u, prfSaltB64u, prfOutput };
+        }
+        throw createPrfUnsupportedError();
+    }
+
+    function applySaveKeyringModeUI(mode) {
+        saveKeyringSelectedMode = mode === 'webauthn-prf' ? 'webauthn-prf' : 'pin';
+        const prfBtn = $('keyringModePrfBtn');
+        const pinBtn = $('keyringModePinBtn');
+        const pinFields = $('saveKeyringPinFields');
+        if (prfBtn) {
+            prfBtn.classList.toggle('is-active', saveKeyringSelectedMode === 'webauthn-prf');
+            prfBtn.setAttribute('aria-pressed', saveKeyringSelectedMode === 'webauthn-prf' ? 'true' : 'false');
+        }
+        if (pinBtn) {
+            pinBtn.classList.toggle('is-active', saveKeyringSelectedMode === 'pin');
+            pinBtn.setAttribute('aria-pressed', saveKeyringSelectedMode === 'pin' ? 'true' : 'false');
+        }
+        if (pinFields) pinFields.hidden = saveKeyringSelectedMode !== 'pin';
+    }
+
+    async function openSaveKeyringModal() {
+        const modal = $('saveKeyringModal');
+        if (!modal || !activeKeyString) return;
+        setKeyringMsg('saveKeyringMsg', null, '');
+        if ($('saveKeyringPinIn')) $('saveKeyringPinIn').value = '';
+        if ($('saveKeyringPinConfirmIn')) $('saveKeyringPinConfirmIn').value = '';
+        if ($('saveKeyringExistingPinIn')) $('saveKeyringExistingPinIn').value = '';
+
+        const existingEntry = Array.isArray(unlockedKeyringEntries)
+            ? unlockedKeyringEntries.find((item) => item && item.key === activeKeyString)
+            : null;
+        if ($('saveKeyringNameIn')) {
+            $('saveKeyringNameIn').value = existingEntry ? existingEntry.name : '';
+        }
+
+        const env = readLocalKeyringEnvelope();
+        const setupBlock = $('saveKeyringSetupBlock');
+        const unlockBlock = $('saveKeyringUnlockBlock');
+        if (Array.isArray(unlockedKeyringEntries)) {
+            if (setupBlock) setupBlock.hidden = true;
+            if (unlockBlock) unlockBlock.hidden = true;
+        } else if (env) {
+            if (setupBlock) setupBlock.hidden = true;
+            if (unlockBlock) unlockBlock.hidden = false;
+            if ($('saveKeyringExistingPinRow')) $('saveKeyringExistingPinRow').hidden = env.mode !== 'pin';
+            if ($('saveKeyringExistingPrfHint')) $('saveKeyringExistingPrfHint').hidden = env.mode !== 'webauthn-prf';
+        } else {
+            if (setupBlock) setupBlock.hidden = false;
+            if (unlockBlock) unlockBlock.hidden = true;
+            platformWebAuthnSupported = await detectPlatformWebAuthn();
+            if ($('keyringModePrfBtn')) $('keyringModePrfBtn').disabled = !platformWebAuthnSupported;
+            if ($('keyringPrfUnsupportedNote')) {
+                $('keyringPrfUnsupportedNote').textContent = platformWebAuthnSupported ? '' : getWebAuthnUnavailableReason();
+                $('keyringPrfUnsupportedNote').hidden = platformWebAuthnSupported;
+            }
+            applySaveKeyringModeUI(platformWebAuthnSupported ? 'webauthn-prf' : 'pin');
+        }
+
+        modal.hidden = false;
+        syncBodyModalClass();
+        if ($('saveKeyringNameIn')) $('saveKeyringNameIn').focus();
+    }
+
+    function closeSaveKeyringModal() {
+        const modal = $('saveKeyringModal');
+        if (!modal) return;
+        modal.hidden = true;
+        if ($('saveKeyringPinIn')) $('saveKeyringPinIn').value = '';
+        if ($('saveKeyringPinConfirmIn')) $('saveKeyringPinConfirmIn').value = '';
+        if ($('saveKeyringExistingPinIn')) $('saveKeyringExistingPinIn').value = '';
+        setKeyringMsg('saveKeyringMsg', null, '');
+        syncBodyModalClass();
+    }
+
+    async function handleConfirmSaveKeyring() {
+        if (keyringBusy || !activeKeyString) return;
+        const nameRaw = ($('saveKeyringNameIn') ? $('saveKeyringNameIn').value : '').trim();
+        if (!nameRaw) {
+            setKeyringMsg('saveKeyringMsg', 'err', 'Vui lòng nhập tên gợi nhớ cho kho.');
+            if ($('saveKeyringNameIn')) $('saveKeyringNameIn').focus();
+            return;
+        }
+        const entryName = nameRaw.slice(0, 80);
+        const btn = $('saveKeyringConfirmBtn');
+        keyringBusy = true;
+        if (btn) btn.disabled = true;
+        setKeyringMsg('saveKeyringMsg', 'info', 'Đang mã hoá sổ kho cục bộ…');
+
+        try {
+            const env = readLocalKeyringEnvelope();
+            const now = Date.now();
+            const nextItem = {
+                id: ZKCrypto.randomNodeId('k'),
+                name: entryName,
+                key: activeKeyString,
+                savedAt: now
+            };
+
+            if (Array.isArray(unlockedKeyringEntries) && unlockedKeyringAuth) {
+                const updated = unlockedKeyringEntries.filter((x) => x.key !== activeKeyString);
+                updated.push(nextItem);
+                unlockedKeyringEntries = ZKCrypto.normalizeKeyringEntries(updated);
+                await persistUnlockedKeyring();
+            } else if (env) {
+                let entries;
+                let auth;
+                if (env.mode === 'webauthn-prf') {
+                    const prfOutput = await getWebAuthnPrfOutput(env.credIdB64u || '', env.prfSaltB64u);
+                    entries = await ZKCrypto.decryptLocalKeyringWithPrf(env, prfOutput);
+                    auth = {
+                        mode: 'webauthn-prf',
+                        prfOutput,
+                        credIdB64u: env.credIdB64u || '',
+                        prfSaltB64u: env.prfSaltB64u
+                    };
+                } else {
+                    const pin = $('saveKeyringExistingPinIn') ? $('saveKeyringExistingPinIn').value : '';
+                    if (pin.length < 4) {
+                        setKeyringMsg('saveKeyringMsg', 'err', 'Vui lòng nhập mã PIN hiện tại (tối thiểu 4 ký tự).');
+                        if ($('saveKeyringExistingPinIn')) $('saveKeyringExistingPinIn').focus();
+                        return;
+                    }
+                    entries = await ZKCrypto.decryptLocalKeyringWithPin(env, pin);
+                    auth = { mode: 'pin', pin };
+                }
+                const updated = entries.filter((x) => x.key !== activeKeyString);
+                updated.push(nextItem);
+                unlockedKeyringEntries = ZKCrypto.normalizeKeyringEntries(updated);
+                unlockedKeyringAuth = auth;
+                await persistUnlockedKeyring();
+            } else if (saveKeyringSelectedMode === 'webauthn-prf') {
+                const enrolled = await enrollWebAuthnPrf();
+                const normalized = ZKCrypto.normalizeKeyringEntries([nextItem]);
+                const sealedEnv = await ZKCrypto.encryptLocalKeyringWithPrf(
+                    normalized,
+                    enrolled.prfOutput,
+                    {
+                        credIdB64u: enrolled.credIdB64u,
+                        prfSalt: ZKCrypto.base64UrlToBytes(enrolled.prfSaltB64u)
+                    }
+                );
+                writeLocalKeyringEnvelope(sealedEnv);
+                unlockedKeyringEntries = normalized;
+                unlockedKeyringAuth = {
+                    mode: 'webauthn-prf',
+                    prfOutput: enrolled.prfOutput,
+                    credIdB64u: enrolled.credIdB64u,
+                    prfSaltB64u: enrolled.prfSaltB64u
+                };
+            } else {
+                const pin = $('saveKeyringPinIn') ? $('saveKeyringPinIn').value : '';
+                const confirmPin = $('saveKeyringPinConfirmIn') ? $('saveKeyringPinConfirmIn').value : '';
+                if (pin.length < 4 || pin.length > 128) {
+                    setKeyringMsg('saveKeyringMsg', 'err', 'Mã PIN phải dài từ 4 đến 128 ký tự.');
+                    if ($('saveKeyringPinIn')) $('saveKeyringPinIn').focus();
+                    return;
+                }
+                if (pin !== confirmPin) {
+                    setKeyringMsg('saveKeyringMsg', 'err', 'Hai lần nhập mã PIN không khớp.');
+                    if ($('saveKeyringPinConfirmIn')) $('saveKeyringPinConfirmIn').focus();
+                    return;
+                }
+                const normalized = ZKCrypto.normalizeKeyringEntries([nextItem]);
+                const sealedEnv = await ZKCrypto.encryptLocalKeyringWithPin(normalized, pin);
+                writeLocalKeyringEnvelope(sealedEnv);
+                unlockedKeyringEntries = normalized;
+                unlockedKeyringAuth = { mode: 'pin', pin };
+            }
+
+            syncSaveToKeyringBtn();
+            renderSavedVaultsPanel();
+            closeSaveKeyringModal();
+            setMsg('ok', 'Đã mã hoá và lưu kho "' + entryName + '" trên trình duyệt này.');
+        } catch (err) {
+            if (err && (err.code === 'PRF_UNSUPPORTED' || err.name === 'SecurityError')) {
+                platformWebAuthnSupported = false;
+                if ($('keyringModePrfBtn')) $('keyringModePrfBtn').disabled = true;
+                if ($('keyringPrfUnsupportedNote')) {
+                    $('keyringPrfUnsupportedNote').textContent = err.name === 'SecurityError'
+                        ? getWebAuthnUnavailableReason()
+                        : err.message;
+                    $('keyringPrfUnsupportedNote').hidden = false;
+                }
+                applySaveKeyringModeUI('pin');
+            }
+            setKeyringMsg('saveKeyringMsg', 'err', mapWebAuthnError(err));
+        } finally {
+            keyringBusy = false;
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async function unlockKeyringWithPin() {
+        if (keyringBusy) return;
+        const env = readLocalKeyringEnvelope();
+        if (!env || env.mode !== 'pin') return;
+        const pin = $('keyringUnlockPinIn') ? $('keyringUnlockPinIn').value : '';
+        if (pin.length < 4) {
+            setKeyringMsg('keyringUnlockMsg', 'err', 'Vui lòng nhập mã PIN (tối thiểu 4 ký tự).');
+            if ($('keyringUnlockPinIn')) $('keyringUnlockPinIn').focus();
+            return;
+        }
+        keyringBusy = true;
+        if ($('keyringUnlockPinBtn')) $('keyringUnlockPinBtn').disabled = true;
+        setKeyringMsg('keyringUnlockMsg', 'info', 'Đang giải mã sổ kho…');
+        try {
+            const entries = await ZKCrypto.decryptLocalKeyringWithPin(env, pin);
+            unlockedKeyringEntries = entries;
+            unlockedKeyringAuth = { mode: 'pin', pin };
+            if ($('keyringUnlockPinIn')) $('keyringUnlockPinIn').value = '';
+            setKeyringMsg('keyringUnlockMsg', null, '');
+            syncSaveToKeyringBtn();
+            renderSavedVaultsPanel();
+        } catch (err) {
+            setKeyringMsg('keyringUnlockMsg', 'err', err.message || 'Mã PIN không đúng.');
+            if ($('keyringUnlockPinIn')) $('keyringUnlockPinIn').select();
+        } finally {
+            keyringBusy = false;
+            if ($('keyringUnlockPinBtn')) $('keyringUnlockPinBtn').disabled = false;
+        }
+    }
+
+    async function unlockKeyringWithPrf() {
+        if (keyringBusy) return;
+        const env = readLocalKeyringEnvelope();
+        if (!env || env.mode !== 'webauthn-prf') return;
+        keyringBusy = true;
+        if ($('keyringUnlockPrfBtn')) $('keyringUnlockPrfBtn').disabled = true;
+        setKeyringMsg('keyringUnlockMsg', 'info', 'Đang chờ xác thực trên thiết bị…');
+        try {
+            const prfOutput = await getWebAuthnPrfOutput(env.credIdB64u || '', env.prfSaltB64u);
+            const entries = await ZKCrypto.decryptLocalKeyringWithPrf(env, prfOutput);
+            unlockedKeyringEntries = entries;
+            unlockedKeyringAuth = {
+                mode: 'webauthn-prf',
+                prfOutput,
+                credIdB64u: env.credIdB64u || '',
+                prfSaltB64u: env.prfSaltB64u
+            };
+            setKeyringMsg('keyringUnlockMsg', null, '');
+            syncSaveToKeyringBtn();
+            renderSavedVaultsPanel();
+        } catch (err) {
+            setKeyringMsg('keyringUnlockMsg', 'err', mapWebAuthnError(err));
+        } finally {
+            keyringBusy = false;
+            if ($('keyringUnlockPrfBtn')) $('keyringUnlockPrfBtn').disabled = false;
+        }
+    }
+
+    function renderSavedVaultsPanel() {
+        const section = $('savedVaultsSection');
+        const lockedCard = $('keyringLockedCard');
+        const listCard = $('keyringListCard');
+        const listEl = $('keyringVaultList');
+        if (!section || !lockedCard || !listCard || !listEl) return;
+
+        syncSaveToKeyringBtn();
+        const env = readLocalKeyringEnvelope();
+        if (!env) {
+            section.hidden = true;
+            lockedCard.hidden = true;
+            listCard.hidden = true;
+            listEl.textContent = '';
+            return;
+        }
+
+        section.hidden = false;
+        if (!Array.isArray(unlockedKeyringEntries)) {
+            lockedCard.hidden = false;
+            listCard.hidden = true;
+            listEl.textContent = '';
+            if ($('keyringModeBadge')) {
+                $('keyringModeBadge').textContent = env.mode === 'webauthn-prf' ? 'Khoá thiết bị' : 'Mã PIN';
+            }
+            if ($('keyringPrfUnlockRow')) $('keyringPrfUnlockRow').hidden = env.mode !== 'webauthn-prf';
+            if ($('keyringPinUnlockRow')) $('keyringPinUnlockRow').hidden = env.mode !== 'pin';
+            return;
+        }
+
+        lockedCard.hidden = true;
+        listCard.hidden = false;
+        if ($('keyringCountBadge')) $('keyringCountBadge').textContent = String(unlockedKeyringEntries.length);
+        listEl.textContent = '';
+
+        for (const entry of unlockedKeyringEntries) {
+            const li = document.createElement('li');
+            li.className = 'keyring-row';
+
+            const info = document.createElement('div');
+            info.className = 'keyring-row-info';
+
+            const actions = document.createElement('div');
+            actions.className = 'keyring-row-actions';
+
+            if (renamingKeyringId === entry.id) {
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.className = 'text-input keyring-rename-input';
+                input.maxLength = 80;
+                input.value = entry.name;
+                input.setAttribute('aria-label', 'Tên mới cho kho đã lưu');
+
+                const saveRename = async () => {
+                    const nextName = input.value.trim().slice(0, 80);
+                    if (!nextName) {
+                        input.focus();
+                        return;
+                    }
+                    entry.name = nextName;
+                    renamingKeyringId = '';
+                    try {
+                        await persistUnlockedKeyring();
+                    } catch (err) {
+                        setMsg('err', (err && err.message) || 'Không lưu được tên kho mới.');
+                    }
+                };
+
+                input.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        saveRename();
+                    } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        renamingKeyringId = '';
+                        renderSavedVaultsPanel();
+                    }
+                });
+
+                info.appendChild(input);
+
+                const saveBtn = document.createElement('button');
+                saveBtn.type = 'button';
+                saveBtn.className = 'btn btn-primary btn-xs';
+                saveBtn.textContent = 'Lưu';
+                saveBtn.addEventListener('click', saveRename);
+
+                const cancelBtn = document.createElement('button');
+                cancelBtn.type = 'button';
+                cancelBtn.className = 'btn-key-quiet';
+                cancelBtn.textContent = 'Huỷ';
+                cancelBtn.addEventListener('click', () => {
+                    renamingKeyringId = '';
+                    renderSavedVaultsPanel();
+                });
+
+                actions.appendChild(saveBtn);
+                actions.appendChild(cancelBtn);
+                li.appendChild(info);
+                li.appendChild(actions);
+                listEl.appendChild(li);
+                setTimeout(() => input.focus(), 0);
+                continue;
+            }
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'keyring-row-name';
+            nameSpan.textContent = entry.name;
+            nameSpan.title = entry.name;
+
+            const keySpan = document.createElement('span');
+            keySpan.className = 'keyring-row-key';
+            keySpan.textContent = maskVaultKey(entry.key);
+
+            info.appendChild(nameSpan);
+            info.appendChild(keySpan);
+
+            const openBtn = document.createElement('button');
+            openBtn.type = 'button';
+            openBtn.className = 'btn btn-primary btn-xs keyring-open-btn';
+            openBtn.textContent = 'Mở';
+            openBtn.addEventListener('click', () => {
+                setKeyringMsg('keyringUnlockMsg', null, '');
+                lastKey = entry.key;
+                openVaultByKey(entry.key, false);
+            });
+
+            const renameBtn = document.createElement('button');
+            renameBtn.type = 'button';
+            renameBtn.className = 'btn-key-quiet keyring-rename-btn';
+            renameBtn.textContent = 'Đổi tên';
+            renameBtn.addEventListener('click', () => {
+                renamingKeyringId = entry.id;
+                renderSavedVaultsPanel();
+            });
+
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn-key-quiet keyring-delete-btn';
+            delBtn.textContent = 'Xoá';
+            delBtn.addEventListener('click', async () => {
+                if (!Array.isArray(unlockedKeyringEntries)) return;
+                unlockedKeyringEntries = unlockedKeyringEntries.filter((x) => x.id !== entry.id);
+                try {
+                    await persistUnlockedKeyring();
+                } catch (err) {
+                    setMsg('err', (err && err.message) || 'Không xoá được mục khỏi sổ kho.');
+                }
+            });
+
+            actions.appendChild(openBtn);
+            actions.appendChild(renameBtn);
+            actions.appendChild(delBtn);
+
+            li.appendChild(info);
+            li.appendChild(actions);
+            listEl.appendChild(li);
+        }
+    }
+
+    if ($('saveToKeyringBtn')) $('saveToKeyringBtn').addEventListener('click', openSaveKeyringModal);
+    if ($('saveKeyringXBtn')) $('saveKeyringXBtn').addEventListener('click', closeSaveKeyringModal);
+    if ($('saveKeyringCancelBtn')) $('saveKeyringCancelBtn').addEventListener('click', closeSaveKeyringModal);
+    if ($('saveKeyringBackdrop')) $('saveKeyringBackdrop').addEventListener('click', closeSaveKeyringModal);
+    if ($('saveKeyringConfirmBtn')) $('saveKeyringConfirmBtn').addEventListener('click', handleConfirmSaveKeyring);
+    if ($('keyringModePrfBtn')) {
+        $('keyringModePrfBtn').addEventListener('click', () => {
+            if (!platformWebAuthnSupported) return;
+            applySaveKeyringModeUI('webauthn-prf');
+        });
+    }
+    if ($('keyringModePinBtn')) {
+        $('keyringModePinBtn').addEventListener('click', () => applySaveKeyringModeUI('pin'));
+    }
+    if ($('keyringUnlockPrfBtn')) $('keyringUnlockPrfBtn').addEventListener('click', unlockKeyringWithPrf);
+    if ($('keyringUnlockPinBtn')) $('keyringUnlockPinBtn').addEventListener('click', unlockKeyringWithPin);
+    if ($('keyringUnlockPinIn')) {
+        $('keyringUnlockPinIn').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                unlockKeyringWithPin();
+            }
+        });
+    }
+    if ($('keyringLockBtn')) $('keyringLockBtn').addEventListener('click', lockLocalKeyringState);
+    if ($('keyringWipeLockedBtn')) {
+        $('keyringWipeLockedBtn').addEventListener('click', () => {
+            if (!requireTwoStepConfirm($('keyringWipeLockedBtn'), 'Bấm lại để xoá', 'Xoá sổ kho')) {
+                setKeyringMsg('keyringUnlockMsg', 'info', 'Bấm lại trong 5 giây để xoá toàn bộ sổ kho khỏi trình duyệt này.');
+                return;
+            }
+            wipeLocalKeyringStorage();
+            setMsg('info', 'Đã xoá sổ kho khỏi trình duyệt này.');
+        });
+    }
+    if ($('keyringClearAllBtn')) {
+        $('keyringClearAllBtn').addEventListener('click', () => {
+            if (!requireTwoStepConfirm($('keyringClearAllBtn'), 'Bấm lại để xoá', 'Xoá tất cả')) {
+                return;
+            }
+            wipeLocalKeyringStorage();
+            setMsg('info', 'Đã xoá sổ kho khỏi trình duyệt này.');
+        });
+    }
 
     if ($('toggleKeyBtn')) {
         $('toggleKeyBtn').addEventListener('click', () => {
@@ -3944,8 +4672,16 @@
                 const info = await res.json().catch(() => ({}));
                 throw new Error(info.message || ('Xoá kho thất bại (HTTP ' + res.status + ').'));
             }
+            const deletedKey = activeKeyString;
             $('keyIn').value = '';
             clearActiveVaultUI();
+            if (deletedKey && Array.isArray(unlockedKeyringEntries)) {
+                const nextEntries = unlockedKeyringEntries.filter((x) => x.key !== deletedKey);
+                if (nextEntries.length !== unlockedKeyringEntries.length) {
+                    unlockedKeyringEntries = nextEntries;
+                    await persistUnlockedKeyring().catch(() => {});
+                }
+            }
             setMsg('ok', 'Đã xoá vĩnh viễn toàn bộ kho.');
         } catch (err) {
             setMsg('err', err.message);
@@ -4350,6 +5086,11 @@
         if (e.key === 'Escape' && $('newVaultKeyModal') && !$('newVaultKeyModal').hidden) {
             e.preventDefault();
             closeNewVaultKeyModal();
+            return;
+        }
+        if (e.key === 'Escape' && $('saveKeyringModal') && !$('saveKeyringModal').hidden) {
+            e.preventDefault();
+            closeSaveKeyringModal();
             return;
         }
         if (e.key === 'Escape' && $('versionModal') && !$('versionModal').hidden) {
@@ -6809,6 +7550,7 @@
         } else if (initialDropToken) {
             openDropLinkFromHash(initialDropToken);
         } else {
+            renderSavedVaultsPanel();
             const savedKey = loadSessionKey();
             if (savedKey && ZKKeycode.isValid(savedKey)) {
                 lastKey = savedKey;

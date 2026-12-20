@@ -1179,6 +1179,153 @@ function createMemoryS3() {
             URL.createObjectURL = window.__origCreateObjUrl;
         })()`);
 
+        // === Sổ kho mã hoá cục bộ (Local Keyring: PIN + WebAuthn PRF) ===
+        // 1) Trên 127.0.0.1: tự động vô hiệu hoá WebAuthn PRF, chọn sẵn Mã PIN và nhắc mở qua localhost
+        await tab2.cdp.eval(`document.getElementById('saveToKeyringBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('saveKeyringModal').hidden`),
+            'mở hộp thoại Lưu kho trên máy này từ thanh key');
+        check(await tab2.cdp.eval(`document.getElementById('keyringModePrfBtn').disabled === true && document.getElementById('keyringModePinBtn').classList.contains('is-active') && !document.getElementById('keyringPrfUnsupportedNote').hidden && /localhost/i.test(document.getElementById('keyringPrfUnsupportedNote').textContent)`),
+            'trên địa chỉ IP 127.0.0.1 tự động tắt WebAuthn PRF, chọn Mã PIN và gợi ý mở localhost');
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('saveKeyringNameIn').value = 'Kho E2E Bi Mat';
+            document.getElementById('saveKeyringPinIn').value = '4321';
+            document.getElementById('saveKeyringPinConfirmIn').value = '4321';
+            document.getElementById('saveKeyringConfirmBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`document.getElementById('saveKeyringModal').hidden && document.getElementById('saveToKeyringBtn').textContent === 'Đã lưu'`, 15000),
+            'mã hoá và lưu kho cục bộ bằng PIN thành công, nút đổi thành Đã lưu');
+
+        const pinEnvRaw = await tab2.cdp.eval(`window.localStorage.getItem('zkv_local_keyring_v1') || ''`);
+        const pinEnv = JSON.parse(pinEnvRaw);
+        check(pinEnv.v === 9 && pinEnv.mode === 'pin' && !pinEnvRaw.includes('Kho E2E Bi Mat') && !pinEnvRaw.includes(keyText),
+            'localStorage chỉ lưu bản mã 0x09 (mode pin), không lộ tên gợi nhớ hay key gốc');
+
+        // 2) Đóng kho, khoá sổ kho, thử sai PIN rồi đúng PIN
+        await tab2.cdp.eval(`document.getElementById('lockVaultBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('accessPanel').hidden && !document.getElementById('keyringListCard').hidden`),
+            'đóng kho hiển thị danh sách kho đã lưu trên màn hình mở kho');
+        await tab2.cdp.eval(`document.getElementById('keyringLockBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('keyringLockedCard').hidden && document.getElementById('keyringListCard').hidden`),
+            'bấm Khoá lại xoá danh sách kho khỏi giao diện và đòi mã PIN');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('keyringUnlockPinIn').value = '0000';
+            document.getElementById('keyringUnlockPinBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('keyringUnlockMsg').hidden && /không đúng/i.test(document.getElementById('keyringUnlockMsg').textContent) && !document.getElementById('keyringUnlockPinBtn').disabled && document.getElementById('keyringListCard').hidden`, 15000),
+            'nhập sai PIN bị từ chối, không mở khoá sổ kho');
+
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('keyringUnlockPinIn').value = '4321';
+            document.getElementById('keyringUnlockPinBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('keyringListCard').hidden && /Kho E2E Bi Mat/.test(document.getElementById('keyringVaultList').textContent)`, 15000),
+            'nhập đúng PIN giải mã và hiển thị tên kho đã lưu');
+
+        // 3) Đổi tên gợi nhớ và kiểm chứng bền vững sau khi khoá/mở lại
+        await tab2.cdp.eval(`document.querySelector('#keyringVaultList .keyring-rename-btn').click()`);
+        await tab2.cdp.eval(`(function(){
+            const inp = document.querySelector('#keyringVaultList .keyring-rename-input');
+            inp.value = 'Kho Da Doi Ten';
+            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        })()`);
+        check(await tab2.cdp.waitFor(`/Kho Da Doi Ten/.test(document.getElementById('keyringVaultList').textContent)`, 15000),
+            'đổi tên gợi nhớ trực tiếp trên danh sách thành công');
+        await tab2.cdp.eval(`document.getElementById('keyringLockBtn').click()`);
+        await tab2.cdp.eval(`(function(){
+            document.getElementById('keyringUnlockPinIn').value = '4321';
+            document.getElementById('keyringUnlockPinBtn').click();
+        })()`);
+        check(await tab2.cdp.waitFor(`/Kho Da Doi Ten/.test(document.getElementById('keyringVaultList').textContent)`, 15000),
+            'tên gợi nhớ mới bền vững sau khi khoá và mở lại bằng PIN');
+
+        // 4) Mở kho trực tiếp từ nút Mở trên sổ kho
+        await tab2.cdp.eval(`document.querySelector('#keyringVaultList .keyring-open-btn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
+            'bấm Mở trong sổ kho giải mã và vào đúng kho gốc');
+
+        // Xoá sổ kho PIN trên tab2 (127.0.0.1) trước (xác nhận 2 bước ở màn hình mở kho)
+        await tab2.cdp.eval(`document.getElementById('lockVaultBtn').click()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('accessPanel').hidden`),
+            'đóng kho để xoá sổ kho PIN cũ');
+        await tab2.cdp.eval(`document.getElementById('keyringClearAllBtn').click()`);
+        await tab2.cdp.eval(`document.getElementById('keyringClearAllBtn').click()`);
+        check(await tab2.cdp.waitFor(`window.localStorage.length === 0 && document.getElementById('savedVaultsSection').hidden`),
+            'xoá sạch sổ kho PIN (2 bước) trả localStorage về 0 byte');
+
+        // 5) Mở tab7 trên http://localhost:<port> để kiểm thử WebAuthn PRF (RP ID hợp lệ)
+        const localhostOrigin = 'http://localhost:' + vault.server.address().port;
+        const tab7 = await openTab(localhostOrigin + '/');
+        tabs.push(tab7.ws);
+        await tab7.cdp.eval(`window.__cspViolations = []; window.addEventListener('securitypolicyviolation', e => window.__cspViolations.push(e.violatedDirective));`);
+        await tab7.cdp.eval(`(function(){
+            const fakePrf = new Uint8Array(32);
+            for (let i = 0; i < 32; i++) fakePrf[i] = (i * 7 + 13) & 0xff;
+            const fakeCredId = new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+            Object.defineProperty(window, 'PublicKeyCredential', {
+                configurable: true,
+                value: function FakePKC() {}
+            });
+            window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = async () => true;
+            navigator.credentials.create = async () => ({
+                rawId: fakeCredId.buffer,
+                getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: fakePrf.buffer.slice(0) } } })
+            });
+            navigator.credentials.get = async () => ({
+                rawId: fakeCredId.buffer,
+                getClientExtensionResults: () => ({ prf: { results: { first: fakePrf.buffer.slice(0) } } })
+            });
+        })()`);
+
+        await tab7.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
+            'mở kho trên http://localhost để kiểm thử chế độ WebAuthn PRF');
+        await tab7.cdp.eval(`document.getElementById('saveToKeyringBtn').click()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('saveKeyringModal').hidden && !document.getElementById('keyringModePrfBtn').disabled && document.getElementById('keyringModePrfBtn').classList.contains('is-active')`),
+            'mở modal lưu sổ kho trên localhost phát hiện và bật sẵn tuỳ chọn WebAuthn PRF');
+        await tab7.cdp.eval(`(function(){
+            document.getElementById('saveKeyringNameIn').value = 'Kho Windows Hello';
+            document.getElementById('saveKeyringConfirmBtn').click();
+        })()`);
+        check(await tab7.cdp.waitFor(`document.getElementById('saveKeyringModal').hidden && document.getElementById('saveToKeyringBtn').textContent === 'Đã lưu'`, 10000),
+            'lưu sổ kho bằng WebAuthn PRF thành công');
+
+        const prfEnvRaw = await tab7.cdp.eval(`window.localStorage.getItem('zkv_local_keyring_v1') || ''`);
+        const prfEnv = JSON.parse(prfEnvRaw);
+        check(prfEnv.v === 9 && prfEnv.mode === 'webauthn-prf' && !prfEnvRaw.includes('Kho Windows Hello') && !prfEnvRaw.includes(keyText),
+            'localStorage chỉ lưu bản mã 0x09 (mode webauthn-prf), không lộ tên gợi nhớ hay key gốc');
+
+        await tab7.cdp.eval(`document.getElementById('lockVaultBtn').click()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('keyringListCard').hidden`),
+            'đóng kho hiển thị sổ kho WebAuthn PRF');
+        await tab7.cdp.eval(`document.getElementById('keyringLockBtn').click()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('keyringLockedCard').hidden && !document.getElementById('keyringPrfUnlockRow').hidden`),
+            'khoá sổ kho WebAuthn PRF hiển thị nút Mở bằng khoá thiết bị');
+        await tab7.cdp.eval(`document.getElementById('keyringUnlockPrfBtn').click()`);
+        check(await tab7.cdp.waitFor(`!document.getElementById('keyringListCard').hidden && /Kho Windows Hello/.test(document.getElementById('keyringVaultList').textContent)`, 10000),
+            'mở khoá sổ kho bằng WebAuthn PRF khôi phục đúng tên kho');
+
+        // Xoá toàn bộ sổ kho WebAuthn PRF (xác nhận 2 bước) và xác minh localStorage về 0 byte
+        await tab7.cdp.eval(`document.getElementById('keyringClearAllBtn').click()`);
+        check(await tab7.cdp.eval(`document.getElementById('keyringClearAllBtn').classList.contains('is-confirm-armed')`),
+            'bấm Xoá tất cả lần 1 bật xác nhận 2 bước');
+        await tab7.cdp.eval(`document.getElementById('keyringClearAllBtn').click()`);
+        check(await tab7.cdp.waitFor(`window.localStorage.length === 0 && document.getElementById('savedVaultsSection').hidden`),
+            'xoá tất cả sổ kho WebAuthn PRF trả localStorage về 0 byte');
+
+        // Mở lại kho trên tab2 để xoá kho trên server như kịch bản gốc
+        await tab2.cdp.eval(`(function(){
+            const el = document.getElementById('keyIn');
+            el.value = ${JSON.stringify(keyText)};
+            el.dispatchEvent(new Event('input'));
+        })()`);
+        check(await tab2.cdp.waitFor(`!document.getElementById('driveWorkspace').hidden`),
+            'mở lại kho trước bước xoá toàn bộ kho');
+
         // Xoá toàn bộ kho (xác nhận 2 bước)
         await tab2.cdp.eval(`document.getElementById('delVaultBtn').click()`);
         check(await tab2.cdp.eval(`document.getElementById('delVaultBtn').classList.contains('is-confirm-armed') && !document.getElementById('driveWorkspace').hidden`),
@@ -1196,14 +1343,15 @@ function createMemoryS3() {
         check(await tab2.cdp.waitFor(`document.getElementById('driveWorkspace').hidden && /Không tìm thấy kho/i.test(document.getElementById('statusMsg').textContent)`),
             'key của kho đã xoá không còn mở lại được nữa');
 
-        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors, tab6.cdp.errors);
+        const errors = cdp.errors.concat(tab2.cdp.errors, tab3.cdp.errors, tab4.cdp.errors, tab5.cdp.errors, tab6.cdp.errors, tab7.cdp.errors);
         check(errors.length === 0, 'không có lỗi JS', errors[0] || '');
 
         const cspViolations = (await cdp.eval(`window.__cspViolations || []`))
             .concat(await tab2.cdp.eval(`window.__cspViolations || []`))
             .concat(await tab3.cdp.eval(`window.__cspViolations || []`))
             .concat(await tab5.cdp.eval(`window.__cspViolations || []`))
-            .concat(await tab6.cdp.eval(`window.__cspViolations || []`));
+            .concat(await tab6.cdp.eval(`window.__cspViolations || []`))
+            .concat(await tab7.cdp.eval(`window.__cspViolations || []`));
         check(cspViolations.length === 0, 'không có vi phạm CSP', cspViolations.join('; '));
 
         console.log(fails ? '\n' + fails + ' kiểm tra THẤT BẠI' : '\nTất cả kiểm tra đều đạt');
