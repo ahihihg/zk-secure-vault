@@ -1,6 +1,6 @@
 # 06 — Kiểm thử & Tự tay Kiểm chứng
 
-Tài liệu này giải thích hệ thống **189 kiểm tra tự động** của dự án và hướng dẫn bạn tự tay trải nghiệm toàn bộ tính năng của **ZK-Vault Drive** chỉ trong vài phút.
+Tài liệu này giải thích hệ thống **257 kiểm tra tự động** của dự án (và quy trình CI GitHub Actions) cùng hướng dẫn bạn tự tay trải nghiệm toàn bộ tính năng của **ZK-Vault Drive** chỉ trong vài phút.
 
 > **Giải thích các khái niệm kiểm thử:**
 > - **Unit Test (Kiểm thử đơn vị):** Kiểm tra độc lập từng hàm toán học, mật mã, nén ZIP, so sánh Diff hay tìm kiếm mờ.
@@ -9,31 +9,40 @@ Tài liệu này giải thích hệ thống **189 kiểm tra tự động** củ
 
 ---
 
-## 1. Chạy Bộ kiểm thử Tự động (189 kiểm tra — Đạt 100%)
+## 1. Chạy Bộ kiểm thử Tự động (257 kiểm tra — Đạt 100%)
 
-### A. Chạy Unit & Server Integration Tests (`61/61 pass`)
+### A. Chạy Unit & Server Integration Tests (`74/74 pass`)
 
 ```bash
 npm test
 # Tương đương: node --test test/keycode.test.js test/crypto.test.js test/zip.test.js test/diff.test.js test/search.test.js test/server.test.js
 ```
 
+> **CI Tự động:** Tệp [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) tự chạy `node --check` và `npm test` trên ma trận **Node.js 22 & 24** cho mọi commit push/PR lên nhánh `main`.
+
 Chi tiết từng bộ kiểm thử:
 1. `test/keycode.test.js` (**11 test**): Kiểm chứng định dạng chuẩn `ZKV1-` + 43 ký tự Base64URL qua 200 vòng lặp ngẫu nhiên, phân biệt hoa-thường phần dữ liệu, chịu khoảng trắng/thiếu tiền tố khi dán và báo lỗi rõ ràng khi sai kích thước hoặc ký tự lạ.
-2. `test/crypto.test.js` (**22 test**): Kiểm chứng dẫn xuất khoá HKDF một chiều, cắt khối `STREAM AEAD` (`0x04`) cho tệp 0 byte / chia chẵn / chia lẻ, chống đảo khối / cắt cụt / tráo giữa 2 tệp, cây thư mục Drive (`0x05`) tiếng Việt & emoji, chống chu trình `CYCLE_DETECTED`, vòng đời `versions[]` tối đa 10 bản, `recentAccess[]` tối đa 20 mục, chia sẻ tách miền `0x06` cho tệp & thư mục (`buildFolderShareSubtree` loại bỏ `versions[]`), ECIES P-256 (`0x07`/`0x08`) và vòng đời `trash[]` (`purgeExpiredTrashEntries`).
+2. `test/crypto.test.js` (**25 test**): Kiểm chứng dẫn xuất khoá HKDF một chiều, cắt khối `STREAM AEAD` (`0x04`) cho tệp 0 byte / chia chẵn / chia lẻ, chống đảo khối / cắt cụt / tráo giữa 2 tệp, cây thư mục Drive (`0x05`) tiếng Việt & emoji, chống chu trình `CYCLE_DETECTED`, vòng đời `versions[]` tối đa 10 bản, `recentAccess[]` tối đa 20 mục, chia sẻ tách miền `0x06` cho tệp (`ro`) & thư mục (`ro`/`rw`, `buildFolderShareSubtree` loại bỏ `versions[]`), ECIES P-256 (`0x07`/`0x08`), vòng đời `trash[]`, và **Local Keyring `0x09` (PIN PBKDF2 & WebAuthn PRF, chống replay chéo chế độ)**.
 3. `test/zip.test.js` (**4 test**): Kiểm tra chuẩn `CRC-32` IEEE 802.3, đóng gói đa luồng nhiều tệp tiếng Việt UTF-8 + thư mục rỗng + tệp 0 byte, `collectFolderEntries()`, `collectSelectedEntries()` khử trùng chọn nhiều mục & đổi tên cấp gốc, và chặn path traversal.
 4. `test/diff.test.js` (**4 test**): Xử lý chuỗi rỗng/giống nhau, **LCS DP** dựng bảng Side-by-Side & tỷ lệ tương đồng, **Inline Token Diff** tiếng Việt có dấu, và tự động chuyển sang **Myers `O((N+M)D)`** khi vượt `MAX_DP_CELLS`.
 5. `test/search.test.js` (**4 test**): Chuẩn hoá tiếng Việt NFD + `đ/Đ`, khoảng cách **Damerau–Levenshtein**, tìm không dấu / sai lỗi gõ / đa từ khoá / lọc loại + ánh xạ highlight chuẩn vị trí gốc, và xếp hạng **Frecency** bỏ qua thư mục.
-6. `test/server.test.js` (**16 test**): Khởi tạo & mở kho giữa máy A và máy B, xác minh Zero-Knowledge (SQLite + S3 không lộ tên tệp/thư mục), tệp lớn nhiều khối, xung đột `409 VERSION_CONFLICT`, dọn rác chọn lọc & chặn `400 INCOMPLETE_CHUNKS`, Rate Limit / `413`, cấu hình tự huỷ TTL & `PATCH /api/secret/expiry`, chia sẻ tệp & thư mục `PUT /api/share` + `DELETE /api/shares`, giữ sống khối `versions[]`, Hòm nhận tệp (`/api/drop*`), vòng đời Thùng rác, Audit Hardening (`HEAD`, URL `400`, khối mồ côi `committed = 0`, `TRUST_PROXY`), CSP chặt, Mock S3 `AWS4-HMAC-SHA256` và `ensureMinioReady` bỏ qua Docker khi dùng S3/R2 từ xa.
+6. `test/server.test.js` (**26 test**): Bao gồm trọn bộ 16 test nghiệp vụ lõi (mở kho, Zero-Knowledge, 409, TTL, Versioning GC, Share/Live Sync, Drop Box, Trash, Hardening, Mock S3 SigV4, `ensureMinioReady`) cộng **10 test Production Hardening & `rw`**:
+   - **P0.1:** Framed Manifest vượt header 16 KB (600 blob), share file/folder và kiểm tra frame lỗi.
+   - **P0.2:** Quota toàn hệ thống (`507 STORAGE_FULL`), trần khối mồ côi, quota byte/IP và chống spam Hòm nhận tệp.
+   - **P0.3:** Chống giả IP Reverse Proxy (`X-Forwarded-For` / `TRUST_PROXY_HEADER`) & giới hạn kích thước Map.
+   - **P0.4:** Chặn `POST` ghi đè kho (`409 VAULT_EXISTS`), bắt buộc `X-ZKV-If-Version` & tuần tự hoá `PUT` đồng thời.
+   - **P0.5:** Hàng đợi xoá S3 bền vững (`pending_s3_deletes`), concurrency cap, huỷ khi ghi đè & dọn lúc khởi động.
+   - **P1.1–P1.4:** HTTP timeouts + Graceful Shutdown (`SIGTERM`/timeout), che lỗi `500` + `X-Request-Id` + JSON log, chặn credential `minioadmin` ở production + HSTS, và `GET /api/ready` kiểm tra thật SQLite + `headBucket`.
+   - **Share `rw`:** Hỗ trợ `mode: rw` cho thư mục và chặn `mode: rw` cho tệp lẻ (`400 BAD_SHARE_MODE`).
 
-### B. Chạy End-to-End Test trên Chrome / Edge thật (`128/128 pass`)
+### B. Chạy End-to-End Test trên Chrome / Edge thật (`183 check`)
 
 ```bash
 npm run test:e2e
 # Tương đương: node test/e2e.cjs (yêu cầu máy có sẵn Chrome hoặc Edge)
 ```
 
-Kịch bản E2E tự động điều khiển nhiều tab trình duyệt thực hiện tuần tự và xác nhận **128 điểm kiểm tra**:
+Kịch bản E2E tự động điều khiển nhiều tab trình duyệt thực hiện tuần tự và xác nhận **183 điểm kiểm tra** (bao gồm các kịch bản cũ cộng thêm **modal lưu key khi tạo kho mới**, **khôi phục phiên F5 qua `sessionStorage`**, **Sổ kho cục bộ `0x09` mã PIN**, **chia sẻ thư mục 3 quyền `ro`/`drop`/`rw`** và **giao diện di động 390px với off-canvas drawer & thanh điều hướng đáy**):
 - **Kho, TTL & Tệp lớn:** Tạo kho mới 1 click (mặc định Không tự huỷ) → hẹn giờ tự huỷ 2 giờ rồi đổi về Không tự huỷ → tạo thư mục lồng 2 cấp `"Công việc / Dự án 2026"` → tạo, xem & sửa tệp `ke-hoach.txt` → tải tệp lớn `9 MB` (chia 3 khối `4 MB`) → mở kho bằng key ở tab thứ 2 → **tải xuống & ghi thẳng 3 khối ra đĩa qua `showSaveFilePicker`**.
 - **Giao diện Block/List & Tìm kiếm mờ:** Kiểm tra chuyển đổi Lưới `.drive-card` / Danh sách, tìm kiếm gõ sai (`"kehocah"` vẫn khớp `ke-hoach.txt`), tô `<mark class="search-hit">`, lọc chip theo loại tệp và xoá đệ quy nhánh thư mục.
 - **Xem trước An toàn (Safe Preview):** Tải ảnh PNG, PDF hợp lệ & tệp HTML giả mạo đuôi `.pdf` → zoom/xoay ảnh không vi phạm CSP → chặn PDF giả mạo không cho chạy script → xem PDF hợp lệ trong `<iframe>` → đóng preview tự `revokeObjectURL`.

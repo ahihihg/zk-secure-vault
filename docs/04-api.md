@@ -27,11 +27,11 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 | `GET` | `/api/secret/chunk` | `?blobId=<32hex>&index=<n>` | — | Tải xuống một khối `.part` |
 | `GET` | `/api/secret/chunks` | `?blobId=<32hex>` | — | Liệt kê các chỉ số khối đã tải lên của `blobId` |
 
-### B. API Chia sẻ Chỉ đọc (`#s=…`)
+### B. API Chia sẻ Tệp & Thư mục (`#s=…`, chế độ `ro` / `rw`)
 
 | Method | Đường dẫn | Xác thực | Header / Query | Body | Mô tả |
 |---|---|---|---|---|---|
-| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file`\|`folder`) *(tuỳ chọn `X-ZKV-TTL`, `X-ZKV-Share-Mode: ro`)* · *(legacy: `X-ZKV-Blob-Id`/`Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Share 0x06 ≤ 2 MB]`) hoặc `0x06` thô | Tạo liên kết chia sẻ chỉ đọc cho 1 tệp hoặc 1 thư mục (tối đa `200`/kho) |
+| `POST` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` (`file`\|`folder`), `X-ZKV-Share-Mode` (`ro`\|`rw` — `rw` chỉ cho `folder`) *(tuỳ chọn `X-ZKV-TTL`)* · *(legacy: `X-ZKV-Blob-Id`/`Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Share 0x06 ≤ 2 MB]`) hoặc `0x06` thô | Tạo liên kết chia sẻ cho 1 tệp (`ro`) hoặc 1 thư mục (`ro`\|`rw`, tối đa `200`/kho) |
 | `PUT` | `/api/share` | `vaultAuthKey` | `X-ZKV-Share-Id`, `X-ZKV-Share-Kind` · *(legacy: `X-ZKV-Blob-Ids`)* | Framed Body (`[4B metaLen][JSON {"blobIds":[]}][Share 0x06 ≤ 2 MB]`) hoặc `0x06` thô | Đồng bộ nội dung mới của thư mục đang chia sẻ (tăng `version`, giữ nguyên link `#s=…`) |
 | `GET` | `/api/shares` | `vaultAuthKey` | *(tuỳ chọn `?blobId=<32hex>&kind=file\|folder`)* | — | Liệt kê các liên kết chia sẻ còn hiệu lực để hiển thị trên Share Dashboard |
 | `DELETE` | `/api/share` | `vaultAuthKey` | `?shareId=<32hex>` | — | Thu hồi ngay 1 liên kết chia sẻ |
@@ -57,8 +57,8 @@ Tài liệu này mô tả đầy đủ các giao diện lập trình HTTP (**HTT
 | Method | Đường dẫn | Mô tả |
 |---|---|---|
 | `GET` | `/api/health` | Trả JSON trạng thái server, backend `minio-s3`, cấu hình `maxFileBytes`, `maxVaultBytes`, `maxGlobalBytes`, `maxGlobalOrphanBytes`, `maxDropBytes`, `maxChunkBytes`, TTL mặc định/min/max |
-| `GET` | `/api/ready` | Readiness probe kiểm tra thật kết nối SQLite (`SELECT 1`) và S3/MinIO (`headBucket`), trả `200` hoặc `503` kèm số lượng `pendingS3Deletes` |
-| `GET` / `HEAD` | `/`, `/*`, `/crypto.js`, `/keycode.js`, `/zip.js`, `/diff.js`, `/search.js` | Phục vụ file tĩnh trong `public/` cùng 5 mô-đun chia sẻ từ `src/` (`SOURCE_ASSETS`) dưới bộ header CSP chặt. `HEAD` chỉ trả header, không trả body; URL mã hoá lỗi (`URIError`) trả `400 BAD_REQUEST` |
+| `GET` | `/api/ready` | Readiness probe kiểm tra thật kết nối SQLite (`SELECT 1`) và S3/MinIO (`headBucket`, đệm cache `READY_CACHE_MS=3000ms`), trả `200` hoặc `503` kèm số lượng `pendingS3Deletes` |
+| `GET` / `HEAD` | `/`, `/*`, `/crypto.js`, `/keycode.js`, `/zip.js`, `/diff.js`, `/search.js` | Phục vụ file tĩnh trong `public/` cùng 5 mô-đun chia sẻ từ `src/` (`SOURCE_ASSETS`) dưới bộ header CSP chặt + `X-Request-Id`. `HEAD` chỉ trả header, không trả body; URL mã hoá lỗi (`URIError`) trả `400 BAD_REQUEST` |
 
 ---
 
@@ -115,7 +115,7 @@ Theo cấu hình `DEFAULTS` trong `src/server.js`:
 |---|---|---|
 | `400` | `BAD_REQUEST` / `BAD_URL` | Thiếu tham số JSON/header hoặc đường dẫn URL chứa ký tự `%` lỗi mã hoá (`URIError`) |
 | `400` | `BAD_CONTAINER` / `BAD_VERSION` / `BAD_VERSION_HEADER` | Gói `/api/secret` ngắn hơn 29 byte, byte đầu khác `0x05`, hoặc thiếu/sai `X-ZKV-If-Version` khi `PUT /api/secret` |
-| `400` | `BAD_SHARE_CONTAINER` / `BAD_SHARE_ID` / `BAD_SHARE_KIND` / `BAD_SHARE_MODE` | Gói `0x06` sai định dạng, `shareId` không đúng 32 hex, `kind` khác `file\|folder` hoặc `mode` khác `ro` |
+| `400` | `BAD_SHARE_CONTAINER` / `BAD_SHARE_ID` / `BAD_SHARE_KIND` / `BAD_SHARE_MODE` | Gói `0x06` sai định dạng, `shareId` không đúng 32 hex, `kind` khác `file\|folder`, `mode` khác `ro\|rw`, hoặc dùng `mode: rw` cho tệp lẻ |
 | `400` | `BAD_DROP_CONTAINER` / `BAD_DROP_ENVELOPE` / `BAD_DROP_ID` / `BAD_DROP_ITEM_ID` / `BAD_DROP_LIMIT` | Gói `0x08` (< 29B) / phong bì `0x07` (< 94B) sai định dạng, sai mã 32 hex hoặc vượt giới hạn cài đặt |
 | `400` | `BAD_BLOB_ID` / `BAD_CHUNK` / `BAD_CHUNK_INDEX` / `BAD_TTL` | Sai mã `blobId` 32 hex, khối `.part` sai `0x04` (< 17B), `index` ngoài `0..9999` hoặc `TTL` ngoài phạm vi |
 | `400` | `INCOMPLETE_CHUNKS` | Chốt Manifest hoặc Submit Drop khi có `blobId` thiếu mảnh hoặc chỉ số khối không liên tục `0..N-1` |

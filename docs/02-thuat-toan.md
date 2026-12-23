@@ -1,6 +1,6 @@
 # 02 — Thuật toán Mật mã & Xử lý Dữ liệu
 
-Tài liệu này giải thích cặn kẽ từng thuật toán phía sau **ZK-Vault Drive**: cách biến một chuỗi key 48 ký tự thành cả ổ đĩa mã hoá, cấu trúc từng byte của **5 định dạng gói nhị phân (`0x04`..`0x08`)**, thuật toán so sánh văn bản **LCS / Myers**, tìm kiếm mờ **Damerau–Levenshtein**, xếp hạng **Frecency**, đóng gói **Streaming ZIP** và ký **AWS Signature v4**.
+Tài liệu này giải thích cặn kẽ từng thuật toán phía sau **ZK-Vault Drive**: cách biến một chuỗi key 48 ký tự thành cả ổ đĩa mã hoá, cấu trúc từng byte của **6 định dạng gói nhị phân (`0x04`..`0x09`)**, định dạng **Framed Request Body**, thuật toán so sánh văn bản **LCS / Myers**, tìm kiếm mờ **Damerau–Levenshtein**, xếp hạng **Frecency**, đóng gói **Streaming ZIP** và ký **AWS Signature v4**.
 
 > **Chú thích:** Nếu chưa quen các từ viết tắt như *CSPRNG*, *HKDF*, *Nonce/IV*, *AAD*, *GCM Tag*, *ECDH*, *NFD*, *Big-Endian*, hãy mở song song [00 — Từ điển Thuật ngữ](./00-tu-dien-thuat-ngu.md).
 
@@ -105,7 +105,7 @@ Toàn bộ trạng thái ổ đĩa của người dùng được nén thành m�
       "updatedAt": 1765423000000
     }
   ],
-  "folderShares": [ { "shareId": "…", "folderId": "f_work", "shareKey": "…", "createdAt": 1765410000000, "expiresAt": 0 } ],
+  "folderShares": [ { "shareId": "…", "folderId": "f_work", "shareKey": "…", "mode": "rw", "dropId": "…", "createdAt": 1765410000000 } ],
   "fileShares":   [ { "shareId": "…", "nodeId": "n_plan", "blobId": "8f3a...", "shareKey": "…", "name": "ke-hoach.txt", "createdAt": 1765415000000, "expiresAt": 0 } ],
   "folderDrops":  [ { "dropId": "…", "folderId": "f_work", "dropToken": "…", "privKey": "<PKCS#8 Base64URL>", "title": "Hộp nộp báo cáo", "createdAt": 1765420000000, "expiresAt": 0 } ],
   "trash":        [ { "id": "t_old", "deletedAt": 1765421000000, "purgeAt": 1768013000000, "originalParentId": "root", "nodes": [ /* cây con gồm cả versions[] */ ] } ],
@@ -123,10 +123,10 @@ Toàn bộ trạng thái ổ đĩa của người dùng được nén thành m�
 
 ---
 
-## 4. Gói Bản đồ Chia sẻ (`VERSION_SHARE = 0x06` — Read-Only Share Manifest)
+## 4. Gói Bản đồ Chia sẻ (`VERSION_SHARE = 0x06` — Share Manifest `ro` / `rw`)
 
 ### Bài toán & Ý tưởng
-Làm sao cho người ngoài xem/tải được **đúng 1 tệp hoặc 1 nhánh thư mục con** ở chế độ chỉ đọc (`ro`), tự động đồng bộ khi chủ kho sửa nội dung bên trong, nhưng **tuyệt đối không thể dùng chìa khoá chia sẻ đó để đọc kho gốc hay phiên bản cũ**?
+Làm sao cho người ngoài xem/tải được **đúng 1 tệp (`ro`) hoặc 1 nhánh thư mục con (`ro` hoặc `rw`)**, tự động đồng bộ khi chủ kho sửa nội dung bên trong, nhưng **tuyệt đối không thể dùng chìa khoá chia sẻ đó để đọc kho gốc hay phiên bản cũ**?
 
 ### Cơ chế thực hiện (`deriveShareKeys`, `buildFolderShareSubtree`)
 Trình duyệt sinh một khoá ngẫu nhiên `shareKey` (`32 byte` → `43 ký tự Base64URL` đặt sau dấu `#s=` trong URL):
@@ -141,10 +141,10 @@ shareKey (32 byte ngẫu nhiên — đặt trong URL fragment #s=…, trình duy
 
 Gói `shares/<shareId>.zks` trên S3 (tối đa `2 MB`, `AAD = [0x06]`):
 ```text
-[0x06 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON (kind: "file" | "folder", mode: "ro")] ‖ [GCM Tag (16 byte)]
+[0x06 (1 byte)] ‖ [IV ngẫu nhiên (12 byte)] ‖ [Ciphertext JSON (kind: "file" | "folder", mode: "ro" | "rw")] ‖ [GCM Tag (16 byte)]
 ```
-- **Chia sẻ Tệp đơn (`kind: "file"`):** Chứa đúng thông số giải mã của 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
-- **Chia sẻ Thư mục & Live Sync (`kind: "folder"`):** Hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"` và **xoá sạch `version` / `versions[]`** để giữ cách ly lịch sử). Nhờ lưu sẵn `{ shareId, folderId, shareKey }` kín trong `folderShares[]` của `<id>.zkv`, mỗi lần chủ kho thay đổi tệp bên trong thư mục đó, trình duyệt tự động đóng gói lại `0x06` và cập nhật qua `PUT /api/share` mà không đổi URL `#s=…`.
+- **Chia sẻ Tệp đơn (`kind: "file"`, bắt buộc `mode: "ro"`):** Chứa đúng thông số giải mã của 1 tệp; người nhận tải khối qua `GET /api/share/chunk?index=<n>`.
+- **Chia sẻ Thư mục & Live Sync (`kind: "folder"`, `mode: "ro"` hoặc `"rw"`):** Hàm `buildFolderShareSubtree()` trích xuất nhánh con (đưa `parentId` cấp 1 về `"root"` và **xoá sạch `version` / `versions[]`** để giữ cách ly lịch sử). Ở chế độ **`rw` ("Đọc & gửi thêm")**, gói `0x06` nhúng thêm thông tin công khai `drop: { dropId, dropToken, pubKey, description }` (không bao giờ có `privKey`) để người nhận gửi thêm tệp vào hàng đợi duyệt của chủ kho. Nhờ lưu sẵn `{ shareId, folderId, shareKey, mode?, dropId? }` kín trong `folderShares[]` của `<id>.zkv`, mỗi lần chủ kho thay đổi tệp bên trong thư mục đó, trình duyệt tự động đóng gói lại `0x06` và cập nhật qua `PUT /api/share` mà không đổi URL `#s=…`.
 
 ---
 
@@ -224,12 +224,29 @@ score     = openScore + editScore
 - **CRC-32 chuẩn IEEE 802.3 (`crc32Update`):** Tính kiểm tổng cuốn chiếu ngay trong khi từng mảnh 4 MB đi qua, sau đó ghi `ZIP64` mở rộng nếu tổng kích thước hoặc số mục vượt ngưỡng 32-bit (`4 GB`).
 - **Phục vụ cả tải 1 thư mục lẫn chọn nhiều mục:** `collectFolderEntries()` giữ nguyên cả **thư mục con rỗng**; `collectSelectedEntries()` tự khử trùng nếu người dùng vừa chọn thư mục mẹ vừa chọn thư mục con bên trong, đồng thời đổi tên hậu tố nếu hai tệp khác nhánh trùng tên ở cấp gốc; mọi đường dẫn đều qua `normalizeZipPath()` chặn `../`.
 
-### 2. Client S3 thuần Node.js (`src/s3.js` — 196 dòng)
+### 2. Client S3 thuần Node.js (`src/s3.js` — 222 dòng)
 Thay vì kéo thêm hàng chục MB `aws-sdk`, `src/s3.js` tự cài đặt trọn vẹn chuẩn ký **AWS Signature Version 4**:
 1. Băm nội dung gửi đi bằng `SHA-256` (`x-amz-content-sha256`).
 2. Dựng *Canonical Request* (phương thức, URI chuẩn hoá RFC 3986, các header đã sắp xếp) rồi băm tạo chuỗi cần ký *StringToSign*.
 3. Dẫn xuất khoá ký 4 bậc bằng `HMAC-SHA256`: `SecretKey` → `kDate` → `kRegion` → `kService ("s3")` → `kSigning ("aws4_request")`, ký lấy chữ ký hex đặt vào header `Authorization`.
-4. Mọi yêu cầu mạng đều gắn bộ ngắt tự động `AbortSignal.timeout(S3_TIMEOUT_MS)` (mặc định 30 giây).
+4. Mọi yêu cầu mạng đều gắn bộ ngắt tự động `AbortSignal.timeout(S3_TIMEOUT_MS)` (mặc định 30 giây). Cung cấp thêm `headBucket()` cho `/api/ready` và `validateProductionS3Config()` chặn khởi động với credential mặc định (`minioadmin` / secret `< 8` ký tự) khi `NODE_ENV=production`.
+
+---
+
+## 9. Gói Sổ kho cục bộ (`VERSION_LOCAL_KEYRING = 0x09`) & Framed Request Body
+
+### 1. Local Keyring (`0x09` — chỉ lưu cục bộ trên trình duyệt khi Opt-in)
+Cho phép người dùng chủ động lưu tối đa `50` kho (`MAX_KEYRING_ENTRIES = 50`, tự khử trùng theo `key`) tại `localStorage['zkv_local_keyring_v1']` mà **không gửi bất kỳ dữ liệu nào lên server**:
+- **Chế độ PIN (`mode: "pin"`):** Dùng **PBKDF2-HMAC-SHA256** với mặc định **`310.000` vòng lặp** (giới hạn chấp nhận `10.000`–`2.000.000`) và `salt` ngẫu nhiên `16` byte sinh khoá AES-256-GCM.
+- **Chế độ Khoá thiết bị (`mode: "webauthn-prf"`):** Dùng đầu ra **WebAuthn PRF** (sinh trắc/PIN phần cứng) đi qua **HKDF-SHA256** (`salt` `32` byte, `info = "zkv1/keyring/prf"`) sinh khoá AES-256-GCM.
+- **Chống replay chéo chế độ:** Dữ liệu nhị phân `dataB64u` có cấu trúc `[0x09 | IV 12B | Ciphertext JSON { v: 1, entries } | Tag 16B]` và gắn `AAD = 0x09 ‖ "zkv1/keyring/pin"` hoặc `"zkv1/keyring/webauthn-prf"`.
+
+### 2. Định dạng Framed Request Body (`application/vnd.zkv.framed+octet-stream`)
+Khi kho chứa nhiều tệp và phiên bản (tới `2.000` tệp), gửi danh sách `blobIds` trên HTTP Header sẽ vượt ngưỡng `8–16 KB` (`HTTP 431`). Định dạng Framed đưa metadata vào đầu thân yêu cầu:
+```text
+[4 byte uint32_be = metaLen] ‖ [UTF-8 JSON {"blobIds":["<32hex>",...]} (≤ 256 KB)] ‖ [Gói nhị phân 0x05 hoặc 0x06]
+```
+Hàm `packFramedManifest()` (`public/app.js`) đóng khung và `unpackManifestPayload()` (`src/server.js`) tách ra kiểm chứng `blobId` trước khi lưu riêng phần `0x05`/`0x06` lên S3.
 
 ---
 
